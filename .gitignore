@@ -1,0 +1,14 @@
+/target/
+/build/
+/build-*/
+*.o
+*.so
+*.a
+*.cubin
+*.ptx
+*.nsys-rep
+*.sqlite
+*.ncu-rep
+*.magnon
+*.magnon.*
+.DS_Store
