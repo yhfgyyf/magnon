@@ -98,6 +98,15 @@ pub struct SchedulerMetrics {
     pub total_bypass_steps: AtomicU64,
     /// EMA accept length scaled by 1000 (stored as u64 for atomic access)
     pub ema_accept_len_x1000: AtomicU64,
+    // L2 Host RAM HiCache metrics
+    pub l2_kv_pages_total: AtomicI64,
+    pub l2_kv_pages_used: AtomicI64,
+    pub l2_mamba_slots_total: AtomicI64,
+    pub l2_mamba_slots_used: AtomicI64,
+    pub hicache_offloads_total: AtomicU64,
+    pub hicache_restores_total: AtomicU64,
+    pub hicache_offloaded_pages_total: AtomicU64,
+    pub hicache_restored_pages_total: AtomicU64,
 }
 
 impl SchedulerMetrics {
@@ -133,6 +142,18 @@ impl SchedulerMetrics {
         let hit_rate = if pt > 0 { ct as f64 / pt as f64 } else { 0.0 };
         let suf_skips = self.total_suffix_skips.load(Ordering::Relaxed);
         let byp = self.total_bypass_steps.load(Ordering::Relaxed);
+        let l1_tok_cap = tot_p * KV_PAGE_SIZE as i64;
+        let l1_tok_used = used_p * KV_PAGE_SIZE as i64;
+        let l2_p_tot = self.l2_kv_pages_total.load(Ordering::Relaxed);
+        let l2_p_used = self.l2_kv_pages_used.load(Ordering::Relaxed);
+        let l2_tok_cap = l2_p_tot * KV_PAGE_SIZE as i64;
+        let l2_tok_used = l2_p_used * KV_PAGE_SIZE as i64;
+        let l2_m_tot = self.l2_mamba_slots_total.load(Ordering::Relaxed);
+        let l2_m_used = self.l2_mamba_slots_used.load(Ordering::Relaxed);
+        let hc_off = self.hicache_offloads_total.load(Ordering::Relaxed);
+        let hc_res = self.hicache_restores_total.load(Ordering::Relaxed);
+        let hc_off_p = self.hicache_offloaded_pages_total.load(Ordering::Relaxed);
+        let hc_res_p = self.hicache_restored_pages_total.load(Ordering::Relaxed);
 
         format!(
             "# HELP sglang:spec_accept_length Mean speculative accept length\n\
@@ -163,23 +184,43 @@ impl SchedulerMetrics {
              # TYPE sglang:cache_hit_rate gauge\n\
              sglang:cache_hit_rate {hit_rate:.4}\n\
              magnon_suffix_skip_steps_total {suf_skips}\n\
-             magnon_auto_bypass_steps_total {byp}\n"
+             magnon_auto_bypass_steps_total {byp}\n\
+             magnon_l1_kv_tokens_capacity {l1_tok_cap}\n\
+             magnon_l1_kv_tokens_used {l1_tok_used}\n\
+             magnon_hicache_l2_kv_tokens_capacity {l2_tok_cap}\n\
+             magnon_hicache_l2_kv_tokens_used {l2_tok_used}\n\
+             magnon_hicache_l2_mamba_slots_capacity {l2_m_tot}\n\
+             magnon_hicache_l2_mamba_slots_used {l2_m_used}\n\
+             magnon_hicache_offloads_total {hc_off}\n\
+             magnon_hicache_restores_total {hc_res}\n\
+             magnon_hicache_offloaded_pages_total {hc_off_p}\n\
+             magnon_hicache_restored_pages_total {hc_res_p}\n"
         )
     }
 }
 
-/// 4-Token-Page Radix Prefix Tree for Hybrid GDN+PLE+QSA+DFlash2 Prefix Reuse.
-/// Every node edge holds `k` full 4-token pages (`page_keys: Vec<[u32; 4]>`, `kv_pages: Vec<i32>`).
-/// Only checkpoints with `mamba_slot: Some(ms)` are returned as match targets (100% lossless hybrid state!).
+/// 4-Token-Page Two-Tier (L1 GPU + L2 Host HiCache) Radix Prefix Tree for Hybrid GDN+PLE+QSA+DFlash2 Reuse.
+/// Every node edge holds `k` full 4-token pages either in L1 GPU (`kv_pages`) or L2 Host (`host_pages`).
+/// Invariant: if a node's KV is in L1 (`!kv_pages.is_empty()`), all of its ancestors are also in L1.
+/// Only checkpoints with `mamba_slot.is_some() || host_mamba_slot.is_some()` are returned as match targets.
 struct RadixNode {
     page_keys: Vec<[u32; 4]>,
     kv_pages: Vec<i32>,
+    host_pages: Vec<i32>,
     mamba_slot: Option<i32>,
+    host_mamba_slot: Option<i32>,
     children: FxHashMap<[u32; 4], usize>,
     parent: Option<usize>,
     ref_count: u32,
     last_access: u64,
     alive: bool,
+}
+
+impl RadixNode {
+    #[inline]
+    fn is_kv_in_l1(&self) -> bool {
+        !self.kv_pages.is_empty()
+    }
 }
 
 pub struct RadixPrefixTree {
@@ -199,7 +240,9 @@ impl RadixPrefixTree {
             nodes: vec![RadixNode {
                 page_keys: Vec::new(),
                 kv_pages: Vec::new(),
+                host_pages: Vec::new(),
                 mamba_slot: None,
+                host_mamba_slot: None,
                 children: FxHashMap::default(),
                 parent: None,
                 ref_count: 1, // root is pinned forever
@@ -220,12 +263,30 @@ impl RadixPrefixTree {
         out
     }
 
-    /// Match longest 4-token-aligned prefix that ends at a valid `mamba_slot` checkpoint,
-    /// strictly leaving at least 1 token uncached (`max_pages = (query.len()-1)/4`).
-    /// Increments `ref_count` along the matched path (caller MUST call `dec_ref(node_id)` on finish!).
-    pub fn match_prefix_and_lock(&mut self, query: &[u32]) -> (usize, Vec<i32>, Option<i32>, usize) {
+    fn has_l1_child(&self, id: usize) -> bool {
+        self.nodes[id]
+            .children
+            .values()
+            .any(|&cid| self.nodes[cid].alive && self.nodes[cid].is_kv_in_l1())
+    }
+
+    fn path_to_node(&self, mut id: usize) -> Vec<usize> {
+        let mut path = Vec::new();
+        while id != 0 {
+            path.push(id);
+            id = self.nodes[id].parent.unwrap_or(0);
+        }
+        path.reverse();
+        path
+    }
+
+    /// Match longest 4-token-aligned prefix across L1 GPU + L2 Host tiers that ends at a valid
+    /// `mamba_slot` or `host_mamba_slot` checkpoint, leaving at least 1 token uncached.
+    /// Pins `best_node` and all ancestors (`ref_count += 1`).
+    /// Returns `(matched_tokens, best_node, needs_l2_restore)`.
+    pub fn match_prefix_and_lock(&mut self, query: &[u32]) -> (usize, usize, bool) {
         if query.len() < KV_PAGE_SIZE + 1 {
-            return (0, Vec::new(), None, 0);
+            return (0, 0, false);
         }
         let max_pages = (query.len() - 1) / KV_PAGE_SIZE;
         let keys = Self::to_page_keys(&query[..max_pages * KV_PAGE_SIZE]);
@@ -234,10 +295,10 @@ impl RadixPrefixTree {
         let now = self.clock;
         let mut cur = 0usize;
         let mut p_idx = 0usize;
-        let mut acc_pages: Vec<i32> = Vec::new();
         let mut best_pages_len = 0usize;
-        let mut best_mamba: Option<i32> = None;
         let mut best_node = 0usize;
+        let mut any_l2_so_far = false;
+        let mut best_needs_restore = false;
 
         while p_idx < keys.len() {
             let first_key = keys[p_idx];
@@ -255,23 +316,39 @@ impl RadixPrefixTree {
                 // Partial match inside edge: no mamba checkpoint mid-edge -> stop
                 break;
             }
-            acc_pages.extend_from_slice(&self.nodes[child_id].kv_pages);
+            if !self.nodes[child_id].is_kv_in_l1() {
+                any_l2_so_far = true;
+            }
             p_idx += common;
             cur = child_id;
-            if let Some(ms) = self.nodes[cur].mamba_slot {
-                best_pages_len = acc_pages.len();
-                best_mamba = Some(ms);
+            if self.nodes[cur].mamba_slot.is_some() || self.nodes[cur].host_mamba_slot.is_some() {
+                best_pages_len = p_idx;
                 best_node = cur;
+                best_needs_restore = any_l2_so_far || self.nodes[cur].mamba_slot.is_none();
             }
         }
 
-        if best_node == 0 || best_mamba.is_none() {
-            return (0, Vec::new(), None, 0);
+        if best_node == 0 {
+            return (0, 0, false);
         }
 
-        acc_pages.truncate(best_pages_len);
         self.inc_ref(best_node);
-        (best_pages_len * KV_PAGE_SIZE, acc_pages, best_mamba, best_node)
+        (best_pages_len * KV_PAGE_SIZE, best_node, best_needs_restore)
+    }
+
+    /// Collect L1 GPU pages and L1 GPU mamba_slot along `root..node_id` (requires all nodes on path to be in L1).
+    pub fn collect_l1_prefix(&self, node_id: usize) -> (Vec<i32>, Option<i32>) {
+        if node_id == 0 {
+            return (Vec::new(), None);
+        }
+        let path = self.path_to_node(node_id);
+        let total: usize = path.iter().map(|&nid| self.nodes[nid].kv_pages.len()).sum();
+        let mut pages = Vec::with_capacity(total);
+        for nid in path {
+            debug_assert!(self.nodes[nid].is_kv_in_l1());
+            pages.extend_from_slice(&self.nodes[nid].kv_pages);
+        }
+        (pages, self.nodes[node_id].mamba_slot)
     }
 
     pub fn inc_ref(&mut self, mut node_id: usize) {
@@ -291,21 +368,20 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Insert a full 4-token-aligned prefix checkpoint `(tokens, kv_pages, mamba_slot)`.
-    /// Returns `(node_id, unused_duplicate_pages, replaced_mamba_slot)` where `unused_duplicate_pages`
-    /// are any input pages that overlapped an already-cached edge (caller should free them only if
-    /// they were NOT already shared!). Caller gets `ref_count += 1` on `node_id`!
+    /// Insert a full 4-token-aligned L1 GPU prefix checkpoint `(tokens, kv_pages, mamba_slot)`.
+    /// Promotes any traversed L2 Host prefix edges into L1 using the caller's newly computed GPU pages.
+    /// Returns `(node_id, dup_private_gpu_pages, replaced_gpu_mamba, freed_l2_pages, freed_l2_mambas)`.
     pub fn insert_and_lock(
         &mut self,
         tokens: &[u32],
         kv_pages: &[i32],
         mamba_slot: i32,
         already_shared_pages: usize,
-    ) -> (usize, Vec<i32>, Option<i32>) {
+    ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
         let keys = Self::to_page_keys(tokens);
         debug_assert_eq!(keys.len(), kv_pages.len());
         if keys.is_empty() {
-            return (0, Vec::new(), Some(mamba_slot));
+            return (0, Vec::new(), Some(mamba_slot), Vec::new(), Vec::new());
         }
 
         self.clock += 1;
@@ -314,6 +390,8 @@ impl RadixPrefixTree {
         let mut p_idx = 0usize;
         let mut dup_private_pages = Vec::new();
         let mut replaced_mamba = None;
+        let mut freed_l2_pages = Vec::new();
+        let mut freed_l2_mambas = Vec::new();
 
         while p_idx < keys.len() {
             let first_key = keys[p_idx];
@@ -324,22 +402,34 @@ impl RadixPrefixTree {
                     .zip(&keys[p_idx..])
                     .take_while(|(a, b)| a == b)
                     .count();
-                // Any pages in [p_idx .. p_idx + common) that were privately allocated by this req are duplicates!
-                for k in p_idx..(p_idx + common) {
-                    if k >= already_shared_pages && kv_pages[k] != self.nodes[child_id].kv_pages[k - p_idx] {
-                        dup_private_pages.push(kv_pages[k]);
+                let child_in_l1 = self.nodes[child_id].is_kv_in_l1();
+
+                if child_in_l1 {
+                    for k in p_idx..(p_idx + common) {
+                        if k >= already_shared_pages
+                            && kv_pages[k] != self.nodes[child_id].kv_pages[k - p_idx]
+                        {
+                            dup_private_pages.push(kv_pages[k]);
+                        }
                     }
                 }
+
                 if common == self.nodes[child_id].page_keys.len() {
+                    if !child_in_l1 {
+                        // Promote traversed L2 node straight into L1 using caller's GPU pages!
+                        freed_l2_pages.extend(std::mem::take(&mut self.nodes[child_id].host_pages));
+                        self.nodes[child_id].kv_pages = kv_pages[p_idx..p_idx + common].to_vec();
+                    }
                     self.nodes[child_id].last_access = now;
                     p_idx += common;
                     cur = child_id;
                     if p_idx == keys.len() {
-                        if let Some(old_ms) = self.nodes[cur].mamba_slot {
-                            // Keep existing checkpoint slot; return new mamba_slot to caller!
-                            let _ = old_ms;
+                        if self.nodes[cur].mamba_slot.is_some() {
                             replaced_mamba = Some(mamba_slot);
                         } else {
+                            if let Some(old_hms) = self.nodes[cur].host_mamba_slot.take() {
+                                freed_l2_mambas.push(old_hms);
+                            }
                             self.nodes[cur].mamba_slot = Some(mamba_slot);
                         }
                     }
@@ -349,9 +439,17 @@ impl RadixPrefixTree {
                 // Split existing edge at `common`
                 let split_id = self.nodes.len();
                 let rem_keys = self.nodes[child_id].page_keys.split_off(common);
-                let rem_pages = self.nodes[child_id].kv_pages.split_off(common);
+                let (rem_gpu_pages, rem_host_pages) = if child_in_l1 {
+                    (self.nodes[child_id].kv_pages.split_off(common), Vec::new())
+                } else {
+                    let rem_h = self.nodes[child_id].host_pages.split_off(common);
+                    freed_l2_pages.extend(std::mem::take(&mut self.nodes[child_id].host_pages));
+                    self.nodes[child_id].kv_pages = kv_pages[p_idx..p_idx + common].to_vec();
+                    (Vec::new(), rem_h)
+                };
                 let old_children = std::mem::take(&mut self.nodes[child_id].children);
                 let old_mamba = self.nodes[child_id].mamba_slot.take();
+                let old_host_mamba = self.nodes[child_id].host_mamba_slot.take();
                 let old_ref = self.nodes[child_id].ref_count;
                 let rem_first = rem_keys[0];
 
@@ -360,8 +458,10 @@ impl RadixPrefixTree {
                 }
                 self.nodes.push(RadixNode {
                     page_keys: rem_keys,
-                    kv_pages: rem_pages,
+                    kv_pages: rem_gpu_pages,
+                    host_pages: rem_host_pages,
                     mamba_slot: old_mamba,
+                    host_mamba_slot: old_host_mamba,
                     children: old_children,
                     parent: Some(child_id),
                     ref_count: old_ref,
@@ -380,7 +480,9 @@ impl RadixPrefixTree {
                 self.nodes.push(RadixNode {
                     page_keys: keys[p_idx..].to_vec(),
                     kv_pages: kv_pages[p_idx..].to_vec(),
+                    host_pages: Vec::new(),
                     mamba_slot: Some(mamba_slot),
+                    host_mamba_slot: None,
                     children: FxHashMap::default(),
                     parent: Some(cur),
                     ref_count: 0,
@@ -394,34 +496,75 @@ impl RadixPrefixTree {
         }
 
         self.inc_ref(cur);
-        (cur, dup_private_pages, replaced_mamba)
+        (cur, dup_private_pages, replaced_mamba, freed_l2_pages, freed_l2_mambas)
     }
 
-    /// Evict ONE LRU unreferenced leaf node -> returns freed `(kv_pages, mamba_slot)`.
-    pub fn evict_one_lru(&mut self) -> Option<(Vec<i32>, Option<i32>)> {
+    /// Find oldest unreferenced L1-leaf (in L1, zero L1 children -> safe to offload L1->L2!).
+    fn find_l1_kv_evict_lru(&self) -> Option<usize> {
         let mut best_id = None;
         let mut best_ts = u64::MAX;
         for (id, n) in self.nodes.iter().enumerate().skip(1) {
-            if n.alive && n.ref_count == 0 && n.children.is_empty() && n.last_access < best_ts {
+            if n.alive
+                && n.ref_count == 0
+                && n.is_kv_in_l1()
+                && !self.has_l1_child(id)
+                && n.last_access < best_ts
+            {
                 best_ts = n.last_access;
                 best_id = Some(id);
             }
         }
-        let id = best_id?;
-        self.remove_leaf(id)
+        best_id
     }
 
-    /// Evict ONE LRU node that specifically owns a `mamba_slot` (may clear `mamba_slot` on an internal node
-    /// or evict a leaf) -> returns freed `(kv_pages, Some(mamba_slot))`.
-    pub fn evict_one_mamba_slot(&mut self) -> Option<(Vec<i32>, i32)> {
-        // Prefer evicting an unreferenced leaf with a mamba_slot first
+    /// Find oldest unreferenced node holding a GPU L1 `mamba_slot` (prefer L1-leaves first).
+    fn find_l1_mamba_evict_lru(&self) -> Option<usize> {
         let mut best_leaf = None;
         let mut best_leaf_ts = u64::MAX;
         let mut best_any = None;
         let mut best_any_ts = u64::MAX;
-
         for (id, n) in self.nodes.iter().enumerate().skip(1) {
-            if !n.alive || n.mamba_slot.is_none() || n.ref_count > 0 {
+            if !n.alive || n.ref_count > 0 || n.mamba_slot.is_none() {
+                continue;
+            }
+            if !self.has_l1_child(id) && n.last_access < best_leaf_ts {
+                best_leaf_ts = n.last_access;
+                best_leaf = Some(id);
+            }
+            if n.last_access < best_any_ts {
+                best_any_ts = n.last_access;
+                best_any = Some(id);
+            }
+        }
+        best_leaf.or(best_any)
+    }
+
+    /// Find oldest unreferenced true tree-leaf in L2 Host RAM (`children.is_empty()`).
+    fn find_l2_leaf_evict_lru(&self) -> Option<usize> {
+        let mut best_id = None;
+        let mut best_ts = u64::MAX;
+        for (id, n) in self.nodes.iter().enumerate().skip(1) {
+            if n.alive
+                && n.ref_count == 0
+                && n.children.is_empty()
+                && !n.host_pages.is_empty()
+                && n.last_access < best_ts
+            {
+                best_ts = n.last_access;
+                best_id = Some(id);
+            }
+        }
+        best_id
+    }
+
+    /// Find oldest unreferenced node holding an L2 `host_mamba_slot` (prefer tree-leaves first).
+    fn find_l2_mamba_evict_lru(&self) -> Option<usize> {
+        let mut best_leaf = None;
+        let mut best_leaf_ts = u64::MAX;
+        let mut best_any = None;
+        let mut best_any_ts = u64::MAX;
+        for (id, n) in self.nodes.iter().enumerate().skip(1) {
+            if !n.alive || n.ref_count > 0 || n.host_mamba_slot.is_none() {
                 continue;
             }
             if n.children.is_empty() && n.last_access < best_leaf_ts {
@@ -433,23 +576,15 @@ impl RadixPrefixTree {
                 best_any = Some(id);
             }
         }
-
-        if let Some(lid) = best_leaf {
-            let (pages, ms) = self.remove_leaf(lid)?;
-            if let Some(m) = ms {
-                return Some((pages, m));
-            }
-        }
-        if let Some(aid) = best_any {
-            if let Some(m) = self.nodes[aid].mamba_slot.take() {
-                return Some((Vec::new(), m));
-            }
-        }
-        None
+        best_leaf.or(best_any)
     }
 
-    fn remove_leaf(&mut self, id: usize) -> Option<(Vec<i32>, Option<i32>)> {
-        if id == 0 || !self.nodes[id].alive || !self.nodes[id].children.is_empty() || self.nodes[id].ref_count > 0 {
+    fn remove_leaf_all(&mut self, id: usize) -> Option<(Vec<i32>, Option<i32>, Vec<i32>, Option<i32>)> {
+        if id == 0
+            || !self.nodes[id].alive
+            || !self.nodes[id].children.is_empty()
+            || self.nodes[id].ref_count > 0
+        {
             return None;
         }
         let parent_id = self.nodes[id].parent.unwrap_or(0);
@@ -457,31 +592,86 @@ impl RadixPrefixTree {
             self.nodes[parent_id].children.remove(&first_k);
         }
         self.nodes[id].alive = false;
-        let pages = std::mem::take(&mut self.nodes[id].kv_pages);
-        let ms = self.nodes[id].mamba_slot.take();
+        let l1_pages = std::mem::take(&mut self.nodes[id].kv_pages);
+        let l1_ms = self.nodes[id].mamba_slot.take();
+        let l2_pages = std::mem::take(&mut self.nodes[id].host_pages);
+        let l2_ms = self.nodes[id].host_mamba_slot.take();
         self.nodes[id].page_keys.clear();
-        Some((pages, ms))
+        Some((l1_pages, l1_ms, l2_pages, l2_ms))
     }
 
-    /// Flush all unreferenced nodes, returning all freed `(kv_pages, mamba_slots)`.
-    pub fn flush_unreferenced(&mut self) -> (Vec<i32>, Vec<i32>) {
-        let mut pages = Vec::new();
-        let mut mambas = Vec::new();
-        while let Some((p, m)) = self.evict_one_lru() {
-            pages.extend(p);
-            if let Some(ms) = m {
-                mambas.push(ms);
-            }
+    /// Permanently drop an unreferenced node AND all descendants beneath it (all descendants must have ref_count==0).
+    fn remove_subtree_unreferenced(&mut self, root_id: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+        let mut l1_p = Vec::new();
+        let mut l1_m = Vec::new();
+        let mut l2_p = Vec::new();
+        let mut l2_m = Vec::new();
+        if root_id == 0 || !self.nodes[root_id].alive || self.nodes[root_id].ref_count > 0 {
+            return (l1_p, l1_m, l2_p, l2_m);
         }
-        // Also detach any unreferenced internal mamba slots if children are still referenced
-        for n in self.nodes.iter_mut().skip(1) {
-            if n.alive && n.ref_count == 0 {
-                if let Some(ms) = n.mamba_slot.take() {
-                    mambas.push(ms);
+        // Post-order DFS so leaves are removed before parents
+        let mut stack = vec![(root_id, false)];
+        while let Some((nid, expanded)) = stack.pop() {
+            if !self.nodes[nid].alive {
+                continue;
+            }
+            if !expanded {
+                stack.push((nid, true));
+                let kids: Vec<usize> = self.nodes[nid].children.values().copied().collect();
+                for k in kids {
+                    stack.push((k, false));
+                }
+            } else if let Some((p1, m1, p2, m2)) = self.remove_leaf_all(nid) {
+                l1_p.extend(p1);
+                if let Some(m) = m1 {
+                    l1_m.push(m);
+                }
+                l2_p.extend(p2);
+                if let Some(m) = m2 {
+                    l2_m.push(m);
                 }
             }
         }
-        (pages, mambas)
+        (l1_p, l1_m, l2_p, l2_m)
+    }
+
+    /// Flush all unreferenced nodes across BOTH L1 & L2 tiers.
+    pub fn flush_unreferenced(&mut self) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+        let mut l1_p = Vec::new();
+        let mut l1_m = Vec::new();
+        let mut l2_p = Vec::new();
+        let mut l2_m = Vec::new();
+        loop {
+            let mut leaf_id = None;
+            for (id, n) in self.nodes.iter().enumerate().skip(1) {
+                if n.alive && n.ref_count == 0 && n.children.is_empty() {
+                    leaf_id = Some(id);
+                    break;
+                }
+            }
+            let Some(id) = leaf_id else { break };
+            if let Some((p1, m1, p2, m2)) = self.remove_leaf_all(id) {
+                l1_p.extend(p1);
+                if let Some(m) = m1 {
+                    l1_m.push(m);
+                }
+                l2_p.extend(p2);
+                if let Some(m) = m2 {
+                    l2_m.push(m);
+                }
+            }
+        }
+        for n in self.nodes.iter_mut().skip(1) {
+            if n.alive && n.ref_count == 0 {
+                if let Some(m) = n.mamba_slot.take() {
+                    l1_m.push(m);
+                }
+                if let Some(m) = n.host_mamba_slot.take() {
+                    l2_m.push(m);
+                }
+            }
+        }
+        (l1_p, l1_m, l2_p, l2_m)
     }
 }
 
@@ -541,8 +731,22 @@ impl SchedulerHandle {
         };
         let chunk_size = (cfg.chunked_prefill_size.max(512) as usize).min(8192);
 
+        let (l2_kv_pages, l2_mamba_slots) = if cfg.host_hicache_bytes >= 128 * 1024 * 1024 {
+            match engine.hicache_init(cfg.host_hicache_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("L2 Host HiCache init failed ({e}), running L1-only");
+                    (0, 0)
+                }
+            }
+        } else {
+            (0, 0)
+        };
+
         let metrics = Arc::new(SchedulerMetrics::default());
         metrics.total_kv_pages.store(max_kv_pages as i64, Ordering::Relaxed);
+        metrics.l2_kv_pages_total.store(l2_kv_pages as i64, Ordering::Relaxed);
+        metrics.l2_mamba_slots_total.store(l2_mamba_slots as i64, Ordering::Relaxed);
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let m_clone = Arc::clone(&metrics);
@@ -557,13 +761,16 @@ impl SchedulerHandle {
                     max_running,
                     max_mamba,
                     max_kv_pages,
+                    l2_kv_pages,
+                    l2_mamba_slots,
                     chunk_size,
                 );
             })?;
 
         info!(
-            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, max_kv_pages={max_kv_pages} ({} tokens), chunk={chunk_size}",
-            max_kv_pages * KV_PAGE_SIZE
+            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}",
+            max_kv_pages * KV_PAGE_SIZE,
+            l2_kv_pages * KV_PAGE_SIZE,
         );
 
         Ok(Self {
@@ -596,28 +803,159 @@ struct PoolAllocator {
     free_req_slots: Vec<i32>,
     free_mamba_slots: Vec<i32>,
     total_pages: usize,
+    // L2 Host RAM HiCache free pools (0 when disabled)
+    free_l2_pages: Vec<i32>,
+    free_l2_mamba: Vec<i32>,
+    total_l2_pages: usize,
+    total_l2_mamba: usize,
     radix: RadixPrefixTree,
 }
 
 impl PoolAllocator {
-    fn new(max_running: usize, max_mamba: usize, max_kv_pages: usize) -> Self {
+    fn new(
+        max_running: usize,
+        max_mamba: usize,
+        max_kv_pages: usize,
+        l2_kv_pages: usize,
+        l2_mamba_slots: usize,
+    ) -> Self {
         Self {
             free_pages: (0..max_kv_pages as i32).rev().collect(),
             free_req_slots: (0..max_running as i32).rev().collect(),
             free_mamba_slots: (0..max_mamba as i32).rev().collect(),
             total_pages: max_kv_pages,
+            free_l2_pages: (0..l2_kv_pages as i32).rev().collect(),
+            free_l2_mamba: (0..l2_mamba_slots as i32).rev().collect(),
+            total_l2_pages: l2_kv_pages,
+            total_l2_mamba: l2_mamba_slots,
             radix: RadixPrefixTree::new(),
         }
     }
 
-    fn alloc_pages(&mut self, count: usize) -> Option<Vec<i32>> {
-        while self.free_pages.len() < count {
-            let Some((p, m)) = self.radix.evict_one_lru() else {
+    #[inline]
+    fn sync_l2_metrics(&self, metrics: &SchedulerMetrics) {
+        let used_p = self.total_l2_pages.saturating_sub(self.free_l2_pages.len());
+        let used_m = self.total_l2_mamba.saturating_sub(self.free_l2_mamba.len());
+        metrics.l2_kv_pages_used.store(used_p as i64, Ordering::Relaxed);
+        metrics.l2_mamba_slots_used.store(used_m as i64, Ordering::Relaxed);
+    }
+
+    fn alloc_l2_pages(&mut self, count: usize) -> Option<Vec<i32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if count > self.total_l2_pages {
+            return None;
+        }
+        while self.free_l2_pages.len() < count {
+            let Some(lid) = self.radix.find_l2_leaf_evict_lru() else {
                 return None;
             };
-            self.free_pages.extend(p);
-            if let Some(ms) = m {
-                self.free_mamba_slots.push(ms);
+            let Some((p1, m1, p2, m2)) = self.radix.remove_leaf_all(lid) else {
+                return None;
+            };
+            self.free_pages.extend(p1);
+            if let Some(m) = m1 {
+                self.free_mamba_slots.push(m);
+            }
+            self.free_l2_pages.extend(p2);
+            if let Some(m) = m2 {
+                self.free_l2_mamba.push(m);
+            }
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.free_l2_pages.pop().unwrap());
+        }
+        Some(out)
+    }
+
+    fn alloc_l2_mamba(&mut self) -> Option<i32> {
+        if self.total_l2_mamba == 0 {
+            return None;
+        }
+        if let Some(ms) = self.free_l2_mamba.pop() {
+            return Some(ms);
+        }
+        let vid = self.radix.find_l2_mamba_evict_lru()?;
+        if self.radix.nodes[vid].children.is_empty() && !self.radix.nodes[vid].is_kv_in_l1() {
+            let (p1, m1, p2, m2) = self.radix.remove_leaf_all(vid)?;
+            self.free_pages.extend(p1);
+            if let Some(m) = m1 {
+                self.free_mamba_slots.push(m);
+            }
+            self.free_l2_pages.extend(p2);
+            return m2;
+        }
+        self.radix.nodes[vid].host_mamba_slot.take()
+    }
+
+    fn alloc_pages(
+        &mut self,
+        count: usize,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) -> Option<Vec<i32>> {
+        while self.free_pages.len() < count {
+            let Some(vid) = self.radix.find_l1_kv_evict_lru() else {
+                return None;
+            };
+            let n_pages = self.radix.nodes[vid].kv_pages.len();
+            let mut offloaded = false;
+            if self.total_l2_pages > 0 && n_pages > 0 && n_pages <= self.total_l2_pages {
+                if let Some(l2_pages) = self.alloc_l2_pages(n_pages) {
+                    let gpu_ms = self.radix.nodes[vid].mamba_slot;
+                    let l2_ms = if gpu_ms.is_some() {
+                        self.alloc_l2_mamba()
+                    } else {
+                        None
+                    };
+                    let pages_ok = engine
+                        .hicache_offload_pages(&self.radix.nodes[vid].kv_pages, &l2_pages)
+                        .is_ok();
+                    let mamba_ok = match (gpu_ms, l2_ms) {
+                        (Some(gms), Some(lms)) if pages_ok => {
+                            engine.hicache_offload_mamba(gms, lms).is_ok()
+                        }
+                        _ => true,
+                    };
+                    if pages_ok {
+                        let freed_gpu = std::mem::take(&mut self.radix.nodes[vid].kv_pages);
+                        self.radix.nodes[vid].host_pages = l2_pages;
+                        self.free_pages.extend(freed_gpu);
+                        if let Some(gms) = self.radix.nodes[vid].mamba_slot.take() {
+                            self.free_mamba_slots.push(gms);
+                            if mamba_ok {
+                                if let Some(lms) = l2_ms {
+                                    self.radix.nodes[vid].host_mamba_slot = Some(lms);
+                                }
+                            } else if let Some(lms) = l2_ms {
+                                self.free_l2_mamba.push(lms);
+                            }
+                        } else if let Some(lms) = l2_ms {
+                            self.free_l2_mamba.push(lms);
+                        }
+                        metrics.hicache_offloads_total.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .hicache_offloaded_pages_total
+                            .fetch_add(n_pages as u64, Ordering::Relaxed);
+                        self.sync_l2_metrics(metrics);
+                        offloaded = true;
+                    } else {
+                        self.free_l2_pages.extend(l2_pages);
+                        if let Some(lms) = l2_ms {
+                            self.free_l2_mamba.push(lms);
+                        }
+                    }
+                }
+            }
+            if !offloaded {
+                let (p1, m1, p2, m2) = self.radix.remove_subtree_unreferenced(vid);
+                self.free_pages.extend(p1);
+                self.free_mamba_slots.extend(m1);
+                self.free_l2_pages.extend(p2);
+                self.free_l2_mamba.extend(m2);
+                self.sync_l2_metrics(metrics);
             }
         }
         let mut out = Vec::with_capacity(count);
@@ -627,13 +965,153 @@ impl PoolAllocator {
         Some(out)
     }
 
-    fn alloc_mamba_slot(&mut self) -> Option<i32> {
+    fn alloc_mamba_slot(
+        &mut self,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) -> Option<i32> {
         if let Some(ms) = self.free_mamba_slots.pop() {
             return Some(ms);
         }
-        let (pages, ms) = self.radix.evict_one_mamba_slot()?;
-        self.free_pages.extend(pages);
-        Some(ms)
+        let vid = self.radix.find_l1_mamba_evict_lru()?;
+        let gpu_ms = self.radix.nodes[vid].mamba_slot?;
+        // With HiCache enabled, offload ONLY the Mamba checkpoint to L2 Host while keeping KV hot in L1!
+        if self.total_l2_mamba > 0 {
+            if let Some(l2_ms) = self.alloc_l2_mamba() {
+                if engine.hicache_offload_mamba(gpu_ms, l2_ms).is_ok() {
+                    self.radix.nodes[vid].mamba_slot = None;
+                    self.radix.nodes[vid].host_mamba_slot = Some(l2_ms);
+                    metrics.hicache_offloads_total.fetch_add(1, Ordering::Relaxed);
+                    self.sync_l2_metrics(metrics);
+                    return Some(gpu_ms);
+                } else {
+                    self.free_l2_mamba.push(l2_ms);
+                }
+            }
+        }
+        if self.radix.nodes[vid].children.is_empty() {
+            let (p1, m1, p2, m2) = self.radix.remove_leaf_all(vid)?;
+            self.free_pages.extend(p1);
+            self.free_l2_pages.extend(p2);
+            if let Some(lm) = m2 {
+                self.free_l2_mamba.push(lm);
+            }
+            self.sync_l2_metrics(metrics);
+            return m1;
+        }
+        self.radix.nodes[vid].mamba_slot.take()
+    }
+
+    /// Promote any L2 Host nodes along `root..node_id` (KV pages + checkpoint Mamba slot) back into L1 GPU!
+    /// Precondition: `node_id` already has `ref_count >= 1` so its ancestor chain is pinned during evictions.
+    fn restore_prefix_to_l1(
+        &mut self,
+        node_id: usize,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) -> bool {
+        let path = self.radix.path_to_node(node_id);
+        let mut l2_nodes: Vec<(usize, usize)> = Vec::new();
+        let mut need_gpu_pages = 0usize;
+        for &nid in &path {
+            if !self.radix.nodes[nid].is_kv_in_l1() {
+                let np = self.radix.nodes[nid].host_pages.len();
+                if np == 0 {
+                    return false;
+                }
+                l2_nodes.push((nid, np));
+                need_gpu_pages += np;
+            }
+        }
+        let need_mamba = self.radix.nodes[node_id].mamba_slot.is_none();
+        let host_ms = if need_mamba {
+            let Some(hms) = self.radix.nodes[node_id].host_mamba_slot else {
+                return false;
+            };
+            Some(hms)
+        } else {
+            None
+        };
+
+        let new_gpu_pages = if need_gpu_pages > 0 {
+            let Some(p) = self.alloc_pages(need_gpu_pages, engine, metrics) else {
+                return false;
+            };
+            p
+        } else {
+            Vec::new()
+        };
+
+        let new_gpu_ms = if need_mamba {
+            match self.alloc_mamba_slot(engine, metrics) {
+                Some(ms) => Some(ms),
+                None => {
+                    self.free_pages.extend(new_gpu_pages);
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+
+        if need_gpu_pages > 0 {
+            let mut l2_ids = Vec::with_capacity(need_gpu_pages);
+            for &(nid, _) in &l2_nodes {
+                l2_ids.extend_from_slice(&self.radix.nodes[nid].host_pages);
+            }
+            if let Err(e) = engine.hicache_load_pages(&l2_ids, &new_gpu_pages) {
+                error!("HiCache L2->L1 page restore failed: {e}");
+                self.free_pages.extend(new_gpu_pages);
+                if let Some(ms) = new_gpu_ms {
+                    self.free_mamba_slots.push(ms);
+                }
+                return false;
+            }
+        }
+        if let (Some(hms), Some(gms)) = (host_ms, new_gpu_ms) {
+            if let Err(e) = engine.hicache_load_mamba(hms, gms) {
+                error!("HiCache L2->L1 mamba restore failed: {e}");
+                self.free_pages.extend(new_gpu_pages);
+                self.free_mamba_slots.push(gms);
+                return false;
+            }
+        }
+
+        // Commit promoted L1 pages & mamba slot atomically and recycle L2 slots
+        let mut cursor = 0usize;
+        for (nid, np) in l2_nodes {
+            let old_l2 = std::mem::take(&mut self.radix.nodes[nid].host_pages);
+            self.free_l2_pages.extend(old_l2);
+            self.radix.nodes[nid].kv_pages = new_gpu_pages[cursor..cursor + np].to_vec();
+            cursor += np;
+        }
+        if let Some(gms) = new_gpu_ms {
+            if let Some(old_hms) = self.radix.nodes[node_id].host_mamba_slot.take() {
+                self.free_l2_mamba.push(old_hms);
+            }
+            self.radix.nodes[node_id].mamba_slot = Some(gms);
+        }
+
+        metrics.hicache_restores_total.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .hicache_restored_pages_total
+            .fetch_add(need_gpu_pages as u64, Ordering::Relaxed);
+        self.sync_l2_metrics(metrics);
+        true
+    }
+
+    fn flush_all_unreferenced(&mut self, metrics: &SchedulerMetrics) -> usize {
+        let (p1, m1, p2, m2) = self.radix.flush_unreferenced();
+        let freed = p1.len() + p2.len();
+        self.free_pages.extend(p1);
+        self.free_mamba_slots.extend(m1);
+        self.free_l2_pages.extend(p2);
+        self.free_l2_mamba.extend(m2);
+        metrics
+            .used_kv_pages
+            .store(self.used_pages() as i64, Ordering::Relaxed);
+        self.sync_l2_metrics(metrics);
+        freed
     }
 
     fn used_pages(&self) -> usize {
@@ -721,9 +1199,11 @@ fn run_scheduler_loop(
     max_running: usize,
     max_mamba: usize,
     max_kv_pages: usize,
+    l2_kv_pages: usize,
+    l2_mamba_slots: usize,
     chunk_size: usize,
 ) {
-    let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages);
+    let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots);
     let mut waiting: VecDeque<(GenerationRequest, mpsc::UnboundedSender<StreamEvent>)> =
         VecDeque::new();
     let mut running: Vec<ActiveRequest> = Vec::new();
@@ -760,13 +1240,7 @@ fn run_scheduler_loop(
                                         got_any = true;
                                     }
                                     SchedulerCmd::FlushCache { reply } => {
-                                        let (p, m) = pools.radix.flush_unreferenced();
-                                        let freed = p.len();
-                                        pools.free_pages.extend(p);
-                                        pools.free_mamba_slots.extend(m);
-                                        metrics
-                                            .used_kv_pages
-                                            .store(pools.used_pages() as i64, Ordering::Relaxed);
+                                        let freed = pools.flush_all_unreferenced(&metrics);
                                         let _ = reply.send(freed);
                                     }
                                 }
@@ -780,13 +1254,7 @@ fn run_scheduler_loop(
                     }
                 }
                 Some(SchedulerCmd::FlushCache { reply }) => {
-                    let (p, m) = pools.radix.flush_unreferenced();
-                    let freed = p.len();
-                    pools.free_pages.extend(p);
-                    pools.free_mamba_slots.extend(m);
-                    metrics
-                        .used_kv_pages
-                        .store(pools.used_pages() as i64, Ordering::Relaxed);
+                    let freed = pools.flush_all_unreferenced(&metrics);
                     let _ = reply.send(freed);
                 }
                 None => break,
@@ -798,13 +1266,7 @@ fn run_scheduler_loop(
             match cmd {
                 SchedulerCmd::Submit { req, tx } => waiting.push_back((req, tx)),
                 SchedulerCmd::FlushCache { reply } => {
-                    let (p, m) = pools.radix.flush_unreferenced();
-                    let freed = p.len();
-                    pools.free_pages.extend(p);
-                    pools.free_mamba_slots.extend(m);
-                    metrics
-                        .used_kv_pages
-                        .store(pools.used_pages() as i64, Ordering::Relaxed);
+                    let freed = pools.flush_all_unreferenced(&metrics);
                     let _ = reply.send(freed);
                 }
             }
@@ -827,7 +1289,7 @@ fn run_scheduler_loop(
             let Some(req_slot) = pools.free_req_slots.pop() else {
                 break;
             };
-            let Some(mamba_slot) = pools.alloc_mamba_slot() else {
+            let Some(mamba_slot) = pools.alloc_mamba_slot(engine, &metrics) else {
                 pools.free_req_slots.push(req_slot);
                 break;
             };
@@ -845,16 +1307,31 @@ fn run_scheduler_loop(
             }
 
             let is_multimodal = !req.vision_images.is_empty();
-            let (matched_toks, shared_pages, ckpt_ms, radix_node) = if !is_multimodal {
+            let (matched_toks, radix_node, needs_l2_restore) = if !is_multimodal {
                 pools.radix.match_prefix_and_lock(&req.prompt_tokens)
             } else {
-                (0, Vec::new(), None, 0)
+                (0, 0, false)
+            };
+
+            if needs_l2_restore && radix_node != 0 {
+                if !pools.restore_prefix_to_l1(radix_node, engine, &metrics) {
+                    pools.radix.dec_ref(radix_node);
+                    pools.free_req_slots.push(req_slot);
+                    pools.free_mamba_slots.push(mamba_slot);
+                    waiting.push_front((req, tx));
+                    break;
+                }
+            }
+            let (shared_pages, ckpt_ms) = if radix_node != 0 {
+                pools.radix.collect_l1_prefix(radix_node)
+            } else {
+                (Vec::new(), None)
             };
 
             let total_prompt_pages = (req.prompt_tokens.len() + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
             let shared_cnt = shared_pages.len();
             let need_priv_pages = total_prompt_pages.saturating_sub(shared_cnt) + 2; // +2 decode headroom
-            let Some(priv_pages) = pools.alloc_pages(need_priv_pages) else {
+            let Some(priv_pages) = pools.alloc_pages(need_priv_pages, engine, &metrics) else {
                 // Not enough KV pages yet -> push back and wait for running requests to finish!
                 if radix_node != 0 {
                     pools.radix.dec_ref(radix_node);
@@ -1226,16 +1703,17 @@ fn run_scheduler_loop(
                             // Save Radix Prefix Checkpoint right at `aligned_ckpt`!
                             if can_ckpt && target_end == aligned_ckpt {
                                 ar.radix_ckpt_saved = true;
-                                if let Some(ckpt_ms) = pools.alloc_mamba_slot() {
+                                if let Some(ckpt_ms) = pools.alloc_mamba_slot(engine, &metrics) {
                                     if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
                                         let ckpt_pages = aligned_ckpt / KV_PAGE_SIZE;
                                         let old_node = ar.radix_node;
-                                        let (new_node, dup_pages, ret_ms) = pools.radix.insert_and_lock(
-                                            &ar.req.prompt_tokens[..aligned_ckpt],
-                                            &ar.kv_pages[..ckpt_pages],
-                                            ckpt_ms,
-                                            ar.shared_page_count,
-                                        );
+                                        let (new_node, dup_pages, ret_ms, freed_l2_p, freed_l2_m) =
+                                            pools.radix.insert_and_lock(
+                                                &ar.req.prompt_tokens[..aligned_ckpt],
+                                                &ar.kv_pages[..ckpt_pages],
+                                                ckpt_ms,
+                                                ar.shared_page_count,
+                                            );
                                         if old_node != 0 {
                                             pools.radix.dec_ref(old_node);
                                         }
@@ -1243,6 +1721,9 @@ fn run_scheduler_loop(
                                         if let Some(unused_ms) = ret_ms {
                                             pools.free_mamba_slots.push(unused_ms);
                                         }
+                                        pools.free_l2_pages.extend(freed_l2_p);
+                                        pools.free_l2_mamba.extend(freed_l2_m);
+                                        pools.sync_l2_metrics(&metrics);
                                         ar.radix_node = new_node;
                                         ar.shared_page_count = ckpt_pages;
                                     } else {
@@ -1297,7 +1778,7 @@ fn run_scheduler_loop(
             let need_pages = (ar.seq_len + 8 + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
             if ar.kv_pages.len() < need_pages {
                 let extra = need_pages - ar.kv_pages.len() + 4; // grow in 16-token chunks
-                if let Some(more) = pools.alloc_pages(extra) {
+                if let Some(more) = pools.alloc_pages(extra, engine, &metrics) {
                     ar.kv_pages.extend(more);
                 } else {
                     warn!("KV cache full, finishing request {} early", ar.req.req_id);

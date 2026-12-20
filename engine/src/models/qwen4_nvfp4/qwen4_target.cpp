@@ -294,6 +294,39 @@ void Qwen4Runtime::pack_fp8_prefill_weights(cudaStream_t stream) {
     );
 }
 
+void Qwen4Runtime::detach_freed_dense_bf16(const void* tmp_base, uint64_t tmp_bytes) {
+    if (!tmp_base || tmp_bytes == 0) return;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(tmp_base);
+    const uintptr_t hi = lo + static_cast<uintptr_t>(tmp_bytes);
+    int detached = 0;
+    auto check_detach = [&](ir::LinearWeight& lw, const char* tag, int layer_id) {
+        if (!lw.raw_bf16.ptr) return;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(lw.raw_bf16.ptr);
+        if (p >= lo && p < hi) {
+            if (lw.df11_lut12 == nullptr) {
+                std::fprintf(stderr, "[magnon] FATAL: L%d %s in tmp dense arena without DF11 packed copy!\n", layer_id, tag);
+                std::abort();
+            }
+            lw.raw_bf16.ptr = nullptr;
+            lw.raw_bf16.byte_size = 0;
+            ++detached;
+        }
+    };
+    for (int l = 0; l < Qwen4Config::NUM_LAYERS; ++l) {
+        auto& lw = w.layers[l];
+        if (!lw.is_qsa) {
+            check_detach(lw.gdn.in_proj_qkvzba, "gdn.in_proj_qkvzba", l);
+            check_detach(lw.gdn.out_proj,       "gdn.out_proj",       l);
+        } else {
+            check_detach(lw.qsa.qkv_proj,       "qsa.qkv_proj",       l);
+            check_detach(lw.qsa.o_proj,         "qsa.o_proj",         l);
+        }
+        check_detach(lw.moe.shared_gate_up,     "moe.shared_gate_up", l);
+        check_detach(lw.moe.shared_down,        "moe.shared_down",    l);
+    }
+    std::fprintf(stderr, "[magnon] Detached %d freed raw BF16 dense matrices (covered by W8A16 + DF11 + FP8-PC)\n", detached);
+}
+
 void Qwen4Runtime::pack_w8a16_weights(cudaStream_t stream) {
     if (w8a16_packed) return;
     // Exact-Act W8A16 FP8 (M<=8 only in Sm89Backend -> +40-58% B=1 decode, 98.91% Top-1 / 0.0225 mean|dlp|). Toggle: MAGNON_W8A16_DENSE=0.
@@ -441,6 +474,34 @@ void Qwen4Runtime::bind_weights(const std::unordered_map<std::string, ir::Tensor
     }
 }
 
+namespace {
+struct PhaseAlloc {
+    uint8_t* base = nullptr;
+    uint64_t off  = 0;
+    uint64_t peak = 0;
+
+    void reset(uint64_t start_off = 0) { off = hal::align_up(start_off, 256); }
+    uint64_t mark() const { return off; }
+
+    template <typename PtrT>
+    void alloc_n(PtrT& ptr, uint64_t count) {
+        using ElemT = std::remove_pointer_t<PtrT>;
+        off = hal::align_up(off, 256);
+        if (base) ptr = reinterpret_cast<ElemT*>(base + off);
+        off += count * sizeof(ElemT);
+        if (off > peak) peak = off;
+    }
+    template <typename PtrT>
+    void alloc_bytes(PtrT& ptr, uint64_t bytes) {
+        using ElemT = std::remove_pointer_t<PtrT>;
+        off = hal::align_up(off, 256);
+        if (base) ptr = reinterpret_cast<ElemT*>(base + off);
+        off += bytes;
+        if (off > peak) peak = off;
+    }
+};
+} // namespace
+
 void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots) {
     cfg = config;
     max_chunk_tokens     = std::max(512, std::min(config.chunked_prefill_size > 0 ? config.chunked_prefill_size : 8192, 8192));
@@ -458,116 +519,165 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     const int64_t max_chunks = (T + sm89::GdnWorkspace::BT - 1) / sm89::GdnWorkspace::BT;
     const int64_t logits_rows = static_cast<int64_t>(user_max_slots) * 8; // supports full B_pad<=user_max_slots, W=8!
 
-    // 1. Scratch Arena (deterministic single cudaMalloc)
+    // 1. Scratch Arena (deterministic single cudaMalloc with phase-overlay slab: ~2,556 MB -> ~1,110 MB!)
+    //    Persistent buffers (~577 MB) never alias.
+    //    Mutually-exclusive execution phases (Vision pre-L0 / L1 PLE / GDN / QSA / MoE+Shared / Final LM)
+    //    share a single phase_slab (~533 MB) on compute_main (MoE joins compute_aux via ev_sh_done before exit).
+    const int64_t pf_g8 = (T + 7) >> 3;
+    auto layout_phases = [&](PhaseAlloc& pa) {
+        // Phase A: Vision embeddings splice (pre-Layer 0 only)
+        pa.reset(0);
+        pa.alloc_n(d_vis_embeds, T * 2048);
+
+        // Shared base offset for proj_buf (used at start of PLE, GDN, and QSA)
+        pa.reset(0);
+        pa.alloc_n(proj_buf, T * 12352); // [0 .. 202.4 MB)
+        const uint64_t after_proj = pa.mark();
+
+        // Phase B: Layer 1 PLE (proj_buf dies after norm_key -> ple_gv aliases [0..134 MB);
+        //          hc_up dies after ple_gate_value -> ple_gv_norm aliases hc_up!)
+        pa.reset(0);
+        pa.alloc_n(ple_gv, T * 8192);
+        pa.reset(after_proj);
+        pa.alloc_n(hc_up, T * 8192);
+        const uint64_t after_hcup = pa.mark();
+        pa.reset(after_proj);
+        pa.alloc_n(ple_gv_norm, T * 8192);
+        pa.reset(after_hcup);
+        pa.alloc_n(ple_val, T * 2048);
+        pa.alloc_n(ple_emb, T * 2048);
+
+        // Shared FP8 prefill activation scratch (live during in_proj/qkv_proj AND out_proj/o_proj)
+        pa.reset(after_proj);
+        pa.alloc_n(pf_fp8_act_q, T * 4096);
+        pa.alloc_n(pf_fp8_act_s, T * 32);
+        const uint64_t after_pf_fp8 = pa.mark();
+
+        // Phase C: GDN Layer (proj_buf dies after gdn_conv_silu_split -> gdn_o + gdn_ws alias [0..87 MB))
+        pa.reset(0);
+        pa.alloc_n(gdn_o, T * 4096);
+        pa.alloc_n(gdn_ws.pf_g_f32,      T * 32);
+        pa.alloc_n(gdn_ws.pf_beta_bf16,  T * 32);
+        pa.alloc_n(gdn_ws.pf_Ar,         max_chunks * 32 * 32 * 32);
+        pa.alloc_n(gdn_ws.pf_g_cs,       T * 32);
+        pa.alloc_n(gdn_ws.pf_chunk_gsum, max_chunks * 32);
+        pa.reset(after_pf_fp8);
+        pa.alloc_n(gdn_q, T * 2048);
+        pa.alloc_n(gdn_k, T * 2048);
+        pa.alloc_n(gdn_v, T * 4096);
+        pa.alloc_n(gdn_z, T * 4096);
+        pa.alloc_n(gdn_b, T * 32);
+        pa.alloc_n(gdn_a, T * 32);
+
+        // Phase D: QSA Layer
+        //   Steps 1-2: proj_buf [0..151 MB) + pf_fp8_act_q/s [202.4..237.0 MB) -> qsa_q/gate/k/v
+        //   Steps 4-6: proj_buf & pf_fp8_act are DEAD -> qsa_pf_ws [0..314.6 MB) (or qsa_sk [0..17.8 MB))
+        //   Steps 2-5: qsa_k/v/idx_qk/idx_q_ready (35.7 MB) live, then die BEFORE Step 6 writes qsa_o!
+        //   Step  7:   o_proj reads qsa_o [448.8..515.9 MB) using pf_fp8_act_q/s [202.4..237.0 MB)!
+        pa.reset(0);
+        pa.alloc_n(qsa_pf_ws.k_s8,      static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS * 256);
+        pa.alloc_n(qsa_pf_ws.v_fp8_t4,  static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_BLKS   * 1024);
+        pa.alloc_n(qsa_pf_ws.k_s,       static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS);
+        pa.alloc_n(qsa_pf_ws.v_s,       static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS);
+        pa.alloc_n(qsa_pf_ws.sh_blks,   static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8);
+        pa.alloc_n(qsa_pf_ws.sh_masks,  static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8);
+        pa.alloc_n(qsa_pf_ws.n_sh,      static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.sub_blks,  static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
+        pa.alloc_n(qsa_pf_ws.sub_masks, static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
+        pa.alloc_n(qsa_pf_ws.n_sub,     static_cast<uint64_t>(pf_g8) * 4);
+        pa.alloc_n(qsa_pf_ws.g_status,  static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.g_work,    static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.g_order,   static_cast<uint64_t>(pf_g8));
+        const uint64_t after_qsa_ws = std::max(pa.mark(), after_pf_fp8);
+
+        pa.reset(0);
+        pa.alloc_n(qsa_sk.partial_o, static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16 * 256);
+        pa.alloc_n(qsa_sk.partial_m, static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16);
+        pa.alloc_n(qsa_sk.partial_l, static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16);
+
+        pa.reset(after_qsa_ws);
+        pa.alloc_n(qsa_q,    T * 4096);
+        pa.alloc_n(qsa_gate, T * 4096);
+        const uint64_t qsa_o_off = pa.mark();
+        pa.alloc_n(qsa_o,    T * 4096);
+        const uint64_t after_qsa_o = pa.mark();
+        pa.reset(qsa_o_off);
+        pa.alloc_n(qsa_k,       T * 512);
+        pa.alloc_n(qsa_v,       T * 512);
+        pa.alloc_n(idx_qk,      T * 640);
+        pa.alloc_n(idx_q_ready, T * 512);
+        pa.reset(std::max(after_qsa_o, pa.mark()));
+        pa.alloc_n(d_qsa_topk,  T * 512);
+
+        // Phase E: MoE + Overlapped Shared Expert on compute_aux (ALL buffers inside Phase E are disjoint!)
+        pa.reset(0);
+        pa.alloc_n(router_logits,          T * 256);
+        pa.alloc_n(topk_ids,               T * 8);
+        pa.alloc_n(topk_weights,           T * 8);
+        pa.alloc_n(shared_gu,              T * 1024);
+        pa.alloc_n(shared_act,             T * 512);
+        pa.alloc_n(shared_out,             T * 2048);
+        pa.alloc_n(shared_gate,            T * 1);
+        pa.alloc_n(aux_fp8_act_q,          T * 2048);
+        pa.alloc_n(aux_fp8_act_s,          T * 16);
+        pa.alloc_n(moe_ws.meta,            sm89::Nvfp4MoeWorkspace::META_ELEMS);
+        pa.alloc_n(moe_ws.a1_q,            T * 2048);
+        pa.alloc_n(moe_ws.a1_s,            T);
+        pa.alloc_n(moe_ws.a2_q,            T * 8 * 512);
+        pa.alloc_n(moe_ws.a2_s,            T * 8);
+        pa.alloc_bytes(moe_ws.inter_buf,   sm89::Nvfp4MoeWorkspace::INTER_BUF_BYTES);
+        pa.alloc_bytes(moe_ws.slab_f32,    sm89::Nvfp4MoeWorkspace::SLAB_F32_BYTES);
+        pa.alloc_n(moe_ws.shared_gate_f32, T);
+
+        // Phase F: Final LM Head + Post-Forward Sampling + DFlash2 W4 LM Head
+        pa.reset(0);
+        pa.alloc_n(logits_bf16,     static_cast<uint64_t>(logits_rows) * Qwen4Config::VOCAB_SIZE);
+        pa.alloc_n(w4_lm_ws.x_q,       static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 2048);
+        pa.alloc_n(w4_lm_ws.x_s,       static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4);
+        pa.alloc_n(w4_lm_ws.x_bias,    static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4);
+        pa.alloc_n(w4_lm_ws.split_top, static_cast<uint64_t>(sm89::W4LmHeadWorkspace::NUM_SPLITS) * sm89::W4LmHeadWorkspace::MAX_M * sm89::W4LmHeadWorkspace::SPLIT_R);
+        pa.alloc_n(w4_lm_ws.next_tile, 1);
+        pa.alloc_n(w4_lm_ws.out_ids,   static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K);
+        pa.alloc_n(w4_lm_ws.out_vals,  static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K);
+        pa.alloc_n(w4_lm_ws.row_tok,   static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M));
+        pa.alloc_n(w4_lm_ws.row_acc,   static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M));
+    };
+
+    PhaseAlloc phase_sizing{};
+    layout_phases(phase_sizing);
+    const uint64_t phase_slab_bytes = hal::align_up(phase_sizing.peak, 4096);
+
     uint64_t scratch_bytes = 0;
     auto add_s = [&](uint64_t bytes) { scratch_bytes = hal::align_up(scratch_bytes, 256) + bytes; };
+    // Persistent scratch buffers (never aliased across layers/steps)
     add_s(static_cast<uint64_t>(max_rope_len) * 32 * sizeof(float)); // rope_cos
     add_s(static_cast<uint64_t>(max_rope_len) * 32 * sizeof(float)); // rope_sin
     add_s(T * 8192 * sizeof(__nv_bfloat16)); // residual
     add_s(T * 8192 * sizeof(__nv_bfloat16)); // normed
     add_s(T * 2048 * sizeof(__nv_bfloat16)); // mixed
     add_s(T * 256  * sizeof(__nv_bfloat16)); // hc_tmp
-    add_s(T * 8192 * sizeof(__nv_bfloat16)); // hc_up
     add_s(T * 4    * sizeof(__nv_bfloat16)); // hc_inj
     add_s(T * 4    * sizeof(float));         // hc_gates_a
     add_s(T * 4    * sizeof(float));         // hc_gates_b
-    add_s(T * 12352 * sizeof(__nv_bfloat16));// proj_buf
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // ple_emb
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // ple_val
-    add_s(T * 8192 * sizeof(__nv_bfloat16)); // ple_gv
-    add_s(T * 8192 * sizeof(__nv_bfloat16)); // ple_gv_norm
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // gdn_q
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // gdn_k
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // gdn_v
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // gdn_z
-    add_s(T * 32   * sizeof(__nv_bfloat16)); // gdn_b
-    add_s(T * 32   * sizeof(__nv_bfloat16)); // gdn_a
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // gdn_o
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // qsa_q
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // qsa_gate
-    add_s(T * 512  * sizeof(__nv_bfloat16)); // qsa_k
-    add_s(T * 512  * sizeof(__nv_bfloat16)); // qsa_v
-    add_s(T * 4096 * sizeof(__nv_bfloat16)); // qsa_o
-    add_s(T * 640  * sizeof(__nv_bfloat16)); // idx_qk
-    add_s(T * 512  * sizeof(__nv_bfloat16)); // idx_q_ready
     add_s(T * 2048 * sizeof(__nv_bfloat16)); // block_out
-    add_s(T * 256  * sizeof(__nv_bfloat16)); // router_logits
-    add_s(T * 8    * sizeof(int32_t));       // topk_ids
-    add_s(T * 8    * sizeof(float));         // topk_weights
-    add_s(T * 1024 * sizeof(__nv_bfloat16)); // shared_gu
-    add_s(T * 512  * sizeof(__nv_bfloat16)); // shared_act
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // shared_out
-    add_s(T * 1    * sizeof(__nv_bfloat16)); // shared_gate
-    add_s(T * 4096 * sizeof(uint8_t));       // pf_fp8_act_q
-    add_s(T * 32   * sizeof(float));         // pf_fp8_act_s (up to 4096/128 = 32 K-blocks)
-    add_s(T * 2048 * sizeof(uint8_t));       // aux_fp8_act_q (compute_aux stream!)
-    add_s(T * 16   * sizeof(float));         // aux_fp8_act_s
-    // SM89 NVFP4 MoE Workspace
-    add_s(sm89::Nvfp4MoeWorkspace::META_ELEMS * sizeof(int32_t));
-    add_s(T * 2048 * sizeof(uint8_t));
-    add_s(T * sizeof(float));
-    add_s(T * 8 * 512 * sizeof(uint8_t));
-    add_s(T * 8 * sizeof(float));
-    add_s(sm89::Nvfp4MoeWorkspace::INTER_BUF_BYTES);
-    add_s(sm89::Nvfp4MoeWorkspace::SLAB_F32_BYTES);
-    add_s(T * sizeof(float));
-    // FlashQLA v3 GDN Prefill scratch (~18 MB)
-    add_s(T * 32 * sizeof(float));                      // pf_g_f32
-    add_s(T * 32 * sizeof(__nv_bfloat16));              // pf_beta_bf16
-    add_s(max_chunks * 32 * 32 * 32 * sizeof(__nv_bfloat16)); // pf_Ar
-    add_s(T * 32 * sizeof(float));                      // pf_g_cs
-    add_s(max_chunks * 32 * sizeof(float));             // pf_chunk_gsum
-    // QSA Split-K scratch (~16.8 MB)
-    add_s(static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16 * 256 * sizeof(float));
-    add_s(static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16 * sizeof(float));
-    add_s(static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16 * sizeof(float));
-    // QSA FP8/FWHT-INT8 Prefill Turbo workspace (~186 MB, supports up to 136K KV!)
-    const int64_t pf_g8 = (T + 7) >> 3;
-    add_s(static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS * 256);
-    add_s(static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_BLKS   * 1024);
-    add_s(static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS * sizeof(float));
-    add_s(static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS * sizeof(float));
-    add_s(static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8  * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8  * sizeof(uint32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8 * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8 * sizeof(uint16_t));
-    add_s(static_cast<uint64_t>(pf_g8) * 4 * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(pf_g8) * sizeof(uint8_t));
-    add_s(static_cast<uint64_t>(pf_g8) * sizeof(int32_t));
-    // W4 Group-512 LM Head scratch (~2.7 MB)
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 2048 * sizeof(int8_t));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4 * sizeof(float));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4 * sizeof(float));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::NUM_SPLITS) * sm89::W4LmHeadWorkspace::MAX_M * sm89::W4LmHeadWorkspace::SPLIT_R * sizeof(uint64_t));
-    add_s(sizeof(int32_t));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K * sizeof(float));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sizeof(int32_t));
-    add_s(static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sizeof(int8_t));
-    // Logits & metadata
-    add_s(static_cast<uint64_t>(logits_rows) * Qwen4Config::VOCAB_SIZE * sizeof(__nv_bfloat16));
-    add_s(static_cast<uint64_t>(Qwen4Config::VOCAB_SIZE) * sizeof(float));
+    add_s(static_cast<uint64_t>(Qwen4Config::VOCAB_SIZE) * sizeof(float)); // logits_f32
     add_s(T * sizeof(int32_t));              // d_token_ids
     add_s(T * sizeof(int32_t));              // d_positions
     add_s(3ULL * T * sizeof(int32_t));       // d_pos_3d
     add_s(T * sizeof(int32_t));              // d_vis_map
-    add_s(T * 2048 * sizeof(__nv_bfloat16)); // d_vis_embeds
     add_s(T * sizeof(int32_t));              // d_kv_slots
     add_s(256 * sizeof(int32_t));            // d_argmax
-    add_s(T * 512 * sizeof(int32_t));        // d_qsa_topk
     if (config.enable_dflash2 != 0) {
         add_s(T * 10240 * sizeof(__nv_bfloat16)); // dflash_aux
     }
     // Batched decode staging
-    add_s(32 * sizeof(int32_t)); // req_slots
-    add_s(32 * sizeof(int32_t)); // mamba_slots
-    add_s(32 * sizeof(int32_t)); // past_lens
-    add_s(32 * sizeof(int32_t)); // rope_lens
-    add_s(32 * sizeof(int32_t)); // anchor_ids
-    add_s(32 * sizeof(int32_t)); // accept_lens
-    add_s(32 * 8 * sizeof(int32_t)); // acc_toks_b8
+    add_s(32 * sizeof(int32_t));             // req_slots
+    add_s(32 * sizeof(int32_t));             // mamba_slots
+    add_s(32 * sizeof(int32_t));             // past_lens
+    add_s(32 * sizeof(int32_t));             // rope_lens
+    add_s(32 * sizeof(int32_t));             // anchor_ids
+    add_s(32 * sizeof(int32_t));             // accept_lens
+    add_s(32 * 8 * sizeof(int32_t));         // acc_toks_b8
     add_s(32 * sizeof(sm89::GpuSamplingConfig));
     add_s(32 * sizeof(sm89::GpuAcceptOutput));
     add_s(sizeof(sm89::TreeVerifyState));
@@ -576,6 +686,8 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     add_s(40 * sizeof(int32_t));             // d_ragged_cu_seqlens
     add_s(T * sizeof(int32_t));              // d_ragged_tok_req
     add_s(T * sizeof(int32_t));              // d_ragged_tok_pos
+    // Shared phase slab
+    add_s(phase_slab_bytes);
     scratch_bytes = hal::align_up(scratch_bytes, 4096);
 
     scratch_arena.reserve(scratch_bytes);
@@ -589,93 +701,21 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     salloc(normed,        T * 8192);
     salloc(mixed,         T * 2048);
     salloc(hc_tmp,        T * 256);
-    salloc(hc_up,         T * 8192);
     salloc(hc_inj,        T * 4);
     salloc(hc_gates_a,    T * 4);
     salloc(hc_gates_b,    T * 4);
-    salloc(proj_buf,      T * 12352);
-    salloc(ple_emb,       T * 2048);
-    salloc(ple_val,       T * 2048);
-    salloc(ple_gv,        T * 8192);
-    salloc(ple_gv_norm,   T * 8192);
-    salloc(gdn_q,         T * 2048);
-    salloc(gdn_k,         T * 2048);
-    salloc(gdn_v,         T * 4096);
-    salloc(gdn_z,         T * 4096);
-    salloc(gdn_b,         T * 32);
-    salloc(gdn_a,         T * 32);
-    salloc(gdn_o,         T * 4096);
-    salloc(qsa_q,         T * 4096);
-    salloc(qsa_gate,      T * 4096);
-    salloc(qsa_k,         T * 512);
-    salloc(qsa_v,         T * 512);
-    salloc(qsa_o,         T * 4096);
-    salloc(idx_qk,        T * 640);
-    salloc(idx_q_ready,   T * 512);
     salloc(block_out,     T * 2048);
-    salloc(router_logits, T * 256);
-    salloc(topk_ids,      T * 8);
-    salloc(topk_weights,  T * 8);
-    salloc(shared_gu,     T * 1024);
-    salloc(shared_act,    T * 512);
-    salloc(shared_out,    T * 2048);
-    salloc(shared_gate,   T * 1);
-    salloc(pf_fp8_act_q,  T * 4096);
-    salloc(pf_fp8_act_s,  T * 32);
-    salloc(aux_fp8_act_q, T * 2048);
-    salloc(aux_fp8_act_s, T * 16);
     moe_ws.max_tokens = static_cast<int>(T);
-    salloc(moe_ws.meta,            sm89::Nvfp4MoeWorkspace::META_ELEMS);
-    salloc(moe_ws.a1_q,            T * 2048);
-    salloc(moe_ws.a1_s,            T);
-    salloc(moe_ws.a2_q,            T * 8 * 512);
-    salloc(moe_ws.a2_s,            T * 8);
-    moe_ws.inter_buf = reinterpret_cast<__nv_bfloat16*>(scratch_arena.alloc(sm89::Nvfp4MoeWorkspace::INTER_BUF_BYTES, 256));
-    moe_ws.slab_f32  = reinterpret_cast<float*>(scratch_arena.alloc(sm89::Nvfp4MoeWorkspace::SLAB_F32_BYTES, 256));
-    salloc(moe_ws.shared_gate_f32, T);
-    salloc(gdn_ws.pf_g_f32,        T * 32);
-    salloc(gdn_ws.pf_beta_bf16,    T * 32);
-    salloc(gdn_ws.pf_Ar,           max_chunks * 32 * 32 * 32);
-    salloc(gdn_ws.pf_g_cs,         T * 32);
-    salloc(gdn_ws.pf_chunk_gsum,   max_chunks * 32);
-    salloc(qsa_sk.partial_o,       static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16 * 256);
-    salloc(qsa_sk.partial_m,       static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16);
-    salloc(qsa_sk.partial_l,       static_cast<uint64_t>(sm89::QsaSplitKScratch::MAX_WORK_SLOTS) * 16);
-    qsa_pf_ws.cap_g8 = static_cast<int>(pf_g8);
-    salloc(qsa_pf_ws.k_s8,         static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS * 256);
-    salloc(qsa_pf_ws.v_fp8_t4,     static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_BLKS   * 1024);
-    salloc(qsa_pf_ws.k_s,          static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS);
-    salloc(qsa_pf_ws.v_s,          static_cast<uint64_t>(2) * sm89::QsaPrefillWorkspace::MAX_KV_TOKENS);
-    salloc(qsa_pf_ws.sh_blks,      static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8);
-    salloc(qsa_pf_ws.sh_masks,     static_cast<uint64_t>(pf_g8) * sm89::QsaPrefillWorkspace::PF2_MAX_SH_8);
-    salloc(qsa_pf_ws.n_sh,         static_cast<uint64_t>(pf_g8));
-    salloc(qsa_pf_ws.sub_blks,     static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
-    salloc(qsa_pf_ws.sub_masks,    static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
-    salloc(qsa_pf_ws.n_sub,        static_cast<uint64_t>(pf_g8) * 4);
-    salloc(qsa_pf_ws.g_status,     static_cast<uint64_t>(pf_g8));
-    salloc(qsa_pf_ws.g_work,       static_cast<uint64_t>(pf_g8));
-    salloc(qsa_pf_ws.g_order,      static_cast<uint64_t>(pf_g8));
-    salloc(w4_lm_ws.x_q,           static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 2048);
-    salloc(w4_lm_ws.x_s,           static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4);
-    salloc(w4_lm_ws.x_bias,        static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * 4);
-    salloc(w4_lm_ws.split_top,     static_cast<uint64_t>(sm89::W4LmHeadWorkspace::NUM_SPLITS) * sm89::W4LmHeadWorkspace::MAX_M * sm89::W4LmHeadWorkspace::SPLIT_R);
-    salloc(w4_lm_ws.next_tile,     1);
-    salloc(w4_lm_ws.out_ids,       static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K);
-    salloc(w4_lm_ws.out_vals,      static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M) * sm89::W4LmHeadWorkspace::MAX_K);
-    salloc(w4_lm_ws.row_tok,       static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M));
-    salloc(w4_lm_ws.row_acc,       static_cast<uint64_t>(sm89::W4LmHeadWorkspace::MAX_M));
+    qsa_pf_ws.cap_g8  = static_cast<int>(pf_g8);
     if (!ev_moe_start) MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_start, cudaEventDisableTiming));
     if (!ev_sh_done)   MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&ev_sh_done,   cudaEventDisableTiming));
-    salloc(logits_bf16,            static_cast<uint64_t>(logits_rows) * Qwen4Config::VOCAB_SIZE);
     salloc(logits_f32,             Qwen4Config::VOCAB_SIZE);
     salloc(d_token_ids,            T);
     salloc(d_positions,            T);
     salloc(d_pos_3d,               3ULL * T);
     salloc(d_vis_map,              T);
-    salloc(d_vis_embeds,           T * 2048);
     salloc(d_kv_slots,             T);
     salloc(d_argmax,               256);
-    salloc(d_qsa_topk,             T * 512);
     if (config.enable_dflash2 != 0) {
         salloc(dflash_aux,         T * 10240);
     }
@@ -694,6 +734,10 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     salloc(d_ragged_cu_seqlens,    40);
     salloc(d_ragged_tok_req,       T);
     salloc(d_ragged_tok_pos,       T);
+
+    PhaseAlloc phase_bind{};
+    phase_bind.base = reinterpret_cast<uint8_t*>(scratch_arena.alloc(phase_slab_bytes, 256));
+    layout_phases(phase_bind);
 
     {
         const __nv_bfloat16* h_ptrs[10] = {};
@@ -748,9 +792,13 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     const uint64_t w4_q_bytes     = static_cast<uint64_t>(Qwen4Config::VOCAB_SIZE) * (Qwen4Config::HIDDEN_SIZE / 2);
     const uint64_t w4_s_bytes     = static_cast<uint64_t>(Qwen4Config::VOCAB_SIZE) * sm89::W4LmHeadIndex::NUM_G512 * sizeof(__half);
 
-    // Reserve KV budget cleanly from remaining free VRAM
-    const double frac = (config.mem_fraction_static > 0.1f && config.mem_fraction_static < 0.98f)
-                            ? config.mem_fraction_static : 0.88;
+    // Reserve KV budget cleanly from live remaining VRAM after scratch_arena, keeping exact safety margin!
+    // Default steady-state free VRAM margin: 700 MiB (plus ~240 MiB CUDA Graph + cuBLASLt headroom when graphs enabled).
+    size_t live_free_b = free_vram_bytes, live_total_b = 0;
+    if (cudaMemGetInfo(&live_free_b, &live_total_b) != cudaSuccess) {
+        live_free_b = (free_vram_bytes > scratch_bytes) ? (free_vram_bytes - scratch_bytes) : 0;
+    }
+
     const uint64_t fixed_state_no_pt =
         hal::align_up(gdn_conv_bytes, 256) + hal::align_up(gdn_ssm_bytes, 256) +
         hal::align_up(ple_conv_bytes, 256) + hal::align_up(ple_hist_bytes, 256) +
@@ -764,31 +812,46 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
         hal::align_up(suf_hist_bytes, 256) + hal::align_up(suf_meta_bytes, 256) +
         hal::align_up(w4_q_bytes, 256) + hal::align_up(w4_s_bytes, 256) + 8192;
 
-    uint64_t avail = static_cast<uint64_t>(static_cast<double>(free_vram_bytes) * frac);
-    uint64_t kv_budget = (avail > scratch_bytes + fixed_state_no_pt + 512ULL * 1024 * 1024)
-                             ? (avail - scratch_bytes - fixed_state_no_pt - 512ULL * 1024 * 1024)
-                             : (512ULL * 1024 * 1024);
+    const char* reserve_env = std::getenv("MAGNON_VRAM_RESERVE_MB");
+    const uint64_t target_margin_mb = (reserve_env && std::atoi(reserve_env) >= 128)
+                                          ? static_cast<uint64_t>(std::atoi(reserve_env))
+                                          : 700ULL;
+    const bool graphs_enabled = (config.enable_cuda_graph != 0) &&
+                                (std::getenv("MAGNON_NO_CUDA_GRAPH") == nullptr) &&
+                                !(std::getenv("MAGNON_NO_WARMUP_GRAPHS") != nullptr && std::atoi(std::getenv("MAGNON_NO_WARMUP_GRAPHS")) != 0);
+    // Warmup pre-captures 17 CUDA Graphs + cuBLASLt plans (~180 MiB); add explicit pre-graph headroom
+    // so steady-state free VRAM AFTER warmup_graphs() lands cleanly at >= target_margin_mb (~700 MiB)!
+    const char* graph_hr_env = std::getenv("MAGNON_GRAPH_HEADROOM_MB");
+    const uint64_t graph_headroom_mb = graphs_enabled
+                                           ? (graph_hr_env ? static_cast<uint64_t>(std::max(0, std::atoi(graph_hr_env))) : 180ULL)
+                                           : 64ULL;
+    const uint64_t reserve_bytes = (target_margin_mb + graph_headroom_mb) * 1024ULL * 1024ULL;
+    const uint64_t pt_bytes_cap  = hal::align_up(static_cast<uint64_t>(S) * 262144ULL * sizeof(int32_t), 256);
+    const uint64_t non_kv_needed = fixed_state_no_pt + pt_bytes_cap + reserve_bytes + 16ULL * 1024 * 1024;
+    uint64_t kv_budget = (live_free_b > non_kv_needed)
+                             ? (live_free_b - non_kv_needed)
+                             : (256ULL * 1024 * 1024);
 
     const bool is_bf16_kv = (config.kv_dtype == MAGNON_KV_BF16);
     const uint64_t bytes_per_tok_kv  = is_bf16_kv ? (10ULL * 2 * 512 * sizeof(__nv_bfloat16)) : (10ULL * 2 * (256 + 32));
-    const uint64_t bytes_per_tok_idx = 10ULL * ((128ULL * sizeof(__nv_bfloat16) + 128ULL + sizeof(float)) / 4ULL);
-    const uint64_t bytes_per_tok_pt  = (static_cast<uint64_t>(S) * sizeof(int32_t)) / 4; // conservative upper bound
-    int64_t max_toks = static_cast<int64_t>(kv_budget / (bytes_per_tok_kv + bytes_per_tok_idx + bytes_per_tok_pt));
+    // FP8-only indexer compressed K (no redundant BF16 idx_comp_k copy: saves 640 B/tok = ~1.6 GB at 2.5M tokens!)
+    const uint64_t bytes_per_tok_idx = 10ULL * ((128ULL + sizeof(float)) / 4ULL);
+    int64_t max_toks = static_cast<int64_t>(kv_budget / (bytes_per_tok_kv + bytes_per_tok_idx));
     max_toks = (max_toks / 64) * 64;
-    if (config.max_context_len > 0 && max_toks > config.max_context_len) {
-        max_toks = config.max_context_len;
+    // Allow global KV pool to exceed single-request max_context_len (1M) so concurrent requests & Radix cache
+    // can fill all available VRAM! Individual requests remain capped at max_pages_per_req <= 262144 (1M tokens).
+    if (const char* cap_env = std::getenv("MAGNON_MAX_KV_TOKENS"); cap_env && std::atoll(cap_env) >= 4096) {
+        max_toks = std::min<int64_t>(max_toks, (std::atoll(cap_env) / 64) * 64);
     }
     max_kv_tokens     = static_cast<int>(std::max<int64_t>(max_toks, 4096));
     max_kv_pages      = max_kv_tokens / 4;
     max_pages_per_req = std::min(max_kv_pages, 262144);
 
-    const uint64_t idx_comp_bytes     = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * 128 * sizeof(__nv_bfloat16);
     const uint64_t idx_comp_fp8_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * 128 * sizeof(uint8_t);
     const uint64_t idx_comp_s_bytes   = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * sizeof(float);
     const uint64_t pt_bytes           = static_cast<uint64_t>(S) * max_pages_per_req * sizeof(int32_t);
     state_arena.reserve(
         fixed_state_no_pt +
-        hal::align_up(idx_comp_bytes, 256) +
         hal::align_up(idx_comp_fp8_bytes, 256) +
         hal::align_up(idx_comp_s_bytes, 256) +
         hal::align_up(pt_bytes, 256) + 4096
@@ -826,7 +889,7 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
         talloc(suffix_ws.stats,         4 * sizeof(int64_t));
     }
     talloc(kv_page_table,  pt_bytes);
-    talloc(idx_comp_k,     idx_comp_bytes);
+    idx_comp_k = nullptr;
     talloc(idx_comp_k_fp8, idx_comp_fp8_bytes);
     talloc(idx_comp_k_s,   idx_comp_s_bytes);
     talloc(w4_lm_idx.w_w4,     w4_q_bytes);
@@ -1277,7 +1340,7 @@ void Qwen4Runtime::forward_single_seq(
 
             backend.linear_bf16(mixed, lw.qsa.idx_qk_proj, idx_qk, T, streams, s);
             __nv_bfloat16* pend_k = idx_pending_k + (static_cast<size_t>(qi) * max_mamba_slots + mamba_slot) * 4 * 128;
-            __nv_bfloat16* comp_k = idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128;
+            __nv_bfloat16* comp_k = idx_comp_k ? (idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128) : nullptr;
             uint8_t* comp_k_fp8   = idx_comp_k_fp8 + static_cast<size_t>(qi) * max_kv_pages * 128;
             float*   comp_k_s     = idx_comp_k_s + static_cast<size_t>(qi) * max_kv_pages;
             sm89::qsa_indexer_prefill_paged_sm89(
@@ -1577,7 +1640,7 @@ void Qwen4Runtime::forward_batched_decode_verify(
             backend.linear_bf16(mixed, lw.qsa.idx_qk_proj, idx_qk, M, streams, s);
             __nv_bfloat16* pend_layer  = idx_pending_k + static_cast<size_t>(qi) * max_mamba_slots * 4 * 128;
             __nv_bfloat16* pinter_layer = spec_idx_pend_inter + static_cast<size_t>(qi) * max_slots * 8 * 4 * 128;
-            __nv_bfloat16* comp_k = idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128;
+            __nv_bfloat16* comp_k = idx_comp_k ? (idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128) : nullptr;
             uint8_t* comp_k_fp8   = idx_comp_k_fp8 + static_cast<size_t>(qi) * max_kv_pages * 128;
             float*   comp_k_s     = idx_comp_k_s + static_cast<size_t>(qi) * max_kv_pages;
             sm89::qsa_indexer_batched_paged_sm89(
@@ -1829,6 +1892,23 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
     float* cur_gates = nullptr;
     float* nxt_gates = hc_gates_a;
 
+    // Block-128 / Per-Channel FP8 dense linear helper (660 TF FP8-PC for M>=128, W8A16/DF11 below!)
+    auto run_b128_or_bf16 = [&](const __nv_bfloat16* x, const ir::LinearWeight& lw, __nv_bfloat16* y,
+                                int rows, uint8_t* aq, float* as, cudaStream_t st, bool x_quantized = false) {
+        if (lw.fp8_b128 != nullptr) {
+            const auto* fw = reinterpret_cast<const sm89::Fp8B128Weight*>(lw.fp8_b128);
+            if (fw->ready) {
+                sm89::fp8_b128_linear_sm89(x, *fw, y, aq, as, rows, st, x_quantized);
+                return;
+            }
+        }
+        if (rows >= 128 && lw.fp8_qweight != nullptr &&
+            launch_fp8_prefill_gemm_bf16(x, lw, y, rows, aq, as, streams, st, /*apply_scale=*/true)) {
+            return;
+        }
+        backend.linear_bf16(x, lw, y, rows, streams, st);
+    };
+
     for (int l = 0; l < Qwen4Config::NUM_LAYERS; ++l) {
         const auto& lw = w.layers[l];
 
@@ -1871,7 +1951,7 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
         // ---- Attention Block (Ragged GDN or Ragged Dense-TC QSA) ----
         if (!lw.is_qsa) {
             int gi = Qwen4Config::gdn_layer_idx(l);
-            backend.linear_bf16(mixed, lw.gdn.in_proj_qkvzba, proj_buf, M, streams, s);
+            run_b128_or_bf16(mixed, lw.gdn.in_proj_qkvzba, proj_buf, M, pf_fp8_act_q, pf_fp8_act_s, s);
 
             __nv_bfloat16* conv_st_layer = gdn_conv_state + static_cast<size_t>(gi) * max_mamba_slots * 8192 * 3;
             sm89::gdn_conv_silu_split_batched_sm89(
@@ -1893,10 +1973,10 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
                 gdn_o, B, s
             );
             launch_gdn_gated_rmsnorm(gdn_o, gdn_z, lw.gdn.norm.as<__nv_bfloat16>(), gdn_o, M, Qwen4Config::RMS_NORM_EPS, s);
-            backend.linear_bf16(gdn_o, lw.gdn.out_proj, block_out, M, streams, s);
+            run_b128_or_bf16(gdn_o, lw.gdn.out_proj, block_out, M, pf_fp8_act_q, pf_fp8_act_s, s);
         } else {
             int qi = Qwen4Config::qsa_layer_idx(l);
-            backend.linear_bf16(mixed, lw.qsa.qkv_proj, proj_buf, M, streams, s);
+            run_b128_or_bf16(mixed, lw.qsa.qkv_proj, proj_buf, M, pf_fp8_act_q, pf_fp8_act_s, s);
             sm89::qsa_qk_norm_rope_gate_batched_sm89(
                 proj_buf,
                 lw.qsa.q_norm.as<__nv_bfloat16>(), lw.qsa.k_norm.as<__nv_bfloat16>(),
@@ -1907,7 +1987,7 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
 
             backend.linear_bf16(mixed, lw.qsa.idx_qk_proj, idx_qk, M, streams, s);
             __nv_bfloat16* pend_layer = idx_pending_k + static_cast<size_t>(qi) * max_mamba_slots * 4 * 128;
-            __nv_bfloat16* comp_k     = idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128;
+            __nv_bfloat16* comp_k     = idx_comp_k ? (idx_comp_k + static_cast<size_t>(qi) * max_kv_pages * 128) : nullptr;
             uint8_t* comp_k_fp8       = idx_comp_k_fp8 + static_cast<size_t>(qi) * max_kv_pages * 128;
             float*   comp_k_s         = idx_comp_k_s + static_cast<size_t>(qi) * max_kv_pages;
             sm89::qsa_indexer_batched_paged_sm89(
@@ -1938,7 +2018,7 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
                 /*topk_blocks=*/nullptr, qsa_o, B, 1, max_total_len, is_bf16_kv, qsa_sk, s,
                 nullptr, d_ragged_tok_req, d_ragged_tok_pos, M
             );
-            backend.linear_bf16(qsa_o, lw.qsa.o_proj, block_out, M, streams, s);
+            run_b128_or_bf16(qsa_o, lw.qsa.o_proj, block_out, M, pf_fp8_act_q, pf_fp8_act_s, s);
         }
 
         // ---- Fused Attention HC Combine + MLP HC Norm + MLP Gates ----
@@ -1960,9 +2040,9 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
             cudaStream_t aux = streams.compute_aux;
             cudaEventRecord(ev_moe_start, s);
             cudaStreamWaitEvent(aux, ev_moe_start, 0);
-            backend.linear_bf16(mixed, lw.moe.shared_gate_up, shared_gu, M, streams, aux);
+            run_b128_or_bf16(mixed, lw.moe.shared_gate_up, shared_gu, M, aux_fp8_act_q, aux_fp8_act_s, aux);
             launch_shared_swiglu(shared_gu, shared_act, M, Qwen4Config::SHARED_INTER, aux);
-            backend.linear_bf16(shared_act, lw.moe.shared_down, shared_out, M, streams, aux);
+            run_b128_or_bf16(shared_act, lw.moe.shared_down, shared_out, M, aux_fp8_act_q, aux_fp8_act_s, aux);
             cudaEventRecord(ev_sh_done, aux);
 
             sm89::nvfp4_moe_forward_sm89(

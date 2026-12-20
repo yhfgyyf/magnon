@@ -27,6 +27,7 @@ pub enum MagnonPlacement {
     GpuDraft = 1,
     GpuVision = 2,
     HostPinned = 3,
+    GpuTargetTmp = 4,
 }
 
 pub const FLAG_HAS_DF11: u32 = 1 << 0;

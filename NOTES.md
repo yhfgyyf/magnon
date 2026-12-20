@@ -188,3 +188,43 @@
   - `prose_b10`: **`1,120.0`** vs `881.8` (**`+27.0%`**) | `prose_b32`: **`2,558.6`** vs `1,793.8` (**`+42.6%`**)
   - `hh_b1`: **`837.1`** vs `714.4` (`+17.2%`) | `hh_b10`: **`5,270.0`** vs `4,286.6` (`+22.9%`) | `hh_b32`: **`11,336.7`** vs `9,839.5` (`+15.2%`)
   - `pf_94825`: **`28,566.2`** vs `27,703.4` (`+3.1%`) | `pf_110200`: **`28,262.1`** vs `27,405.1` (`+3.1%`)
+
+## M4 VRAM Expansion (`700 MiB` Margin) + L2 Host RAM HiCache Verified Measurements (`tc`, 2026-12-20, 100% Default Config, Isolated Port `30099`, Quiet GPU)
+- **Changes**:
+  - **Freed 160 Redundant Raw BF16 Dense Weights (`+2.82 GB` VRAM)**: Added `MagnonPlacement::GPU_TARGET_TMP = 4` + temporary `gpu_dense_tmp_arena` in `loader.rs` / `engine_c_api.cpp` so the 160 giant attention/GDN/shared BF16 projections (`in_proj_qkvzba`, `out_proj`, `qkv_proj`, `o_proj`, `shared_gate_up`, `shared_down`) are packed on GPU into `W8A16` + `DF11-EXPREL` + `FP8-PC`, detached, and immediately freed in `finalize_load` before KV pool allocation (`MAGNON_KEEP_BF16_DENSE=1` toggle). Wired `DF11` fallback for `M=9..127` in `backend_sm89.cu` and `FP8-PC` (`M>=128`) into `forward_ragged_batched_prefill`.
+  - **Removed Duplicate BF16 `idx_comp_k` (`-640 B/tok`, saves `~1.57 GB` at `2.45M` tokens)**: Kept FP8-only `idx_comp_k_fp8` + `idx_comp_k_s` (`330 B/tok` vs `970 B/tok`) with zero-quant coalesced `uint4` `idx_gather_k_fp8_direct_k` (`2x` less HBM read in prefill) and FP8 decode fallback.
+  - **Tightened Static `scratch_arena` via Safe Phase-Overlay Slab (`2,556.3 MB -> 1,109.0 MB`, `+1.45 GB` VRAM)**: Two-pass `PhaseAlloc` aliases mutually-exclusive Vision / PLE / GDN / QSA / MoE+Shared / LM Head workspaces on `phase_slab` while keeping persistent buffers (`residual`, `normed`, `mixed`, `block_out`, `dflash_aux`, etc.) non-aliased.
+  - **Global KV Expansion (`700 MiB` Safety Margin)**: Removed global `max_context_len` KV cap (preserving per-request `max_pages_per_req <= 262,144` = `1,048,576` tokens), sizing KV directly from live post-scratch `cudaMemGetInfo` minus `MAGNON_VRAM_RESERVE_MB` (`700 MiB`) + `MAGNON_GRAPH_HEADROOM_MB` (`180 MiB`).
+  - **Two-Tier L1 GPU + L2 Host RAM HiCache (`hicache_sm89.cu`, `engine_c_api.cpp`, `magnon-scheduler`)**:
+    - 4 zero-spill `uint4` coalesced page gather/scatter kernels (`FP4_BLOCK16`: `24,480 B/page`, `BF16`: `83,360 B/page`).
+    - Lazy anonymous `mmap` + `MADV_HUGEPAGE` Host pool (`--hicache-host-gb` / `MAGNON_HICACHE_HOST_GB`, default auto up to `16 GiB`, `0 ms` startup, `0` idle RSS) reusing idle `phase_slab[0..16MB)` as GPU bounce (**`0` extra GPU VRAM**).
+    - Full hybrid state checkpointing (`30x` GDN conv/ssm, PLE conv/hist, `10x` `idx_pending_k`, Suffix hist, `5x2` DFlash2 SWA KV, `slot_mrope_delta` = `43.8 MB/slot`) + LRU L1->L2 offload (incl. Mamba-only offload when GPU Mamba slots fill while keeping KV hot in L1) + L2->L1 batch promotion on Radix prefix hit + Prometheus `/metrics` (`magnon_l1_*`, `magnon_hicache_*`).
+- **VRAM & Two-Tier KV Capacity (`magnon serve`, 100% Defaults, Port `30099`)**:
+  - Startup steady-state VRAM (after 17 pre-captured CUDA Graphs in `543.2 ms`): **`47,795 MiB used / 49,140 MiB total, 707 MiB free` (`free_vram = 706.9 MiB`)**; post-full-`eval_realworld.py` (`110K` prefill + all on-demand graph buckets): **`47,919 MiB used, 583 MiB free`** (zero OOM, zero leaks).
+  - **Pure L1 GPU VRAM KV Cache**: **`2,445,880 tokens`** (`14.09 GB`, `611,470` pages — **`2.33x`** prior Magnon `1.05M`, **`+26.7%`** larger pure-VRAM KV than SGLang `v2.7.0` `1.93M`!).
+  - **L2 Host RAM HiCache (`16.0 GiB` auto)**: **`2,305,736 tokens`** (`14.11 GB`, `576,434` pages) + **`70` Mamba slots** (`3.07 GB`, `43.8 MB/slot`).
+  - **Combined L1 + L2 KV Capacity**: **`4,751,616 tokens` (`4.75M` tokens)**.
+  - Warm server HTTP `/health` ready: **`20.14–21.99s`**.
+- **Zero-Spill & Functional Gates**:
+  - `scripts/check_zero_spill.sh build/libmagnon_engine.so`: **`292 / 292` kernels PASS (`LDL=0, STL=0`)**.
+  - `tests/test_df11_parity`: **`TOTAL FAILS: 0`**.
+  - `verify-tokenizer`: **`15/15` raw + `5/5` chat = `100% BIT-EXACT`**.
+  - `audit-bf16 --teacher-force` (`BF16 KV + FP32 SSM`): **Top-1 `272/276 (98.55%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob| = 0.02900`**.
+  - `audit-bf16 --fp4-kv --bf16-ssm --teacher-force` (Serve Config): **Top-1 `271/276 (98.19%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob| = 0.03231`** (beats prior `0.03597`).
+  - `audit-dflash2 --fp4-kv --bf16-ssm`: **`4/6` exact golden matches** (same as baseline).
+  - `audit-vision` (`MAGNON_MOE_DET_C2=1`): **`EXACT MATCH (" Red and blue.")`**, `ViT=79.2ms`, `step 4 <|im_end|> |dlp|=0.00004`.
+  - `tests/test_server_m2.sh`: **`10/10` endpoints PASS**.
+  - `tests/test_hicache.py` (`MAGNON_MAX_KV_TOKENS=10240 MAGNON_HICACHE_HOST_GB=1`): `B=1` L2->L1 restore **`68.1 ms` vs `197.2 ms` cold (`2.90x` faster)**, **`|dlp0| = 0.0000000`**, `exact=True`; concurrent `B=4` (`4/4` exact, `168.9ms`) & `B=8` (`8/8` exact, `13` offloads / `11` restores, `14,966` pages offloaded / `12,692` pages restored); `/flush_cache` `0` leaked L1/L2 pages & Mamba slots.
+- **EXACT SGLang `bench_true_hh.py` (`--bs 1 10 24 32 --max-tokens 512`, Isolated Port `30099`, All-Time Highs)**:
+  - `HH B= 1`: **`1,159.7 tok/s`** (`6.90 ms/step`, **`+50.3%`** vs SGLang `771.7`)
+  - `HH B=10`: **`6,983.3 tok/s`** (`11.46 ms/step`, **`+52.7%`** vs SGLang `4,572.2`)
+  - `HH B=24`: **`12,937.7 tok/s`** (`14.84 ms/step`, **`+47.7%`** vs SGLang `8,760.0`)
+  - `HH B=32`: **`14,919.9 tok/s`** (`17.16 ms/step`, **`+52.7%`** vs SGLang `9,771.6`)
+- **EXACT SGLang `eval_realworld.py` (100% Default, Isolated Port `30099`, `0` parity mismatches, 19/19 Faster than SGLang `v2.7.0`)**:
+  - `edit_t0`: **`1,042.6`** vs `701.3` (**`+48.7%`**) | `edit_t1`: **`1,028.2`** vs `649.5` (**`+58.3%`**)
+  - `b1_prose`: **`351.2`** vs `257.3` (**`+36.5%`**) | `b1_creative_cn`: **`258.9`** vs `199.8` (**`+29.6%`**) | `b1_math`: **`680.4`** vs `557.1` (**`+22.1%`**) | `b1_cn_code`: **`575.5`** vs `542.0` (**`+6.2%`**)
+  - `daily_t0`: **`434.8`** vs `322.9` (**`+34.7%`**) | `daily_t1`: **`322.2`** vs `244.1` (**`+32.0%`**) | `daily_b8_warmed`: **`865.2`** vs `791.0` (**`+9.4%`**)
+  - `coding_b10`: **`1,731.2`** vs `1,640.4` (**`+5.5%`**) | `coding_b24`: **`2,981.6`** vs `2,679.7` (**`+11.3%`**) | `coding_b32`: **`3,242.2`** vs `3,071.2` (**`+5.6%`**)
+  - `prose_b10`: **`1,133.2`** vs `881.8` (**`+28.5%`**) | `prose_b32`: **`2,553.4`** vs `1,793.8` (**`+42.3%`**)
+  - `hh_b1`: **`839.0`** vs `714.4` (**`+17.4%`**) | `hh_b10`: **`5,549.3`** vs `4,286.6` (**`+29.5%`**) | `hh_b32`: **`11,412.5`** vs `9,839.5` (**`+16.0%`**)
+  - `pf_94825`: **`28,407.6`** vs `27,703.4` (**`+2.5%`**) | `pf_110200`: **`28,204.1`** vs `27,405.1` (**`+2.9%`**)

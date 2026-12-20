@@ -389,7 +389,7 @@ __global__ void tree_compact_qsa_kv_and_compress_k(
     // Step 2: Replay winning path raw indexer K (stored in slot 0 of spec_idx_pend_inter) -> update pending_k + compress completed blocks!
     __nv_bfloat16* pend = idx_pending_k_all + (static_cast<int64_t>(qi) * max_mamba_slots + mslot) * 512;
     const __nv_bfloat16* raw_inter = spec_idx_pend_inter + (static_cast<int64_t>(qi) * max_slots + rslot) * 8 * 512;
-    __nv_bfloat16* comp_k     = idx_comp_k_all + static_cast<int64_t>(qi) * max_kv_pages * 128;
+    __nv_bfloat16* comp_k     = idx_comp_k_all     ? (idx_comp_k_all     + static_cast<int64_t>(qi) * max_kv_pages * 128) : nullptr;
     uint8_t*       comp_k_fp8 = idx_comp_k_fp8_all ? (idx_comp_k_fp8_all + static_cast<int64_t>(qi) * max_kv_pages * 128) : nullptr;
     float*         comp_k_s   = idx_comp_k_s_all   ? (idx_comp_k_s_all   + static_cast<int64_t>(qi) * max_kv_pages)       : nullptr;
     const __nv_bfloat16* k_norm_w = idx_k_norm_ptrs[qi];
@@ -429,7 +429,9 @@ __global__ void tree_compact_qsa_kv_and_compress_k(
                 ov = sk[j] * rope_sin[block_pos * 32 + j] + sk[d] * rope_cos[block_pos * 32 + j];
             }
             int phys_blk = tv_page_to_phys(pt_row, pos >> 2);
-            comp_k[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+            if (comp_k) {
+                comp_k[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+            }
             if (comp_k_fp8 && comp_k_s) {
                 float amax = fabsf(ov);
 #pragma unroll

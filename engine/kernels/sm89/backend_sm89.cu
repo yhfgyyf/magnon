@@ -455,10 +455,12 @@ public:
             const char* e = std::getenv("MAGNON_DF11_MAX_M");
             return e ? std::atoi(e) : 96;
         }();
-        if (!no_df11 && M > 0 && M <= df11_max_m && w.df11_lut12 != nullptr) {
+        const bool must_avoid_raw = !w.raw_bf16.valid();
+        if ((!no_df11 || must_avoid_raw) && M > 0 && (M <= df11_max_m || must_avoid_raw) && w.df11_lut12 != nullptr) {
             const auto* dw = reinterpret_cast<const magnon::sm89::Df11Lut12Weight*>(w.df11_lut12);
             // Cold-DRAM proven winner dispatch: DF11-EXPREL vs exhaustively-tuned LtPlanCache
             const bool use_df11 = dw->ready && (
+                must_avoid_raw ||
                 (M <= 64) ||
                 (M <= 96 && (dw->N >= 4096 || dw->K <= 512 || (dw->N == 256 && dw->K == 2048))) ||
                 (M <= 256 && dw->N >= 4096)
@@ -476,6 +478,11 @@ public:
                 );
                 return;
             }
+        }
+        if (!w.raw_bf16.valid()) {
+            std::fprintf(stderr, "[magnon] FATAL: linear_bf16 called with freed raw_bf16 and no packed weight (M=%d, N=%lld, K=%lld)\n",
+                         M, (long long)w.out_features, (long long)w.in_features);
+            std::abort();
         }
         run_cublaslt_bf16_tn(
             streams.cublaslt, streams.cublaslt_workspace, streams.cublaslt_ws_bytes,

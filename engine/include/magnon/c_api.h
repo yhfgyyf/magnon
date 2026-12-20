@@ -159,6 +159,12 @@ MagnonStatus magnon_engine_begin_load(
     uint64_t host_ple_bytes
 );
 
+// Reserve temporary GPU arena for redundant raw BF16 dense weights (released during finalize_load!)
+MagnonStatus magnon_engine_reserve_tmp_dense(
+    MagnonEngine* engine,
+    uint64_t gpu_dense_tmp_bytes
+);
+
 // Async H2D copy from Rust pinned staging buffer into GPU/Host arena at precomputed offset
 MagnonStatus magnon_engine_upload_blob_async(
     MagnonEngine* engine,
@@ -260,6 +266,36 @@ MagnonStatus magnon_engine_eval_last_logits(
 MagnonStatus magnon_engine_clone_mamba_state(MagnonEngine* engine, int32_t src_slot, int32_t dst_slot);
 MagnonStatus magnon_engine_reset_req_slot(MagnonEngine* engine, int32_t req_slot);
 MagnonStatus magnon_engine_get_stats(MagnonEngine* engine, MagnonEngineStats* out_stats);
+
+// L2 Host RAM HiCache (Zero extra GPU VRAM: uses idle phase_slab bounce + pinned DMA)
+MagnonStatus magnon_engine_hicache_init(
+    MagnonEngine* engine,
+    uint64_t host_budget_bytes,
+    int32_t* out_l2_kv_pages,
+    int32_t* out_l2_mamba_slots
+);
+MagnonStatus magnon_engine_hicache_offload_pages(
+    MagnonEngine* engine,
+    const int32_t* gpu_page_ids,
+    const int32_t* l2_page_ids,
+    int32_t num_pages
+);
+MagnonStatus magnon_engine_hicache_load_pages(
+    MagnonEngine* engine,
+    const int32_t* l2_page_ids,
+    const int32_t* gpu_page_ids,
+    int32_t num_pages
+);
+MagnonStatus magnon_engine_hicache_offload_mamba(
+    MagnonEngine* engine,
+    int32_t gpu_mamba_slot,
+    int32_t l2_mamba_slot
+);
+MagnonStatus magnon_engine_hicache_load_mamba(
+    MagnonEngine* engine,
+    int32_t l2_mamba_slot,
+    int32_t gpu_mamba_slot
+);
 
 #ifdef __cplusplus
 }

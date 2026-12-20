@@ -214,7 +214,7 @@ async fn list_models(State(st): State<Arc<ServerState>>) -> Json<Value> {
             "object": "model",
             "created": unix_now(),
             "owned_by": "magnon",
-            "max_model_len": st.scheduler.max_kv_tokens
+            "max_model_len": st.scheduler.max_kv_tokens.min(1_048_576)
         }]
     }))
 }

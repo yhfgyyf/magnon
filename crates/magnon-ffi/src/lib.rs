@@ -224,6 +224,11 @@ unsafe extern "C" {
         host_ple_bytes: u64,
     ) -> i32;
 
+    pub fn magnon_engine_reserve_tmp_dense(
+        engine: *mut MagnonEngineOpaque,
+        gpu_dense_tmp_bytes: u64,
+    ) -> i32;
+
     pub fn magnon_engine_upload_blob_async(
         engine: *mut MagnonEngineOpaque,
         placement: u32,
@@ -320,6 +325,35 @@ unsafe extern "C" {
     pub fn magnon_engine_get_stats(
         engine: *mut MagnonEngineOpaque,
         out_stats: *mut MagnonEngineStats,
+    ) -> i32;
+
+    pub fn magnon_engine_hicache_init(
+        engine: *mut MagnonEngineOpaque,
+        host_budget_bytes: u64,
+        out_l2_kv_pages: *mut i32,
+        out_l2_mamba_slots: *mut i32,
+    ) -> i32;
+    pub fn magnon_engine_hicache_offload_pages(
+        engine: *mut MagnonEngineOpaque,
+        gpu_page_ids: *const i32,
+        l2_page_ids: *const i32,
+        num_pages: i32,
+    ) -> i32;
+    pub fn magnon_engine_hicache_load_pages(
+        engine: *mut MagnonEngineOpaque,
+        l2_page_ids: *const i32,
+        gpu_page_ids: *const i32,
+        num_pages: i32,
+    ) -> i32;
+    pub fn magnon_engine_hicache_offload_mamba(
+        engine: *mut MagnonEngineOpaque,
+        gpu_mamba_slot: i32,
+        l2_mamba_slot: i32,
+    ) -> i32;
+    pub fn magnon_engine_hicache_load_mamba(
+        engine: *mut MagnonEngineOpaque,
+        l2_mamba_slot: i32,
+        gpu_mamba_slot: i32,
     ) -> i32;
 }
 
@@ -418,6 +452,13 @@ impl EngineHandle {
                 )
             },
             "magnon_engine_begin_load",
+        )
+    }
+
+    pub fn reserve_tmp_dense(&mut self, gpu_dense_tmp_bytes: u64) -> Result<()> {
+        check(
+            unsafe { magnon_engine_reserve_tmp_dense(self.ptr, gpu_dense_tmp_bytes) },
+            "magnon_engine_reserve_tmp_dense",
         )
     }
 
@@ -678,6 +719,79 @@ impl EngineHandle {
             "magnon_engine_decode_step",
         )?;
         Ok(res)
+    }
+
+    pub fn hicache_init(&mut self, host_budget_bytes: u64) -> Result<(usize, usize)> {
+        let mut l2_pages: i32 = 0;
+        let mut l2_mamba: i32 = 0;
+        check(
+            unsafe {
+                magnon_engine_hicache_init(
+                    self.ptr,
+                    host_budget_bytes,
+                    &mut l2_pages,
+                    &mut l2_mamba,
+                )
+            },
+            "magnon_engine_hicache_init",
+        )?;
+        Ok((l2_pages.max(0) as usize, l2_mamba.max(0) as usize))
+    }
+
+    pub fn hicache_offload_pages(&mut self, gpu_pages: &[i32], l2_pages: &[i32]) -> Result<()> {
+        if gpu_pages.is_empty() {
+            return Ok(());
+        }
+        if gpu_pages.len() != l2_pages.len() {
+            bail!("hicache_offload_pages length mismatch");
+        }
+        check(
+            unsafe {
+                magnon_engine_hicache_offload_pages(
+                    self.ptr,
+                    gpu_pages.as_ptr(),
+                    l2_pages.as_ptr(),
+                    gpu_pages.len() as i32,
+                )
+            },
+            "magnon_engine_hicache_offload_pages",
+        )
+    }
+
+    pub fn hicache_load_pages(&mut self, l2_pages: &[i32], gpu_pages: &[i32]) -> Result<()> {
+        if l2_pages.is_empty() {
+            return Ok(());
+        }
+        if l2_pages.len() != gpu_pages.len() {
+            bail!("hicache_load_pages length mismatch");
+        }
+        check(
+            unsafe {
+                magnon_engine_hicache_load_pages(
+                    self.ptr,
+                    l2_pages.as_ptr(),
+                    gpu_pages.as_ptr(),
+                    l2_pages.len() as i32,
+                )
+            },
+            "magnon_engine_hicache_load_pages",
+        )
+    }
+
+    pub fn hicache_offload_mamba(&mut self, gpu_mamba_slot: i32, l2_mamba_slot: i32) -> Result<()> {
+        check(
+            unsafe {
+                magnon_engine_hicache_offload_mamba(self.ptr, gpu_mamba_slot, l2_mamba_slot)
+            },
+            "magnon_engine_hicache_offload_mamba",
+        )
+    }
+
+    pub fn hicache_load_mamba(&mut self, l2_mamba_slot: i32, gpu_mamba_slot: i32) -> Result<()> {
+        check(
+            unsafe { magnon_engine_hicache_load_mamba(self.ptr, l2_mamba_slot, gpu_mamba_slot) },
+            "magnon_engine_hicache_load_mamba",
+        )
     }
 
     pub fn raw(&self) -> *mut MagnonEngineOpaque {

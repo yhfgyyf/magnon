@@ -25,10 +25,11 @@ enum class MagnonDType : uint32_t {
 };
 
 enum class MagnonPlacement : uint32_t {
-    GPU_TARGET   = 0,
-    GPU_DRAFT    = 1,
-    GPU_VISION   = 2,
-    HOST_PINNED  = 3,   // PLE 20.48GB table on 48GB GPU (or GPU_TARGET on 96GB GPU)
+    GPU_TARGET     = 0,
+    GPU_DRAFT      = 1,
+    GPU_VISION     = 2,
+    HOST_PINNED    = 3,   // PLE 20.48GB table on 48GB GPU (or GPU_TARGET on 96GB GPU)
+    GPU_TARGET_TMP = 4,   // Temporary BF16 dense weights freed right after DF11/W8A16/FP8-PC packing
 };
 
 #pragma pack(push, 1)
