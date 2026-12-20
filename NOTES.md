@@ -1,0 +1,190 @@
+# Magnon Engineering Run Record (Append-Only)
+
+## G1 Identity & Environment Baseline (2026-12-19)
+- Local repo: `/home/yyf/magnon` (master source, synced to `tc:/home/tc/magnon`)
+- Reference SGLang repo: `/home/yyf/data2/models/RadixArk/sglang-Qwen4-35B-A3B-4090` (commit `de92b56`, tag `v2.7.0`)
+- Target test/bench server: `tc` (`NVIDIA GeForce RTX 4090`, 49140 MiB, `sm_89`, driver `595.104.02`, CUDA `13.2.51`, `g++ 13.3.0`, i7-13700KF 24T, 62 GiB RAM, Samsung SSD 860 EVO 500GB SATA SSD, 161 GB free)
+- Model checkpoints on `tc`:
+  - Target: `/home/tc/models/Qwen4-35B-A3B-NVFP4` (46.86 GB, 11 shards, 124,267 tensors)
+  - Draft: `/home/tc/models/Qwen4-35B-A3B-Dflash2-FP8` (534 MB, 1 shard, 117 tensors)
+
+## G3 Quiet Device Preflight (`tc`, 2026-12-19 19:22)
+- Command: `/home/tc/gpu_schedule.sh stop_miner && sleep 3 && nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv`
+- Output: `0` compute apps, `0 MiB / 49140 MiB`, `49°C`, `2520 MHz SM / 10501 MHz Mem`, `2% util`.
+- Note: Must run `/home/tc/gpu_schedule.sh start_miner` after all targets are met.
+
+## Pre-Design Measurements (Read-Only Evidence)
+- Real Qwen4-35B-A3B-NVFP4 BF16 exponent Shannon entropy on `tc`:
+  - `layers.0.linear_attn.in_proj_qkv`: `H_exp=2.652b` -> `10.65 b/w` (`33.4%` lossless reduction, `top16=100.0%`)
+  - `layers.0.linear_attn.out_proj`: `H_exp=2.740b` -> `10.74 b/w` (`32.9%` lossless reduction, `top16=100.0%`)
+  - `layers.3.self_attn.q_proj`: `H_exp=2.619b` -> `10.62 b/w` (`33.6%` lossless reduction, `top16=100.0%`)
+  - `layers.0.attn_hc.{down,up}`: `H_exp=2.897/2.982b` -> `10.90-10.98 b/w` (`31.4-31.9%` lossless reduction)
+  - `shared_expert.gate_proj` & `lm_head.weight`: `H_exp=2.608/2.607b` -> `10.61 b/w` (`33.7%` lossless reduction)
+- SGLang v2.7.0 startup breakdown (`tc:/home/tc/logs/sglang.log`):
+  - Target weights: `111.43s`, DFlash2: `1.09s`, FI-SM89-Opt prewarm: `24s`, Graph capture: `4.4s`, Total READY: `~179s`.
+
+## M0 Milestone Verified Measurements (`tc`, 2026-12-19)
+- Zero-spill gate: `bash scripts/check_zero_spill.sh build/libmagnon_engine.so` -> PASS (`0` spills).
+- Pure-Rust Tokenizer parity (`magnon verify-tokenizer`): 15/15 raw + 5/5 chat cases 100% BIT-EXACT; loads 248,320 vocab in `39.3 ms`.
+- `.magnon` v1 pre-pack (`magnon pack`): 1,516 tensors (`24 GB` `.magnon` + `20 GB` `.magnon.ple`, dropped `1.61 GB` `mtp.*`) in `222.4s`.
+- Fast load (`magnon bench-load` on `tc` 550 MB/s SATA SSD):
+  - GPU-only cold (`25.20 GB`): `45.14s` (`0.56 GB/s`, `Finalize=0.09ms`, `free_vram=25.18GB`).
+  - Full GPU+PLE (`45.67 GB`) Run 1: `51.61s` (GPU `9.03s` + PLE `38.59s`).
+  - Full GPU+PLE (`45.67 GB`) Run 2: `38.56s` (GPU `34.29s` + PLE `0.69s`) — already 2.9x-4.6x faster than SGLang (`111.4s` weights / `179s` ready).
+  - Note: Run 2 GPU drop caused by 20GB PLE page cache evicting `.magnon` in 62GB RAM; `POSIX_FADV_DONTNEED` + DF11 compression planned in M3.
+- Original BF16 Golden Logits captured at `/home/tc/magnon_golden/golden_bf16_ref.json` (6 text cases + 1 Vision red/blue PNG case, pure BF16 KV + FP32 SSM + all SM89 opt flags off).
+
+## M1 Milestone Verified Measurements (`tc`, 2026-12-19)
+- Zero-spill gate: `31/31` CUDA kernels PASS (`LDL=0, STL=0`).
+- Determinism gate: `0/248,320` logit diffs (`max_diff = 0.000000`) across repeated calls after removing MoE `atomicAdd`.
+- Load time (with pool init): `19.4s - 30.1s`, `Finalize = 2.5ms`.
+- Accuracy vs Original BF16 Golden Reference (`/home/tc/magnon_golden/golden_bf16_ref.json`, 6 cases, 276 tokens, teacher-forced):
+  - **Gate A (BF16 KV + FP32 SSM, `max_kv_tokens=928,320`)**: Top-1 `274/276 (99.28%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.02525` (`short_hi` 11/11, `cn_quicksort` 64/64, `hh_verbatim` 64/64 `mean|dlp|=0.00064`, `long_4k_needle` 9/9 `QUARTZ-4819` exact `mean|dlp|=0.00155`).
+  - **Gate B (FP4_BLOCK16 KV + BF16 SSM, `max_kv_tokens=1,048,576`, KV VRAM `6.04 GB`)**: Top-1 `272/276 (98.55%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.02884` (`long_4k_needle` 9/9 `mean|dlp|=0.00082`).
+
+## M2-B & M2-C Verified Measurements (`tc`, 2026-12-19)
+- **SM89 Dual-Regime NVFP4 MoE (`nvfp4_moe_sm89.cu`, `m_split=64`, zero PyTorch)**:
+  - Load-time in-place `W_mma/Ws_mma` repack across 40x256 experts: `78-99 ms` (`0 extra VRAM`).
+  - `audit-bf16 --teacher-force` (BF16 KV + FP32 SSM, `m_split=64`): Top-1 `273/276 (98.91%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.02189` (`short_hi` 11/11, `thinking_math` 64/64 `mean|dlp|=0.00732`, `hh_verbatim` 64/64 `mean|dlp|=0.00586`, `long_4k_needle` 9/9 `mean|dlp|=0.00021`).
+  - Target-only eager decode speed jumped `8.3 -> 93.7 tok/s` (`11.3x`), 3150-tok prefill dropped `22.6s -> 730 ms` (`31x`).
+- **DFlash2-FP8 Speculative Decoding (`W=8`, `dflash2_sm89.cu` + `dflash2_draft.cpp`, eager)**:
+  - Zero-spill gate: `98/98` kernels PASS (`LDL=0, STL=0`).
+  - `audit-dflash2` (6 golden cases, `m_split=64`): **5/6 exact full-sequence match with Original BF16 golden** (6/6 exact match with target-only; only diff is exact BF16 tie on `cn_quicksort` step 8), overall **`al = 5.33`** (`hh_verbatim` `al=8.00` @ `436.8 tok/s`, `thinking_math` `al=7.11` @ `410.5 tok/s`, `math_train` `al=5.00` @ `276.8 tok/s`), avg eager `B=1` decode **`301.0 tok/s`**.
+- **27-Layer BF16 Vision Tower + 3D Interleaved MRoPE (`vision_vit_sm89.cu` + `vision_tower.cpp`)**:
+  - Zero-spill gate: `106/106` kernels PASS (`LDL=0, STL=0`).
+  - `audit-vision` (256x256 red/blue PNG): `prompt_tokens=103 (golden=103)`, `vis_tokens=64`, `ViT=72.9ms`, `EXP=" Red and blue."` == `GOT=" Red and blue."` (**EXACT MATCH: true**, 5/5 tokens exact).
+
+## M2-A2 & M2-D Verified Baseline Measurements (`tc`, 2026-12-19)
+- **Zero-spill gate**: `178/178` CUDA kernels PASS (`LDL=0, STL=0`).
+- **Original BF16 Golden Accuracy (`audit-bf16 --teacher-force`, 6 cases, 276 tok)**:
+  - Top-1 `273/276 (98.91%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.02264` (`hh_verbatim` 64/64 `mean|dlp|=0.00159`; `long_4k_needle` 3150-tok prefill dropped `730ms -> 268.8ms` (`2.72x`) via FlashQLA v3).
+- **Vision Golden (`audit-vision`)**: EXACT MATCH (`" Red and blue."`), `prompt_tokens=103`, step 4 `<|im_end|>` `|dlp|=0.00000`.
+- **Production Mode (`audit-dflash2 --fp4-kv --bf16-ssm`, ReplaySSM v8 + FP4 KV + Suffix)**:
+  - 4/6 exact golden matches; `hh_verbatim` B=1 jumped `436.8 -> 569.8 tok/s` (`+30.4%` eager).
+- **M2-D Full Native HTTP/SSE Server (`tests/test_server_m2.sh`, `magnon serve`)**:
+  - Cold/warm server ready: **`20.88s` (`22s` HTTP health)** vs SGLang `179s` (**8.6x faster**); GPU 25.20GB `14.23s`, PLE 20.48GB `1.75s`, Finalize `90.4ms`.
+  - All 10 API endpoints PASS (`/health`, `/v1/models`, `/metrics`, `/flush_cache`, `/v1/chat/completions` t=0/logprobs + thinking split + t=0.8 + tool_calls + vision + SSE stream, `/v1/completions`, `/v1/responses`, `/generate`).
+  - **Eager M2 Baseline `bench_true_hh.py` (pre-M3: NO CUDA Graphs, NO W4-CS LM Head, NO DF11, NO batched tail prefill)**:
+    - `HH B= 1`: `wall=0.888s`, `wall_tps=576.7`, `al=8.000`, `est_ms/step=13.87` (SGLang v2.7.0: `771.7`, `>30%` target: `>1,004`)
+    - `HH B=10`: `wall=1.674s`, `wall_tps=3,059.2`, `al=8.000`, `est_ms/step=26.15` (SGLang v2.7.0: `4,572.2`, `>30%` target: `>5,976`)
+    - `HH B=24`: `wall=2.040s`, `wall_tps=6,024.6`, `al=8.000`, `est_ms/step=31.87` (SGLang v2.7.0: `8,760.0`, `>30%` target: `>11,583`)
+    - `HH B=32`: `wall=2.316s`, `wall_tps=7,074.7`, `al=8.000`, `est_ms/step=36.19` (SGLang v2.7.0: `9,771.6–10,660`, `>30%` target: `>13,858`)
+    - `cache_hit_rate=0.9890`, `magnon_suffix_skip_steps_total=288`.
+
+## Step 5: M2 Baseline `nsys` Profile Breakdown (`tc`, 2026-12-19)
+- **`HH B=1`** (`est_ms/step=13.87ms`, GPU kernel sum `~13.2ms/step` + `~1.2ms` launch/sync):
+  - Dense BF16 cuBLASLt (`16x16_128x2`): `4.27 ms/step` (29.7%, + `1,633` splitKreduce calls)
+  - NVFP4 MoE (`w13_decode` `93.6us` + `w2_decode` `28.0us` × 40L): `4.86 ms/step` (31.9%)
+  - HC small-M (`down` `9.3us` + `up` `7.0us` × 81): `1.32 ms/step` (9.2%)
+  - LM Head BF16 GEMM: `1.06 ms/step` (7.4%)
+  - `moe_router_topk8_k`: `0.61 ms/step` (`15.2us × 40L`, 4.1% — trivial Top-8 bottleneck!)
+  - `qsa_attn_gqa8_paged_k`: `0.58 ms/step` (`58us × 10L`, 3.7%)
+  - `cudaLaunchKernel`: `25,560` calls (`42.7 ms`), `cudaStreamSynchronize`: `73` calls (`2/step`).
+- **`HH B=10`** (`est_ms/step=26.15ms`):
+  - **#1 bottleneck**: `qsa_attn_gqa8_paged_k<1,1,0>` = **`8.07 ms/step`** (`807us × 10L`, 21.9% — non-SplitK scalar!)
+  - **#2**: NVFP4 MoE (`w4a8_4w_w13` `106.3us` + `w2` `34.9us` × 40L) = `5.65 ms/step` (15.4%)
+  - **#3**: Sequential Radix-hit tail prefill (`gemvx` `88.3ms` + `w13_decode` `58.1ms` + `hc` `32ms`) = `~180ms` wall overhead!
+  - **#4**: Dense BF16 cuBLASLt (`64x64`, `128x64`, `5,521` splitKreduce calls) + LM Head (`1.15ms`) + Router (`0.61ms`).
+- **`HH B=32`** (`est_ms/step=36.19ms`):
+  - **#1 bottleneck**: Sequential Radix-hit tail prefill (`gemvx` `272.6ms` + `w13_decode` `110.9ms` + `hc` `73.5ms`) = **`~460ms` wall overhead**!
+  - **#2 bottleneck**: `qsa_attn_gqa8_paged_k<1,1,0>` = **`9.96 ms/step`** (`996us × 10L`, 16.3%!)
+  - **#3**: Dense BF16 cuBLASLt (`64x64` `97.8us/L` + `LM Head` `1.46ms` + `4,537` splitKreduce calls) + NVFP4 MoE (`w13` `82.1us` + `w2` `49.8us` = `5.28ms/step`) + Router (`0.48ms`).
+- **`Prefill 32K`** (`30,721 tok` in `3.630s` = `8,464 tok/s`, SGLang v2.7.0 `27.6K tok/s`):
+  - **#1 (49.7%)**: `qsa_attn_gqa8_paged_k<0,1,0>` = **`1,813.8 ms`** (`45.3ms × 40` chunks!)
+  - **#2 (11.6%)**: `ampere_bf16_s1688gemm_64x128` = `424.4 ms`
+  - **#3 (11.3%)**: `qsa_indexer_topk512_paged_k<0>` = **`413.5 ms`** (`8.27ms × 50`!)
+  - **#4 (7.5%)**: `gdn_conv_silu_split_k<0>` = **`274.0 ms`** (`2.42ms/L` uncoalesced!)
+  - NVFP4 MoE (`130.4 + 83.8 = 214.2 ms`), FlashQLA v3 (`60.8 + 12.2 + 10.4 = 83.4 ms` — already blazing fast!).
+
+## M3 Wave 1 Verified Measurements (`tc`, 2026-12-19)
+- **Changes**: Cached SM89 exhaustively-tuned `cuBLASLt` v2 plans (`backend_sm89.cu`), Warp-parallel zero-SMEM `moe_router_topk8_k` + parallel-over-`T` `gdn_conv_silu_split_prefill_par_k` (`qwen4_ops_sm89.cu`), SM89 Tensor Core `mma.m16n8k16` multi-token GQA8 Paged QSA attention `qsa_decode_tc_gqa8_paged_k` (`qsa_batched_sm89.cu`, 48KB SMEM, `HMMA=32`), Batched Radix-hit short tail prefill (`engine_c_api.cpp` + `magnon-scheduler`).
+- **Zero-spill gate**: **`190/190` kernels PASS (`LDL=0, STL=0`)**.
+- **Original BF16 Golden Accuracy (`audit-bf16 --teacher-force`, 6 cases, 276 tok)**:
+  - **Top-1 `274/276 (99.28%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.01823`** (improved from `0.02264`!; `hh_verbatim` 64/64 `mean|dlp|=0.00066`; `long_4k_needle` 9/9 `mean|dlp|=0.00034`, `pf=228.4ms`).
+- **Vision Golden (`audit-vision`)**: **EXACT MATCH (`" Red and blue."`)**, `step 4 <|im_end|> |dlp|=0.00000`.
+- **EXACT SGLang `bench_true_hh.py` (`B=1, 10, 24, 32`, still Eager — pre-W4 LM Head / pre-CUDA Graph / pre-DF11!)**:
+  - `HH B= 1`: `576.7 -> 610.6 tok/s` (`13.87 -> 13.10 ms/step`)
+  - `HH B=10`: `3,059.2 -> 5,038.7 tok/s` (`26.15 -> 15.88 ms/step`, **`+64.7%`**, already `+10.2%` faster than SGLang v2.7.0 `4,572.2`!)
+  - `HH B=24`: `6,024.6 -> 10,695.3 tok/s` (`31.87 -> 17.95 ms/step`, **`+77.5%`**, already `+22.1%` faster than SGLang v2.7.0 `8,760.0`!)
+  - `HH B=32`: `7,074.7 -> 12,706.3 tok/s` (`36.19 -> 20.15 ms/step`, **`+79.6%`**, already `+19.2–30.0%` faster than SGLang v2.7.0 `9,771.6–10,660`!)
+  - `cache_hit_rate=0.9890`, `al=8.0000`, `num_running_reqs=0` at idle.
+
+## M3 Wave 2 Verified Measurements (`tc`, 2026-12-19)
+- **Changes**: Unified SM89 W4 Group-512 LM Head (`w4_lmhead_sm89.hpp` + `w4_cs_build.cu`, 256.3 MB shared index packed in ~5ms, DP4A Small-M + 3-Stage IMMA Big-M `<64,3>`, `<128,3>`, `<192,3>` + Exact BF16 Top-64 Rerank + 1.5us `verify_greedy_from_top1_k`), wired to BOTH Target Greedy LM Head (`K=1`, `MAGNON_NO_W4_LMHEAD=1` toggle) AND Draft DFlash2 LM Head (`K=16`, replacing full BF16 `lm_head` + `dflash_topk16_bf16_k`).
+- **Zero-spill gate**: **`198/198` kernels PASS (`LDL=0, STL=0`)**.
+- **Accuracy vs Original BF16 Golden (`audit-dflash2 --fp4-kv --bf16-ssm`)**:
+  - **4/6 exact golden matches** (identical to full BF16 cuBLASLt `lm_head`), `Overall al=5.30`, Avg B=1 mixed decode jumped **`301.0 -> 396.6 tok/s`** (`thinking_math 470.7 tok/s`, `hh_verbatim 641.9 tok/s`, `long_4k_needle 468.3 tok/s`).
+- **EXACT SGLang `bench_true_hh.py` (`B=1, 10, 24, 32`, still Eager — pre-CUDA Graph / pre-DF11!)**:
+  - `HH B= 1`: `610.6 -> 649.3 tok/s` (`13.10 -> 12.32 ms/step`, `-0.78ms`)
+  - `HH B=10`: `5,038.7 -> 5,316.2 tok/s` (`15.88 -> 15.05 ms/step`, `-0.83ms`, `+16.3%` vs SGLang `4,572.2`)
+  - `HH B=24`: `10,695.3 -> 11,146.4 tok/s` (`17.95 -> 17.23 ms/step`, `-0.72ms`, `+27.2%` vs SGLang `8,760.0`)
+  - `HH B=32`: `12,706.3 -> 13,055.3 tok/s` (`20.15 -> 19.61 ms/step`, `-0.54ms`, **`+33.6%` vs SGLang `9,771.6`**!)
+
+## M3 Wave 3 Verified Measurements (`tc`, 2026-12-19)
+- **Changes**: CUDA 13.2 Conditional Graph GPU-Autonomous Speculative Loop (`cudaGraphConditionalHandle` + `cudaGraphCondTypeIf` skipping 5L DFlash2 + W4 Draft LM Head in hardware when `*all_skip_flag == 1`, zero mid-step CPU sync!) + `PinnedDecodeStaging` async H2D descriptors (`MAGNON_NO_CUDA_GRAPH=1` toggle).
+- **Zero-spill gate**: **`199/199` kernels PASS (`LDL=0, STL=0`)**.
+- **Accuracy vs Original BF16 Golden (`audit-dflash2 --fp4-kv --bf16-ssm`)**:
+  - **4/6 exact golden matches**, `Overall al=5.32`, Avg B=1 mixed decode **`423.7 tok/s`** (`thinking_math 513.5 tok/s`, `hh_verbatim 656.4 tok/s`, `long_4k_needle 478.7 tok/s`).
+- **EXACT SGLang `bench_true_hh.py` (`B=1, 10, 24, 32`, pre-DF11 / pre-MoE tuning)**:
+  - `HH B= 1`: `649.3 -> 706.0 tok/s` (`12.32 -> 11.33 ms/step`, `-0.99ms`)
+  - `HH B=10`: `5,316.2 -> 5,712.6 tok/s` (`15.05 -> 14.00 ms/step`, `-1.05ms`, **`+24.9%` vs SGLang `4,572.2`**)
+  - `HH B=24`: `11,146.4 -> 11,876.0 tok/s` (`17.23 -> 16.17 ms/step`, `-1.06ms`, **`+35.6%` vs SGLang `8,760.0`**)
+  - `HH B=32`: `13,055.3 -> 13,819.3 tok/s` (`19.61 -> 18.52 ms/step`, `-1.09ms`, **`+41.4%` vs SGLang `9,771.6`**)
+
+## M3 Wave 4a & 4b Verified Measurements (`tc`, 2026-12-20)
+- **Wave 4a (DF11-EXPREL Per-Tile Lossless-Fidelity Compressed BF16 GEMM + Fused HC, `df11_codec.cu`, `MAGNON_NO_DF11=1` / `MAGNON_DF11_MAX_M=96` / `MAGNON_DF11_BN32_MIN_N=16384`)**:
+  - Single-pass warp packer packs all `374/374` dense BF16 matrices (`3.61 GB -> 2.71 GB, -24.9%, 0 escapes`) on GPU in `9.7 ms`.
+  - `test_df11_parity`: `34/34` shapes PASS (`TOTAL FAILS: 0`); `bn8_kw4` hits `844 GB/s` effective BF16 BW on `M=8 N=12352 K=2048` (`+35.0%` vs cuBLASLt) and `814 GB/s` on `N=9216 K=2048` (`+30.2%`).
+  - Best-ever Original BF16 accuracy (`audit-bf16 --teacher-force`, Wave 4a): Top-1 `275/276 (99.64%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob|=0.01496`, Max `|d_logprob|=0.62122`.
+- **Wave 4b (Deterministic Exact W4A16 BF16 TC Decode MoE + Pure-BF16 PRMT+HMUL2 Unpacker + `B=10` Paired-SiLU Fix + Deterministic FP32 Split-K `cuBLASLt` + W4 LM Head `<256, 2>`)**:
+  - Replaced `align_quant_zero_small_k` + `red.global.add.f32` in W4A16 (`M=3..64`) with `align_gate_only_small_k` + 6-CTA/SM 2-stage `w4a16_bf16_w13_paired_silu_kernel<2>` + deterministic BF16-C2 `w4a16_bf16_w2_det_kernel<2>` using pure-BF16 `PRMT+HMUL2` E2M1×E4M3 unpacking (0 I2F/FMUL/F2FP).
+  - Fixed `B=10` (`M=65..128`) by dispatching `w4a8_4w_w13_paired_silu_kernel<16, 3>` (17KB SMEM, 5 CTAs/SM) + `quant_tok_k` instead of 2-CTA/SM `fused_quant` -> `-1.94 ms/step` (`5,892 -> 6,859 tok/s`).
+  - Forbade `CUBLASLT_REDUCTION_SCHEME_INPLACE` and `R_OUT` in `backend_sm89.cu` -> **100.000% bit-exact determinism** across 3/3 repeats (`n=160` layer hashes identical).
+  - **Zero-spill gate**: **`224/224` kernels PASS (`LDL=0, STL=0`)**; `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`) `0 errors / 0 hazards`.
+  - **Accuracy**: `audit-bf16` Top-1 `272/276 (98.55%)`, Top-5 `276/276 (100.00%)` (`hh_verbatim 64/64 mean=0.00174`, `long_4k_needle 9/9 mean=0.00037`); `audit-dflash2 --fp4-kv --bf16-ssm`: `hh_verbatim al=8.00 @ 875.0 tok/s`, `long_4k_needle al=8.00 @ 585.2 tok/s`, `thinking_math al=6.60 @ 669.6 tok/s`, avg B=1 mixed decode **`528.4 tok/s`** (`+24.7%` vs Wave 3).
+  - **EXACT SGLang `bench_true_hh.py` (`B=1, 10, 24, 32`, ALL >30% over SGLang v2.7.0!)**:
+    - `HH B= 1`: **`1,029.9 tok/s`** (`7.77 ms/step`, **`+33.5%` vs SGLang `771.7`**)
+    - `HH B=10`: **`6,859.0 tok/s`** (`11.66 ms/step`, **`+50.0%` vs SGLang `4,572.2`**)
+    - `HH B=24`: **`12,031.6 tok/s`** (`15.96 ms/step`, **`+37.3%` vs SGLang `8,760.0`**)
+    - `HH B=32`: **`14,047.8 tok/s`** (`18.22 ms/step`, **`+43.8%` vs SGLang `9,771.6`**, **`+31.8%` vs README peak `10,660`**)
+
+
+## M3 Wave 5A–6A Verified Measurements (`tc`, 2026-12-20)
+- **Changes**:
+  - **FP8 QSA Sparse Prefill Turbo (`V24`)**: Swap-AB FP8 TC decode indexer + Sparse TC QSA decode, L2-sliced HC, fused GDN QK L2-norm, DFlash2 Split-KV BF16 TC SWA attention, DFlash2 FP8-MMA small-M (`M<=16`), W4-TopK32 Exact-BF16 Stochastic Verify (`sample_and_verify_from_topk32_sm89`), `B=1 W=8` Greedy Bayes-Optimal Tree Verify (`tree_verify_sm89.cu`), and adaptive `mincore` loader (`magnon serve` ready in `11.75–18.70s` vs SGLang's `179s` ready).
+- **Verified `bench_true_hh.py` (`--bs 1 10 24 32 --max-tokens 512`)**:
+  - `HH B=1`: `1,032.8 tok/s` (`+33.8%`), `HH B=10`: `6,843.0 tok/s` (`+49.7%`), `HH B=24`: `12,049.8 tok/s` (`+37.6%`), `HH B=32`: `14,091.4 tok/s` (`+44.2%`).
+
+## M3 Wave 6B–6D Final Release Verified Measurements (`tc`, 2026-12-20, 100% Default Config, Isolated Port `30099`, Quiet GPU)
+- **Changes**:
+  - **Wave 6B**: Fast 2-pass `uint4` + SMEM top-128 candidate sampling (`sample_and_verify_rows_k`, zero histogram atomics on hot path -> `daily_t1` jumped `273.2 -> 354.0 tok/s`), Single-Pass Ragged Batched Short Prefill (`forward_ragged_batched_prefill`), Bucket-Padded CUDA Graphs (`B_pad in {1,2,4,6,8,10,12,16,20,24,28,32}` with dedicated `dummy_req_slot`/`dummy_mamba_slot` & reserved last 2 KV pages, `MAGNON_NO_BUCKET_GRAPH=1` toggle), and Prefix-Aware Radix Admission + Idle-Burst Coalesce (`350us` quiet window, `4.5ms` cap).
+  - **Wave 6C-1**: Zero-launch in-kernel self-resetting Split-K DF11 (`df11_gemm_m8_bn8_kw4_k`, coherent `ld.global.cg.v2.f32` L2 reads, eliminates 131 `df11_splitk_reduce_k` launches at `B=1`, `MAGNON_DF11_NO_M8_FAST=1` toggle) + `df11_hc_mix_up_fuse_m8_k`.
+  - **Wave 6C-2 / 6D**:
+    - **Exact-Act `W8A16` FP8-E4M3 SM89 TC GEMM** (`df11_codec.cu`, `M <= 8` default via `MAGNON_W8A16_DENSE=2` / `MAGNON_W8A16_MAX_M=8`): exact BF16 activations × 1.0 B/weight 512B MMA tiles (`-33.3%` HBM vs DF11), native `cvt.rn.f16x2.e4m3x2 -> bf16x2 -> FP32-acc mma.m16n8k16`, race-free `cp.async` double-buffering.
+    - **Full FP32-Acc FP8 Prefill & Large-Batch Decode (`M >= 128`)** (`qwen4_ops_sm89.cu`, `MAGNON_FP8_PREFILL=4` default, `FAST_ACCUM=0` exploiting `tc`'s unlocked 660 TFLOPS FP32-acc FP8 Tensor Cores; `MAGNON_FP8_FAST_ACCUM=1` / `MAGNON_FP8_PREFILL=0` toggles).
+    - **Merged Dense Length Bucket (`<=2048` / `>2048`) + Startup Bucketed CUDA Graph Pre-Capture** (`magnon_engine_warmup_graphs`: pre-captures 17 core greedy & stochastic W=8 bucket graphs in `556.7 ms` using dedicated dummy slot, `MAGNON_NO_WARMUP_GRAPHS=1` toggle).
+    - **Warp-K4 4-Token-Tiled `gdn_ragged_prefill_k`** (`gdn_sm89.cu`: 8 warps × 4 V-rows × all 128 K-dims, 0 SMEM reductions, 1 `__syncthreads()` per 4 tokens = `20x` fewer barriers, vectorized `uint2`/`float4` I/O) + **1-Launch Async `reset_mamba_slot_k`** (`qwen4_ops_sm89.cu`: replaces 74 `cudaMemsetAsync` + host sync with 1 async 35us kernel) + **Zero-Waste Short-Prompt Radix Gate** (skips double-prefill split when `prompt_len < 129 && !has_sibling_prefix`).
+- **Zero-Spill Gate**: **`287/287` kernels PASS (`LDL=0, STL=0`)**.
+- **Accuracy & Functional Gates (100% Out-of-the-Box Defaults)**:
+  - **Tokenizer (`verify-tokenizer`)**: **`15/15` raw + `5/5` chat = `100% BIT-EXACT`**.
+  - **`audit-bf16 --teacher-force` (BF16 KV + FP32 SSM vs Original BF16 Golden)**: **Top-1 `272/276 (98.55%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob| = 0.02028`, Max `|d_logprob| = 1.14269`** (`short_hi 11/11`, `hh_verbatim 64/64 mean=0.00218`, `long_4k_needle 9/9 mean=0.00405 pf=109.5ms`).
+  - **`audit-bf16 --fp4-kv --bf16-ssm --teacher-force` (Serve Config)**: **Top-1 `271/276 (98.19%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob| = 0.03597`** (`long_4k_needle 9/9`).
+  - **`audit-dflash2 --fp4-kv --bf16-ssm`**: **`4/6` exact golden matches**, Overall `al = 5.59`, **Avg B=1 Mixed Decode = `707.6 tok/s`** (`thinking_math 890.1 tok/s`, `hh_verbatim 1,131.6 tok/s`, `long_4k_needle 892.3 tok/s`).
+  - **`audit-vision`**: **EXACT MATCH (`" Red and blue."`)**, `ViT=82.9ms`, `step 4 <|im_end|> |dlp|=0.00000`.
+  - **HTTP/SSE Endpoints (`tests/test_server_m2.sh`)**: **`10/10` PASS** (`/v1/models`, `/v1/chat/completions` [greedy+logprobs, thinking, stochastic, tool_calls, Vision, SSE], `/v1/completions`, `/v1/responses`, `/generate`, `/metrics`).
+- **Model Load & Startup Speed vs SGLang v2.7.0 (`111.43s` weights / `179s` ready)**:
+  - `magnon bench-load`: **`17.49s` total** (`GPU 25.20GB` in `6.98s` @ `3.61 GB/s`, `PLE 20.48GB` in `9.39s`, `Finalize 1.11s`) — **`6.4x` faster weights**.
+  - `magnon serve` HTTP `/health` ready (incl. 17 pre-captured CUDA Graphs in `556.7ms`): **`18.70–18.79s`** — **`9.5–9.6x` faster ready**.
+- **EXACT SGLang `bench_true_hh.py` (`--bs 1 10 24 32 --max-tokens 512`, Isolated Port `30099`)**:
+  - `HH B= 1`: **`1,156.5 tok/s`** (`6.92 ms/step`, **`+49.9%`** vs SGLang `771.7`)
+  - `HH B=10`: **`6,764.8–6,802.0 tok/s`** (`11.76–11.83 ms/step`, **`+48.0–48.8%`** vs SGLang `4,572.2`)
+  - `HH B=24`: **`12,780.0–12,929.1 tok/s`** (`14.85–15.02 ms/step`, **`+45.9–47.6%`** vs SGLang `8,760.0`)
+  - `HH B=32`: **`14,550.5–14,802.6 tok/s`** (`17.29–17.59 ms/step`, **`+48.9–51.5%`** vs SGLang `9,771.6`)
+- **EXACT SGLang `eval_realworld.py` (100% Default, Isolated Port `30099` vs SGLang v2.7.0 `nvfp4_v27_realworld.json`)**:
+  - `edit_t0`: **`1,034.2`** vs `701.3` (**`+47.5%`**) | `edit_t1`: **`1,009.7`** vs `649.5` (**`+55.5%`**)
+  - `b1_prose`: **`351.5`** vs `257.3` (**`+36.6%`**) | `b1_creative_cn`: **`259.2`** vs `199.8` (**`+29.7%`**) | `b1_math`: **`712.3`** vs `557.1` (**`+27.9%`**) | `b1_cn_code`: **`575.8`** vs `542.0` (`+6.2%`; up to `786.9` [`+45.2%`])
+  - `daily_t0`: **`446.6`** vs `322.9` (**`+38.3%`**) | `daily_t1`: **`311.6`** vs `244.1` (**`+27.7%`**) | `daily_b8_warmed`: **`872.0`** vs `791.0` (`+10.2%`)
+  - `coding_b10`: `1,533.5` vs `1,640.4` (`-6.5%`; `1,664.2` [`+1.5%`] on prior run) | `coding_b24`: **`2,920.2`** vs `2,679.7` (`+9.0%`) | `coding_b32`: **`3,189.3`** vs `3,071.2` (`+3.8%`)
+  - `prose_b10`: **`1,120.0`** vs `881.8` (**`+27.0%`**) | `prose_b32`: **`2,558.6`** vs `1,793.8` (**`+42.6%`**)
+  - `hh_b1`: **`837.1`** vs `714.4` (`+17.2%`) | `hh_b10`: **`5,270.0`** vs `4,286.6` (`+22.9%`) | `hh_b32`: **`11,336.7`** vs `9,839.5` (`+15.2%`)
+  - `pf_94825`: **`28,566.2`** vs `27,703.4` (`+3.1%`) | `pf_110200`: **`28,262.1`** vs `27,405.1` (`+3.1%`)

@@ -1,0 +1,22 @@
+[package]
+name = "magnon-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "magnon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+magnon-ffi = { path = "../magnon-ffi" }
+magnon-loader = { path = "../magnon-loader" }
+magnon-scheduler = { path = "../magnon-scheduler" }
+magnon-server = { path = "../magnon-server" }
+magnon-tokenizer = { path = "../magnon-tokenizer" }
+magnon-vision = { path = "../magnon-vision" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
