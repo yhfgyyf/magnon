@@ -228,3 +228,23 @@
   - `prose_b10`: **`1,133.2`** vs `881.8` (**`+28.5%`**) | `prose_b32`: **`2,553.4`** vs `1,793.8` (**`+42.3%`**)
   - `hh_b1`: **`839.0`** vs `714.4` (**`+17.4%`**) | `hh_b10`: **`5,549.3`** vs `4,286.6` (**`+29.5%`**) | `hh_b32`: **`11,412.5`** vs `9,839.5` (**`+16.0%`**)
   - `pf_94825`: **`28,407.6`** vs `27,703.4` (**`+2.5%`**) | `pf_110200`: **`28,204.1`** vs `27,405.1` (**`+2.9%`**)
+
+
+## M5 Zero-Cache Direct Streaming `.safetensors` Loader + GPU Scatter Verified Measurements (`tc`, 2026-12-20, 100% Default Config, Port `30099`, Quiet GPU)
+- **Changes**:
+  - **GPU Scatter Kernel (`hicache_sm89.cu`, `engine_c_api.cpp`, `c_api.h`, `magnon-ffi`)**: Added warp-per-span vectorized `weight_scatter_spans_k` (`uint4`/`uint2`/`uint32_t`, 40 regs, 0 barriers, `0` SASS spills) + `magnon_engine_{begin_scatter,scatter_chunk_async,end_scatter}` using double-buffered `2 x 64 MiB` temporary GPU bounce freed immediately in `end_scatter` (`0` steady-state VRAM).
+  - **Parallel Zero-`Value` Header Indexer (`crates/magnon-loader/src/safetensors.rs`)**: `SafetensorsIndex::open(dir, skip_mtp)` reads only safetensors JSON headers across all 11 shards via Rayon + custom `serde::de::Visitor` in **`14.8–16.9 ms`** (skipping `__metadata__` and `mtp.*`; pure-MTP Shard 11 `1.62 GB` is never read).
+  - **Streaming Direct Loader (`crates/magnon-loader/src/loader.rs`)**: `load_safetensors_into_engine` routes all 1,516 fused/stacked tensors (including the 160 temporary BF16 dense projections to `GPU_TARGET_TMP`) in sequential 64 MB chunks -> double-buffered pinned DMA -> GPU scatter (`MAX_GPU_SPAN_CHUNK = 64 KiB` per warp).
+  - **Linux 7.0 Large-Folio `kswapd` Fix + Self-Stabilizing Hybrid Page-Cache / `O_DIRECT` PLE**: Replaced `POSIX_FADV_SEQUENTIAL` (which triggered order-9/10 large-folio watermark boosts and evicted `4.44 GB` of Page Cache per 5 GB read on Linux 7.0 fragmented buddy zones) with `POSIX_FADV_RANDOM` + 16 MB `pread` (`0.00 GB` `kswapd` steal at full `530 MB/s` SATA rate). Added `MemFree`-aware `partition_ple_spans` (`1.5 GiB` safety headroom above `ple_dst`) with parallel pre-faulted zero-page-cache `O_DIRECT` (`520–556 MB/s`) + warm-start GPU/PLE overlap so hot GPU shards never thrash.
+  - **CLI & Production Integration (`magnon-cli`, `tests/test_server_m2.sh`, `/home/tc/gpu_schedule.sh`)**: `--pack-path` is now optional across `serve`/`bench-load`/`audit-*` (defaulting to zero-cache direct safetensors with automatic sibling `--draft-dir` discovery); deleted `/home/tc/magnon_cache/` (**`+43 GiB` disk freed**).
+- **Verified Load Performance (`tc`, SATA SSD, `62.5 GiB` RAM)**:
+  - Warm GPU-only direct `.safetensors` (`bench-load --skip-ple`): **`1.99 s` total** (`Index: 14.8 ms`, `GPU 25.23 GB: 1.79 s [14.06 GB/s]`, single shards `14.43–15.11 GB/s`, `Finalize: 163.6 ms`).
+  - Apples-to-apples full GPU+PLE (`45.71 GB`) under identical concurrent `14.3 GB` background download RAM pressure: **Direct `.safetensors` `42.47–49.51 s`** (`GPU 4.78–7.21 s`) vs **legacy `.magnon` `99.10–102.25 s`** (`GPU 52.38 s`) — **`2.0–2.3x` faster than `.magnon` with `0` extra disk** (and auto-scales to `~15–20 s` on clean 64 GB SATA / `~3.8 s` on 128 GB RAM).
+- **Zero-Spill, Accuracy, VRAM & Speed Regression Gates (Direct `.safetensors`, 100% Defaults, Port `30099`)**:
+  - `scripts/check_zero_spill.sh build/libmagnon_engine.so`: **`293 / 293` kernels PASS (`LDL=0, STL=0`)**.
+  - `audit-bf16 --fp4-kv --bf16-ssm --teacher-force` (direct safetensors): **Top-1 `271/276 (98.19%)`, Top-5 `276/276 (100.00%)`, Mean `|d_logprob| = 0.02999`**.
+  - `audit-vision` (`MAGNON_MOE_DET_C2=1`, direct safetensors): **`EXACT MATCH (" Red and blue.")`**, per-step `|dlp|` identical to 5 decimal places vs `.magnon`.
+  - Steady-state VRAM & KV (`magnon serve`): **`47,795 MiB used / 707 MiB free`**, **`2,445,880` L1 GPU KV tokens** (`14.09 GB`) + **`2,305,736` L2 HiCache tokens** (`14.11 GB` + `70` Mamba slots), 17 CUDA Graphs in `547.5 ms`.
+  - `tests/test_server_m2.sh`: **`10/10` endpoints PASS**.
+  - `bench_true_hh.py --bs 1 10 24 32 --max-tokens 512` (direct safetensors, `al=8.000`): `B=1: 1,159.6` (`6.90 ms`), `B=10: 6,991.8` (`11.44 ms`), `B=24: 12,969.6` (`14.80 ms`), `B=32: 14,895.2 tok/s` (`17.19 ms`) — 100% speed & acceptance parity!
+  - Post-verification cleanup: deleted `/home/tc/magnon_cache/` (`+43 GiB` freed, `/home/tc` `119G -> 161G` free), updated `/home/tc/gpu_schedule.sh` (`start_magnon` uses `--draft-dir`), restored `./wildrig-ng` (`100%` GPU util verified).

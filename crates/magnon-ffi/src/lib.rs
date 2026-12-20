@@ -177,6 +177,15 @@ pub struct MagnonDecodeReq {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct MagnonScatterSpan {
+    pub src_off: u32,
+    pub dst_placement: u32,
+    pub dst_off: u64,
+    pub byte_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct MagnonStepResult {
     pub req_slot: i32,
     pub num_accepted: i32,
@@ -237,6 +246,22 @@ unsafe extern "C" {
         byte_size: u64,
         stream_idx: i32,
     ) -> i32;
+
+    pub fn magnon_engine_begin_scatter(
+        engine: *mut MagnonEngineOpaque,
+        chunk_bytes: u64,
+    ) -> i32;
+
+    pub fn magnon_engine_scatter_chunk_async(
+        engine: *mut MagnonEngineOpaque,
+        host_pinned_src: *const c_void,
+        chunk_bytes: u64,
+        spans: *const MagnonScatterSpan,
+        num_spans: u32,
+        stream_idx: i32,
+    ) -> i32;
+
+    pub fn magnon_engine_end_scatter(engine: *mut MagnonEngineOpaque) -> i32;
 
     pub fn magnon_engine_sync_copy_stream(
         engine: *mut MagnonEngineOpaque,
@@ -482,6 +507,42 @@ impl EngineHandle {
                 )
             },
             "magnon_engine_upload_blob_async",
+        )
+    }
+
+    pub fn begin_scatter(&mut self, chunk_bytes: u64) -> Result<()> {
+        check(
+            unsafe { magnon_engine_begin_scatter(self.ptr, chunk_bytes) },
+            "magnon_engine_begin_scatter",
+        )
+    }
+
+    pub fn scatter_chunk_async(
+        &mut self,
+        pinned_src: *const u8,
+        chunk_bytes: u64,
+        spans: &[MagnonScatterSpan],
+        stream_idx: i32,
+    ) -> Result<()> {
+        check(
+            unsafe {
+                magnon_engine_scatter_chunk_async(
+                    self.ptr,
+                    pinned_src as *const c_void,
+                    chunk_bytes,
+                    spans.as_ptr(),
+                    spans.len() as u32,
+                    stream_idx,
+                )
+            },
+            "magnon_engine_scatter_chunk_async",
+        )
+    }
+
+    pub fn end_scatter(&mut self) -> Result<()> {
+        check(
+            unsafe { magnon_engine_end_scatter(self.ptr) },
+            "magnon_engine_end_scatter",
         )
     }
 

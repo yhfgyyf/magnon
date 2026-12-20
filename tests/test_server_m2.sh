@@ -2,12 +2,12 @@
 set -euo pipefail
 
 cd /home/tc/magnon
-pkill -f "magnon serve" 2>/dev/null || true
+pkill -x magnon 2>/dev/null || true
 sleep 1
 
 LD_LIBRARY_PATH=$PWD/build ./target/release/magnon serve \
   --model-dir /home/tc/models/Qwen4-35B-A3B-NVFP4 \
-  --pack-path /home/tc/magnon_cache/qwen4_nvfp4_dflash2_bf16.magnon \
+  --draft-dir /home/tc/models/Qwen4-35B-A3B-Dflash2-FP8 \
   --host 127.0.0.1 --port 30099 > /tmp/magnon_serve.log 2>&1 &
 SPID=$!
 trap 'kill $SPID 2>/dev/null || true' EXIT

@@ -99,6 +99,32 @@ struct MagnonEngine {
     StaticGpuArena gpu_vision_arena;
     StaticPinnedArena host_ple_arena;
 
+    // Temporary double-buffered GPU scatter bounce (allocated only during streaming safetensors load; 0 steady-state VRAM)
+    uint8_t* scatter_bounce[2] = {nullptr, nullptr};
+    uint64_t scatter_bounce_bytes = 0;
+    sm89::WeightScatterSpan* d_scatter_spans[2] = {nullptr, nullptr};
+    sm89::WeightScatterSpan* h_scatter_spans[2] = {nullptr, nullptr};
+    uint32_t scatter_spans_cap[2] = {0, 0};
+
+    void release_scatter_buffers() {
+        for (int i = 0; i < 2; ++i) {
+            if (scatter_bounce[i]) {
+                cudaFree(scatter_bounce[i]);
+                scatter_bounce[i] = nullptr;
+            }
+            if (d_scatter_spans[i]) {
+                cudaFree(d_scatter_spans[i]);
+                d_scatter_spans[i] = nullptr;
+            }
+            if (h_scatter_spans[i]) {
+                cudaFreeHost(h_scatter_spans[i]);
+                h_scatter_spans[i] = nullptr;
+            }
+            scatter_spans_cap[i] = 0;
+        }
+        scatter_bounce_bytes = 0;
+    }
+
     std::unordered_map<std::string, TensorView> tensors;
     std::unique_ptr<qwen4::Qwen4Runtime> qwen4_rt;
     std::unique_ptr<dflash2::DFlash2Runtime> dflash2_rt;
@@ -181,6 +207,7 @@ void magnon_engine_destroy(MagnonEngine* engine) {
         cudaFreeHost(engine->h_stage);
         engine->h_stage = nullptr;
     }
+    engine->release_scatter_buffers();
     engine->hicache.release();
     engine->vision_rt.reset();
     engine->dflash2_rt.reset();
@@ -283,6 +310,104 @@ MagnonStatus magnon_engine_upload_blob_async(
     }
 }
 
+MagnonStatus magnon_engine_begin_scatter(
+    MagnonEngine* engine,
+    uint64_t chunk_bytes
+) {
+    if (!engine || chunk_bytes == 0) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        engine->release_scatter_buffers();
+        for (int i = 0; i < 2; ++i) {
+            MAGNON_CUDA_CHECK(cudaMalloc(&engine->scatter_bounce[i], chunk_bytes));
+        }
+        engine->scatter_bounce_bytes = chunk_bytes;
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        engine->release_scatter_buffers();
+        std::fprintf(stderr, "[magnon] begin_scatter error: %s\n", e.what());
+        return MAGNON_ERR_OOM;
+    }
+}
+
+MagnonStatus magnon_engine_scatter_chunk_async(
+    MagnonEngine* engine,
+    const void* host_pinned_src,
+    uint64_t chunk_bytes,
+    const MagnonScatterSpan* spans,
+    uint32_t num_spans,
+    int32_t stream_idx
+) {
+    if (!engine || !host_pinned_src || chunk_bytes == 0 || (!spans && num_spans > 0)) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    if (num_spans == 0) return MAGNON_OK;
+    static_assert(sizeof(MagnonScatterSpan) == sizeof(sm89::WeightScatterSpan), "ScatterSpan ABI mismatch");
+    try {
+        int sidx = stream_idx & 1;
+        if (!engine->scatter_bounce[sidx] || chunk_bytes > engine->scatter_bounce_bytes) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        cudaStream_t st = engine->streams.h2d_copy[sidx];
+        if (num_spans > engine->scatter_spans_cap[sidx]) {
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(st));
+            if (engine->d_scatter_spans[sidx]) {
+                cudaFree(engine->d_scatter_spans[sidx]);
+                engine->d_scatter_spans[sidx] = nullptr;
+            }
+            if (engine->h_scatter_spans[sidx]) {
+                cudaFreeHost(engine->h_scatter_spans[sidx]);
+                engine->h_scatter_spans[sidx] = nullptr;
+            }
+            uint32_t new_cap = std::max<uint32_t>(num_spans, 16384u);
+            new_cap = (new_cap + 4095u) & ~4095u;
+            size_t bytes = static_cast<size_t>(new_cap) * sizeof(sm89::WeightScatterSpan);
+            MAGNON_CUDA_CHECK(cudaMalloc(&engine->d_scatter_spans[sidx], bytes));
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&engine->h_scatter_spans[sidx], bytes, cudaHostAllocDefault));
+            engine->scatter_spans_cap[sidx] = new_cap;
+        }
+        size_t sp_bytes = static_cast<size_t>(num_spans) * sizeof(sm89::WeightScatterSpan);
+        std::memcpy(engine->h_scatter_spans[sidx], spans, sp_bytes);
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            engine->d_scatter_spans[sidx], engine->h_scatter_spans[sidx], sp_bytes,
+            cudaMemcpyHostToDevice, st
+        ));
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            engine->scatter_bounce[sidx], host_pinned_src, chunk_bytes,
+            cudaMemcpyHostToDevice, st
+        ));
+        sm89::weight_scatter_spans_sm89(
+            engine->scatter_bounce[sidx],
+            reinterpret_cast<uint8_t*>(engine->gpu_target_arena.base()),
+            reinterpret_cast<uint8_t*>(engine->gpu_draft_arena.base()),
+            reinterpret_cast<uint8_t*>(engine->gpu_vision_arena.base()),
+            reinterpret_cast<uint8_t*>(engine->gpu_dense_tmp_arena.base()),
+            engine->d_scatter_spans[sidx],
+            num_spans,
+            st
+        );
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] scatter_chunk_async error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_end_scatter(MagnonEngine* engine) {
+    if (!engine) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(engine->streams.h2d_copy[0]));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(engine->streams.h2d_copy[1]));
+        engine->release_scatter_buffers();
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        engine->release_scatter_buffers();
+        std::fprintf(stderr, "[magnon] end_scatter error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
 MagnonStatus magnon_engine_sync_copy_stream(MagnonEngine* engine, int32_t stream_idx) {
     if (!engine) return MAGNON_ERR_INVALID_ARG;
     int sidx = stream_idx & 1;
@@ -345,6 +470,8 @@ MagnonStatus magnon_engine_finalize_load(MagnonEngine* engine) {
         for (int i = 0; i < StreamPool::NUM_COPY_STREAMS; ++i) {
             MAGNON_CUDA_CHECK(cudaStreamSynchronize(engine->streams.h2d_copy[i]));
         }
+        // Release any temporary safetensors scatter bounce buffers before packing / KV sizing!
+        engine->release_scatter_buffers();
         // Pin THP host PLE arena into UVA & patch HOST_PINNED tensor device pointers
         if (engine->host_ple_arena.capacity() > 0 && !engine->host_ple_arena.is_pinned()) {
             const auto host_base = reinterpret_cast<uintptr_t>(engine->host_ple_arena.host_base());
@@ -1769,7 +1896,8 @@ MagnonStatus magnon_engine_hicache_init(
     }
     try {
         MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
-        engine->hicache.release();
+        engine->release_scatter_buffers();
+    engine->hicache.release();
         *out_l2_kv_pages = 0;
         *out_l2_mamba_slots = 0;
         if (host_budget_bytes < 128ULL * 1024 * 1024) {

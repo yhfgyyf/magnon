@@ -48,4 +48,23 @@ void hicache_scatter_pages_sm89(
     cudaStream_t stream
 );
 
+struct WeightScatterSpan {
+    uint32_t src_off;
+    uint32_t dst_placement;
+    uint64_t dst_off;
+    uint64_t byte_len;
+};
+
+// Zero-spill warp-per-span GPU scatter from contiguous bounce buffer into GPU weight arenas.
+void weight_scatter_spans_sm89(
+    const uint8_t* bounce_in,
+    uint8_t* dst_target,
+    uint8_t* dst_draft,
+    uint8_t* dst_vision,
+    uint8_t* dst_tmp,
+    const WeightScatterSpan* d_spans,
+    uint32_t num_spans,
+    cudaStream_t stream
+);
+
 } // namespace magnon::sm89

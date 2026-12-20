@@ -244,4 +244,68 @@ void hicache_scatter_pages_sm89(
     }
 }
 
+__global__ void __launch_bounds__(256)
+weight_scatter_spans_k(
+    const uint8_t* __restrict__ bounce_in,
+    uint8_t* __restrict__ dst_target,
+    uint8_t* __restrict__ dst_draft,
+    uint8_t* __restrict__ dst_vision,
+    uint8_t* __restrict__ dst_tmp,
+    const WeightScatterSpan* __restrict__ spans,
+    uint32_t num_spans
+) {
+    const uint32_t s = static_cast<uint32_t>(blockIdx.x) * 8u + (static_cast<uint32_t>(threadIdx.x) >> 5);
+    if (s >= num_spans) return;
+
+    const WeightScatterSpan sp = spans[s];
+    uint8_t* base = nullptr;
+    if (sp.dst_placement == 0u)      base = dst_target;
+    else if (sp.dst_placement == 1u) base = dst_draft;
+    else if (sp.dst_placement == 2u) base = dst_vision;
+    else if (sp.dst_placement == 4u) base = dst_tmp;
+    if (!base || sp.byte_len == 0) return;
+
+    const uint8_t* src = bounce_in + sp.src_off;
+    uint8_t*       dst = base + sp.dst_off;
+    const size_t   len = static_cast<size_t>(sp.byte_len);
+    const size_t   lane = static_cast<size_t>(threadIdx.x & 31);
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst) | static_cast<uintptr_t>(len);
+
+    if ((bits & 15u) == 0u) {
+        const size_t n16 = len >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4*       d16 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = lane; i < n16; i += 32) d16[i] = s16[i];
+    } else if ((bits & 7u) == 0u) {
+        const size_t n8 = len >> 3;
+        const uint2* s8 = reinterpret_cast<const uint2*>(src);
+        uint2*       d8 = reinterpret_cast<uint2*>(dst);
+        for (size_t i = lane; i < n8; i += 32) d8[i] = s8[i];
+    } else if ((bits & 3u) == 0u) {
+        const size_t n4 = len >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t*       d4 = reinterpret_cast<uint32_t*>(dst);
+        for (size_t i = lane; i < n4; i += 32) d4[i] = s4[i];
+    } else {
+        for (size_t i = lane; i < len; i += 32) dst[i] = src[i];
+    }
+}
+
+void weight_scatter_spans_sm89(
+    const uint8_t* bounce_in,
+    uint8_t* dst_target,
+    uint8_t* dst_draft,
+    uint8_t* dst_vision,
+    uint8_t* dst_tmp,
+    const WeightScatterSpan* d_spans,
+    uint32_t num_spans,
+    cudaStream_t stream
+) {
+    if (num_spans == 0) return;
+    const uint32_t blocks = (num_spans + 7u) >> 3;
+    weight_scatter_spans_k<<<blocks, 256, 0, stream>>>(
+        bounce_in, dst_target, dst_draft, dst_vision, dst_tmp, d_spans, num_spans
+    );
+}
+
 } // namespace magnon::sm89
