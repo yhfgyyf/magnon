@@ -314,6 +314,7 @@ struct Qwen4Runtime {
     void pack_w8a16_weights(cudaStream_t stream);
     void pack_fp8_b128_weights(cudaStream_t stream);
     void pack_fp8_prefill_weights(cudaStream_t stream);
+    void detach_freed_dense_bf16(const void* tmp_base, uint64_t tmp_bytes);
     void allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots);
     void reset_slot(int mamba_slot, cudaStream_t stream);
     void reset_req_slot(int req_slot, cudaStream_t stream);

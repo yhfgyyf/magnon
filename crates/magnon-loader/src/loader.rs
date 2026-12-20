@@ -157,6 +157,84 @@ pub fn load_packed_into_engine(
         entries.push(from_bytes::<MagnonTensorEntry>(&dir_buf[off..off + 256]));
     }
 
+    // Determine whether to route the 160 redundant giant BF16 dense matrices into a temporary GPU arena
+    // (freed immediately after DF11 + W8A16 + FP8-PC packing, reclaiming ~2.82 GB VRAM for KV cache!).
+    let split_tmp_dense = {
+        let keep_bf16 = std::env::var("MAGNON_KEEP_BF16_DENSE")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0)
+            != 0;
+        let no_df11 = std::env::var("MAGNON_NO_DF11")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0)
+            != 0;
+        let fp8_pf_mode = std::env::var("MAGNON_FP8_PREFILL")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(4);
+        !keep_bf16 && !no_df11 && fp8_pf_mode == 4
+    };
+
+    let is_redundant_dense_bf16 = |e: &MagnonTensorEntry| -> bool {
+        if e.placement != MagnonPlacement::GpuTarget as u32 || e.dtype != MagnonDType::Bf16 as u32 {
+            return false;
+        }
+        let name = e.name_str();
+        name.starts_with('L')
+            && (name.ends_with(".gdn.in_proj_qkvzba.weight")
+                || name.ends_with(".gdn.out_proj.weight")
+                || name.ends_with(".qsa.qkv_proj.weight")
+                || name.ends_with(".qsa.o_proj.weight")
+                || name.ends_with(".moe.shared_gate_up.weight")
+                || name.ends_with(".moe.shared_down.weight"))
+    };
+
+    // Build compact arena layout when split_tmp_dense is active
+    let mut gpu_target_bytes = header.gpu_target_bytes;
+    let mut gpu_dense_tmp_bytes = 0u64;
+    // (file_start, file_end, dst_placement, dst_arena_offset)
+    let mut target_spans: Vec<(u64, u64, u32, u64)> = Vec::new();
+    let mut entry_remaps: Vec<(u32, u64)> = Vec::with_capacity(entries.len());
+
+    if split_tmp_dense {
+        let mut keep_off = 0u64;
+        let mut tmp_off = 0u64;
+        for e in &entries {
+            if e.placement == MagnonPlacement::GpuTarget as u32 {
+                if is_redundant_dense_bf16(e) {
+                    tmp_off = align_up(tmp_off, MAGNON_ARENA_ALIGN);
+                    let aoff = tmp_off;
+                    tmp_off += e.byte_size;
+                    entry_remaps.push((MagnonPlacement::GpuTargetTmp as u32, aoff));
+                    target_spans.push((
+                        e.file_offset,
+                        e.file_offset + e.byte_size,
+                        MagnonPlacement::GpuTargetTmp as u32,
+                        aoff,
+                    ));
+                } else {
+                    keep_off = align_up(keep_off, MAGNON_ARENA_ALIGN);
+                    let aoff = keep_off;
+                    keep_off += e.byte_size;
+                    entry_remaps.push((MagnonPlacement::GpuTarget as u32, aoff));
+                    target_spans.push((
+                        e.file_offset,
+                        e.file_offset + e.byte_size,
+                        MagnonPlacement::GpuTarget as u32,
+                        aoff,
+                    ));
+                }
+            } else {
+                entry_remaps.push((e.placement, e.arena_offset));
+            }
+        }
+        gpu_target_bytes = align_up(keep_off, MAGNON_PAGE_ALIGN);
+        gpu_dense_tmp_bytes = align_up(tmp_off, MAGNON_PAGE_ALIGN);
+        target_spans.sort_unstable_by_key(|s| s.0);
+    }
+
     // 3. Allocate exact static GPU & Host arenas upfront (1 cudaMalloc per arena!)
     let host_ple_bytes = if ple_mode == PleLoadMode::Skip {
         0
@@ -164,28 +242,36 @@ pub fn load_packed_into_engine(
         header.host_ple_bytes
     };
     engine.begin_load(
-        header.gpu_target_bytes,
+        gpu_target_bytes,
         header.gpu_draft_bytes,
         header.gpu_vision_bytes,
         host_ple_bytes,
     )?;
+    if gpu_dense_tmp_bytes > 0 {
+        engine.reserve_tmp_dense(gpu_dense_tmp_bytes)?;
+    }
 
     // Register all tensor descriptors into engine metadata table (microseconds, zero GPU sync)
     let mut placement_ranges: [(u64, u64); 3] = [(u64::MAX, 0); 3];
-    for e in &entries {
-        let pl = e.placement;
+    for (idx, e) in entries.iter().enumerate() {
+        let orig_pl = e.placement;
+        let (reg_pl, reg_off) = if split_tmp_dense {
+            entry_remaps[idx]
+        } else {
+            (e.placement, e.arena_offset)
+        };
         let ndim = (e.ndim as usize).min(4);
         let sh_copy = e.shape;
         engine.register_tensor(
             e.name_str(),
             e.dtype,
-            pl,
+            reg_pl,
             &sh_copy[..ndim],
-            e.arena_offset,
+            reg_off,
             e.byte_size,
         )?;
-        if (pl as usize) < 3 {
-            let r = &mut placement_ranges[pl as usize];
+        if (orig_pl as usize) < 3 {
+            let r = &mut placement_ranges[orig_pl as usize];
             let f0 = e.file_offset;
             let f1 = e.file_offset + e.byte_size;
             if f0 < r.0 {
@@ -223,26 +309,47 @@ pub fn load_packed_into_engine(
         let total = f_end - f_start;
         let mut off = 0u64;
         let mut buf_idx = 0usize;
+        let mut span_cursor = 0usize;
         while off < total {
             let chunk = ((total - off) as usize).min(CHUNK_BYTES);
             if stream_busy[buf_idx] {
                 engine.sync_copy_stream(buf_idx as i32)?;
                 stream_busy[buf_idx] = false;
             }
+            let chunk_f0 = f_start + off;
+            let chunk_f1 = chunk_f0 + chunk as u64;
             read_exact_adaptive(
                 fd,
                 mag_map,
                 mag_file_len,
                 &mut staging[buf_idx].as_mut_slice()[..chunk],
-                f_start + off,
+                chunk_f0,
             )?;
-            engine.upload_blob_async(
-                pl as u32,
-                off,
-                staging[buf_idx].as_ptr(),
-                chunk as u64,
-                buf_idx as i32,
-            )?;
+            if pl == 0 && split_tmp_dense && gpu_dense_tmp_bytes > 0 {
+                while span_cursor < target_spans.len() && target_spans[span_cursor].1 <= chunk_f0 {
+                    span_cursor += 1;
+                }
+                let mut k = span_cursor;
+                while k < target_spans.len() && target_spans[k].0 < chunk_f1 {
+                    let (s0, s1, dst_pl, dst_aoff) = target_spans[k];
+                    let lo = s0.max(chunk_f0);
+                    let hi = s1.min(chunk_f1);
+                    if hi > lo {
+                        let src_ptr = unsafe { staging[buf_idx].as_ptr().add((lo - chunk_f0) as usize) };
+                        let dst_off = dst_aoff + (lo - s0);
+                        engine.upload_blob_async(dst_pl, dst_off, src_ptr, hi - lo, buf_idx as i32)?;
+                    }
+                    k += 1;
+                }
+            } else {
+                engine.upload_blob_async(
+                    pl as u32,
+                    off,
+                    staging[buf_idx].as_ptr(),
+                    chunk as u64,
+                    buf_idx as i32,
+                )?;
+            }
             stream_busy[buf_idx] = true;
             gpu_bytes_loaded += chunk as u64;
             off += chunk as u64;

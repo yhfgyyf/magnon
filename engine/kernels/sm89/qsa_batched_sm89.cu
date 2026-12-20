@@ -596,7 +596,9 @@ __global__ void qsa_indexer_compress_prefill_parallel_k(
             ov = sk[j] * rope_sin[pos0 * 32 + j] + sk[d] * rope_cos[pos0 * 32 + j];
         }
         int phys_blk = page_to_phys(page_table_row, blk_id);
-        comp_k_cache[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+        if (comp_k_cache) {
+            comp_k_cache[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+        }
         if (comp_k_fp8 && comp_k_s) {
             float amax = fabsf(ov);
 #pragma unroll
@@ -715,7 +717,9 @@ __global__ void qsa_indexer_compress_batched_k(
                 ov = sk[j] * rope_sin[block_pos * 32 + j] + sk[d] * rope_cos[block_pos * 32 + j];
             }
             int phys_blk = page_to_phys(pt_row, pos >> 2);
-            comp_k_cache[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+            if (comp_k_cache) {
+                comp_k_cache[static_cast<int64_t>(phys_blk) * 128 + d] = __float2bfloat16_rn(ov);
+            }
             if (comp_k_fp8 && comp_k_s) {
                 float amax = fabsf(ov);
 #pragma unroll
@@ -773,6 +777,8 @@ template <bool IS_BATCHED>
 __global__ void qsa_indexer_topk512_paged_k(
     const __nv_bfloat16* __restrict__ idx_q,
     const __nv_bfloat16* __restrict__ comp_k_cache,
+    const uint8_t* __restrict__ comp_k_fp8,
+    const float* __restrict__ comp_k_s,
     const int32_t* __restrict__ kv_page_table,
     int max_pages_per_req,
     const int32_t* __restrict__ req_slots,
@@ -832,24 +838,49 @@ __global__ void qsa_indexer_topk512_paged_k(
         float sc = -1e30f;
         if (b < num_full_blocks) {
             int phys_b = page_to_phys(pt_row, b);
-            const uint4* kb4 = reinterpret_cast<const uint4*>(comp_k_cache + static_cast<int64_t>(phys_b) * 128);
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (comp_k_cache != nullptr) {
+                const uint4* kb4 = reinterpret_cast<const uint4*>(comp_k_cache + static_cast<int64_t>(phys_b) * 128);
 #pragma unroll
-            for (int v = 0; v < 16; ++v) {
-                uint4 raw = __ldg(kb4 + v);
-                const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
-                int base_d = v * 8;
+                for (int v = 0; v < 16; ++v) {
+                    uint4 raw = __ldg(kb4 + v);
+                    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                    int base_d = v * 8;
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    float2 kf = __bfloat1622float2(bp[p]);
-                    int dd = base_d + p * 2;
-                    d0 = fmaf(sq[0][dd], kf.x, fmaf(sq[0][dd + 1], kf.y, d0));
-                    d1 = fmaf(sq[1][dd], kf.x, fmaf(sq[1][dd + 1], kf.y, d1));
-                    d2 = fmaf(sq[2][dd], kf.x, fmaf(sq[2][dd + 1], kf.y, d2));
-                    d3 = fmaf(sq[3][dd], kf.x, fmaf(sq[3][dd + 1], kf.y, d3));
+                    for (int p = 0; p < 4; ++p) {
+                        float2 kf = __bfloat1622float2(bp[p]);
+                        int dd = base_d + p * 2;
+                        d0 = fmaf(sq[0][dd], kf.x, fmaf(sq[0][dd + 1], kf.y, d0));
+                        d1 = fmaf(sq[1][dd], kf.x, fmaf(sq[1][dd + 1], kf.y, d1));
+                        d2 = fmaf(sq[2][dd], kf.x, fmaf(sq[2][dd + 1], kf.y, d2));
+                        d3 = fmaf(sq[3][dd], kf.x, fmaf(sq[3][dd + 1], kf.y, d3));
+                    }
                 }
+                sc = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) * inv_sqrt128;
+            } else {
+                const uint4* kf4 = reinterpret_cast<const uint4*>(comp_k_fp8 + static_cast<int64_t>(phys_b) * 128);
+                float k_sc = __ldg(comp_k_s + phys_b);
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    uint4 raw = __ldg(kf4 + v);
+                    uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+                    int base_d = v * 16;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        uint32_t qw = words[w];
+                        float k0 = fp8_e4m3_to_f32(static_cast<uint8_t>(qw & 0xFFu));
+                        float k1 = fp8_e4m3_to_f32(static_cast<uint8_t>((qw >> 8) & 0xFFu));
+                        float k2 = fp8_e4m3_to_f32(static_cast<uint8_t>((qw >> 16) & 0xFFu));
+                        float k3 = fp8_e4m3_to_f32(static_cast<uint8_t>(qw >> 24));
+                        int dd = base_d + w * 4;
+                        d0 = fmaf(sq[0][dd], k0, fmaf(sq[0][dd + 1], k1, fmaf(sq[0][dd + 2], k2, fmaf(sq[0][dd + 3], k3, d0))));
+                        d1 = fmaf(sq[1][dd], k0, fmaf(sq[1][dd + 1], k1, fmaf(sq[1][dd + 2], k2, fmaf(sq[1][dd + 3], k3, d1))));
+                        d2 = fmaf(sq[2][dd], k0, fmaf(sq[2][dd + 1], k1, fmaf(sq[2][dd + 2], k2, fmaf(sq[2][dd + 3], k3, d2))));
+                        d3 = fmaf(sq[3][dd], k0, fmaf(sq[3][dd + 1], k1, fmaf(sq[3][dd + 2], k2, fmaf(sq[3][dd + 3], k3, d3))));
+                    }
+                }
+                sc = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) * (k_sc * inv_sqrt128);
             }
-            sc = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) * inv_sqrt128;
         }
         s_cand_val[threadIdx.x] = sc;
         s_cand_idx[threadIdx.x] = (b < num_full_blocks) ? b : -1;
@@ -3093,11 +3124,12 @@ void qsa_indexer_prefill_paged_sm89(
         );
         if (pf_ws && qsa_indexer_topk512_fp8_tc_sm89(
                          idx_q_ready, comp_k_cache, page_table_row, out_topk,
-                         T, past_len, *pf_ws, stream)) {
+                         T, past_len, *pf_ws, stream, comp_k_fp8, comp_k_s)) {
             return;
         }
         qsa_indexer_topk512_paged_k<false><<<T, 128, 0, stream>>>(
-            idx_q_ready, comp_k_cache, page_table_row, 0, nullptr, nullptr, past_len, 1, out_topk, nullptr
+            idx_q_ready, comp_k_cache, comp_k_fp8, comp_k_s,
+            page_table_row, 0, nullptr, nullptr, past_len, 1, out_topk, nullptr
         );
     }
 }
@@ -3166,7 +3198,7 @@ void qsa_indexer_batched_paged_sm89(
             return;
         }
         qsa_indexer_topk512_paged_k<true><<<M, 128, 0, stream>>>(
-            idx_q_ready, comp_k_cache, kv_page_table, max_pages_per_req,
+            idx_q_ready, comp_k_cache, comp_k_fp8, comp_k_s, kv_page_table, max_pages_per_req,
             d_req_slots, d_past_lens, 0, W, out_topk, tree_state
         );
     }

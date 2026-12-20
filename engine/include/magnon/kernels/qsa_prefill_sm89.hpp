@@ -38,7 +38,7 @@ struct QsaPrefillWorkspace {
 };
 
 // Fast SM89 FP8 Tensor-Core MQA Indexer + Deterministic 2-Pass Radix Top-512.
-// Assumes idx_q_ready [T, 4, 128] and comp_k_cache [max_pages, 128] are already populated!
+// Assumes idx_q_ready [T, 4, 128] and comp_k_fp8/comp_k_s (or BF16 comp_k_cache) are already populated!
 // Returns true if executed, false if disabled or out of workspace bounds (caller falls back).
 bool qsa_indexer_topk512_fp8_tc_sm89(
     const __nv_bfloat16* idx_q_ready,
@@ -47,7 +47,9 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
     int32_t* out_topk,
     int T, int past_len,
     QsaPrefillWorkspace& ws,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const uint8_t* comp_k_fp8 = nullptr,
+    const float*   comp_k_s   = nullptr
 );
 
 // Fast SM89 V24/V26 FWHT-INT8 QK + Zero-Transpose FP8 PV Sparse QSA Prefill (Paged BF16 & FP4_BLOCK16 KV).

@@ -152,6 +152,9 @@ enum Commands {
         no_auto_bypass: bool,
         #[arg(long, default_value_t = false)]
         no_vision: bool,
+        /// L2 Host RAM HiCache budget in GiB (-1 = auto up to 16 GiB from free RAM, 0 = disable)
+        #[arg(long, default_value_t = -1.0)]
+        hicache_host_gb: f64,
     },
 }
 
@@ -745,6 +748,7 @@ async fn main() -> Result<()> {
             no_suffix,
             no_auto_bypass,
             no_vision,
+            hicache_host_gb,
         } => {
             let t0 = std::time::Instant::now();
             let tok = std::sync::Arc::new(Qwen4Tokenizer::from_model_dir(&model_dir)?);
@@ -762,9 +766,38 @@ async fn main() -> Result<()> {
             let mut engine = EngineHandle::create(&cfg)?;
             load_packed_into_engine(&pack_path, &mut engine, PleLoadMode::Sync)?;
             engine.warmup_graphs()?;
+
+            // Resolve L2 Host RAM HiCache budget (lazy mmap: 0 startup latency, 0 GPU VRAM!)
+            let eff_hc_gb = std::env::var("MAGNON_HICACHE_HOST_GB")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(hicache_host_gb);
+            cfg.host_hicache_bytes = if eff_hc_gb >= 0.0 {
+                (eff_hc_gb * (1024.0 * 1024.0 * 1024.0)) as u64
+            } else {
+                // Auto-size from host total RAM minus PLE (~20.5 GiB) & OS headroom, capped at 16 GiB
+                let total_ram_kb = std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find(|l| l.starts_with("MemTotal:"))
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|v| v.parse::<u64>().ok())
+                    })
+                    .unwrap_or(0);
+                let total_gb = total_ram_kb as f64 / (1024.0 * 1024.0);
+                // Leave ~20.5 GiB for PLE + ~22 GiB for OS / page cache / process headroom
+                let auto_gb = ((total_gb - 42.0).floor()).clamp(0.0, 16.0);
+                if auto_gb >= 1.0 {
+                    (auto_gb * (1024.0 * 1024.0 * 1024.0)) as u64
+                } else {
+                    0
+                }
+            };
+
             let st = engine.get_stats()?;
             info!(
-                "Magnon Engine ready in {:.2}s (kv={}, max_kv_tokens={}, ssm={}, dflash2={}, suffix={}, vision={})",
+                "Magnon Engine ready in {:.2}s (kv={}, max_kv_tokens={}, ssm={}, dflash2={}, suffix={}, vision={}, hicache_host={:.1}GiB)",
                 t0.elapsed().as_secs_f64(),
                 if cfg.kv_dtype == 1 { "BF16" } else { "FP4_BLOCK16" },
                 st.max_kv_tokens,
@@ -772,6 +805,7 @@ async fn main() -> Result<()> {
                 cfg.enable_dflash2,
                 cfg.enable_suffix_draft,
                 cfg.enable_vision,
+                cfg.host_hicache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
             let scheduler = magnon_scheduler::SchedulerHandle::spawn(engine, cfg)?;
             let state = std::sync::Arc::new(magnon_server::ServerState {

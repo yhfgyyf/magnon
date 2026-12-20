@@ -9,8 +9,10 @@
 #include "magnon/models/qwen4_model.hpp"
 #include "magnon/models/dflash2_model.hpp"
 #include "magnon/models/vision_model.hpp"
+#include "magnon/kernels/hicache_sm89.hpp"
 
 #include <cuda_runtime.h>
+#include <sys/mman.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -43,6 +45,47 @@ struct DecodeGraphEntry {
     cudaGraphExec_t exec = nullptr;
 };
 
+struct HiCacheHostPool {
+    static constexpr size_t PINNED_BOUNCE_BYTES = 16ULL * 1024 * 1024;
+
+    bool     enabled            = false;
+    bool     is_bf16_kv         = false;
+    bool     ssm_fp32           = false;
+    bool     has_suffix         = false;
+    bool     has_dflash2        = false;
+    size_t   page_bytes         = 0;
+    size_t   mamba_slot_bytes   = 0;
+    int32_t  l2_kv_pages        = 0;
+    int32_t  l2_mamba_slots     = 0;
+    uint8_t* l2_kv_base         = nullptr;
+    size_t   l2_kv_mmap_bytes   = 0;
+    uint8_t* l2_mamba_base      = nullptr;
+    size_t   l2_mamba_mmap_bytes = 0;
+    uint8_t* pinned_bounce      = nullptr;
+    std::vector<int32_t> l2_mrope_deltas;
+
+    void release() {
+        if (l2_kv_base && l2_kv_base != MAP_FAILED) {
+            munmap(l2_kv_base, l2_kv_mmap_bytes);
+        }
+        if (l2_mamba_base && l2_mamba_base != MAP_FAILED) {
+            munmap(l2_mamba_base, l2_mamba_mmap_bytes);
+        }
+        if (pinned_bounce) {
+            cudaFreeHost(pinned_bounce);
+        }
+        l2_kv_base = nullptr;
+        l2_kv_mmap_bytes = 0;
+        l2_mamba_base = nullptr;
+        l2_mamba_mmap_bytes = 0;
+        pinned_bounce = nullptr;
+        l2_mrope_deltas.clear();
+        l2_kv_pages = 0;
+        l2_mamba_slots = 0;
+        enabled = false;
+    }
+};
+
 struct MagnonEngine {
     MagnonEngineConfig cfg{};
     DeviceCaps caps{};
@@ -51,6 +94,7 @@ struct MagnonEngine {
 
     // Zero-fragmentation static weight arenas (1 cudaMalloc each!)
     StaticGpuArena gpu_target_arena;
+    StaticGpuArena gpu_dense_tmp_arena;
     StaticGpuArena gpu_draft_arena;
     StaticGpuArena gpu_vision_arena;
     StaticPinnedArena host_ple_arena;
@@ -61,6 +105,7 @@ struct MagnonEngine {
     std::unique_ptr<vision::VisionRuntime> vision_rt;
     std::vector<float> host_logits_buf;
     PinnedDecodeStaging* h_stage = nullptr;
+    HiCacheHostPool hicache{};
     std::unordered_map<uint64_t, DecodeGraphEntry> decode_graphs;
     MagnonEngineStats stats{};
     float    ema_accept_len   = 4.0f;
@@ -71,10 +116,11 @@ struct MagnonEngine {
 
     void* resolve_arena_ptr(uint32_t placement, uint64_t offset) const {
         switch (static_cast<MagnonPlacement>(placement)) {
-            case MagnonPlacement::GPU_TARGET:  return gpu_target_arena.at(offset);
-            case MagnonPlacement::GPU_DRAFT:   return gpu_draft_arena.at(offset);
-            case MagnonPlacement::GPU_VISION:  return gpu_vision_arena.at(offset);
-            case MagnonPlacement::HOST_PINNED: return host_ple_arena.host_at(offset);
+            case MagnonPlacement::GPU_TARGET:     return gpu_target_arena.at(offset);
+            case MagnonPlacement::GPU_TARGET_TMP: return gpu_dense_tmp_arena.at(offset);
+            case MagnonPlacement::GPU_DRAFT:      return gpu_draft_arena.at(offset);
+            case MagnonPlacement::GPU_VISION:     return gpu_vision_arena.at(offset);
+            case MagnonPlacement::HOST_PINNED:    return host_ple_arena.host_at(offset);
             default: return nullptr;
         }
     }
@@ -135,10 +181,12 @@ void magnon_engine_destroy(MagnonEngine* engine) {
         cudaFreeHost(engine->h_stage);
         engine->h_stage = nullptr;
     }
+    engine->hicache.release();
     engine->vision_rt.reset();
     engine->dflash2_rt.reset();
     engine->qwen4_rt.reset();
     engine->gpu_target_arena.release();
+    engine->gpu_dense_tmp_arena.release();
     engine->gpu_draft_arena.release();
     engine->gpu_vision_arena.release();
     engine->host_ple_arena.release();
@@ -186,6 +234,24 @@ MagnonStatus magnon_engine_begin_load(
         return MAGNON_OK;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[magnon] begin_load error: %s\n", e.what());
+        return MAGNON_ERR_OOM;
+    }
+}
+
+MagnonStatus magnon_engine_reserve_tmp_dense(
+    MagnonEngine* engine,
+    uint64_t gpu_dense_tmp_bytes
+) {
+    if (!engine) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        engine->gpu_dense_tmp_arena.release();
+        if (gpu_dense_tmp_bytes > 0) {
+            engine->gpu_dense_tmp_arena.reserve(gpu_dense_tmp_bytes);
+        }
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] reserve_tmp_dense error: %s\n", e.what());
         return MAGNON_ERR_OOM;
     }
 }
@@ -301,6 +367,31 @@ MagnonStatus magnon_engine_finalize_load(MagnonEngine* engine) {
         engine->qwen4_rt->pack_df11_weights(engine->streams.compute_main);
         engine->qwen4_rt->pack_w8a16_weights(engine->streams.compute_main);
         engine->qwen4_rt->pack_fp8_prefill_weights(engine->streams.compute_main);
+
+        // Free redundant temporary raw BF16 dense arena (~2.82 GB) now that DF11 + W8A16 + FP8-PC are packed!
+        if (engine->gpu_dense_tmp_arena.capacity() > 0) {
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(engine->streams.compute_main));
+            const uint64_t freed_b = engine->gpu_dense_tmp_arena.capacity();
+            engine->qwen4_rt->detach_freed_dense_bf16(engine->gpu_dense_tmp_arena.base(), freed_b);
+            for (auto& kv : engine->tensors) {
+                if (kv.second.placement == MagnonPlacement::GPU_TARGET_TMP) {
+                    kv.second.ptr = nullptr;
+                }
+            }
+            engine->gpu_dense_tmp_arena.release();
+            std::fprintf(stderr,
+                "[magnon] Freed redundant raw BF16 dense weights: +%.2f GB VRAM reclaimed for KV cache\n",
+                freed_b / 1e9
+            );
+        }
+        engine->stats.gpu_weights_bytes =
+            engine->gpu_target_arena.capacity() +
+            engine->gpu_draft_arena.capacity() +
+            engine->gpu_vision_arena.capacity() +
+            engine->qwen4_rt->df11_arena.capacity() +
+            engine->qwen4_rt->w8a16_arena.capacity() +
+            engine->qwen4_rt->fp8_b128_arena.capacity() +
+            engine->qwen4_rt->fp8_pf_arena.capacity();
 
         const int max_slots = std::max(1, std::min(engine->cfg.max_running_requests > 0 ? engine->cfg.max_running_requests : 32, 32));
         const bool ssm_fp32 = (engine->cfg.ssm_dtype == MAGNON_SSM_FP32);
@@ -429,9 +520,13 @@ MagnonStatus magnon_engine_warmup_graphs(MagnonEngine* engine) {
         engine->ema_accept_len = saved_ema;
         engine->bypass_probe_ctr = saved_ctr;
 
+        size_t free_after_graph = 0, total_after_graph = 0;
+        if (cudaMemGetInfo(&free_after_graph, &total_after_graph) == cudaSuccess) {
+            engine->stats.gpu_free_bytes = free_after_graph;
+        }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[magnon] Pre-captured %zu core bucketed CUDA Graphs in %.1f ms\n",
-                     engine->decode_graphs.size(), ms);
+        std::fprintf(stderr, "[magnon] Pre-captured %zu core bucketed CUDA Graphs in %.1f ms (free_vram=%.1f MiB)\n",
+                     engine->decode_graphs.size(), ms, free_after_graph / (1024.0 * 1024.0));
         return MAGNON_OK;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[magnon] warmup_graphs error: %s\n", e.what());
@@ -1607,6 +1702,361 @@ MagnonStatus magnon_engine_reset_req_slot(MagnonEngine* engine, int32_t req_slot
 
 void magnon_free_host_blob(void* ptr) {
     std::free(ptr);
+}
+
+} // extern "C"
+
+// ============================================================================
+// L2 Host RAM HiCache (Zero Extra GPU VRAM: phase_slab bounce + pinned DMA)
+// ============================================================================
+namespace {
+
+template <typename Fn>
+void for_each_mamba_slice(
+    qwen4::Qwen4Runtime& rt,
+    dflash2::DFlash2Runtime* df2,
+    int gpu_ms,
+    bool ssm_fp32,
+    bool has_suffix,
+    bool has_dflash2,
+    Fn&& fn
+) {
+    const int max_ms = rt.max_mamba_slots;
+    const size_t conv_stride = 8192ULL * 3 * sizeof(__nv_bfloat16);
+    const size_t ssm_stride  = 32ULL * 128 * 128 * (ssm_fp32 ? 4ULL : 2ULL);
+    for (int gi = 0; gi < qwen4::Qwen4Config::NUM_GDN_LAYERS; ++gi) {
+        size_t co = (static_cast<size_t>(gi) * max_ms + gpu_ms) * conv_stride;
+        fn(reinterpret_cast<uint8_t*>(rt.gdn_conv_state) + co, conv_stride);
+        size_t so = (static_cast<size_t>(gi) * max_ms + gpu_ms) * ssm_stride;
+        fn(reinterpret_cast<uint8_t*>(rt.gdn_ssm_state) + so, ssm_stride);
+    }
+    const size_t ple_stride = 8192ULL * qwen4::Qwen4Config::PLE_CONV_STATE_LEN * sizeof(__nv_bfloat16);
+    fn(reinterpret_cast<uint8_t*>(rt.ple_conv_state) + static_cast<size_t>(gpu_ms) * ple_stride, ple_stride);
+    fn(reinterpret_cast<uint8_t*>(rt.ple_tok_hist + static_cast<size_t>(gpu_ms) * 2), 2ULL * sizeof(int32_t));
+    const size_t pend_stride = 4ULL * 128 * sizeof(__nv_bfloat16);
+    for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+        size_t po = (static_cast<size_t>(qi) * max_ms + gpu_ms) * pend_stride;
+        fn(reinterpret_cast<uint8_t*>(rt.idx_pending_k) + po, pend_stride);
+    }
+    if (has_suffix && rt.suffix_ws.hist_buf) {
+        const size_t suf_stride = static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t);
+        fn(reinterpret_cast<uint8_t*>(rt.suffix_ws.hist_buf) + static_cast<size_t>(gpu_ms) * suf_stride, suf_stride);
+    }
+    if (has_dflash2 && df2 && df2->enabled) {
+        const size_t slot_elems  = static_cast<size_t>(dflash2::DFlash2Config::SWA_WINDOW) * 2 * 128;
+        const size_t slot_bytes  = slot_elems * sizeof(__nv_bfloat16);
+        const size_t layer_elems = static_cast<size_t>(df2->max_mamba_slots) * slot_elems;
+        for (int l = 0; l < dflash2::DFlash2Config::NUM_LAYERS; ++l) {
+            size_t base = static_cast<size_t>(l) * layer_elems + static_cast<size_t>(gpu_ms) * slot_elems;
+            fn(reinterpret_cast<uint8_t*>(df2->kv_k + base), slot_bytes);
+            fn(reinterpret_cast<uint8_t*>(df2->kv_v + base), slot_bytes);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+MagnonStatus magnon_engine_hicache_init(
+    MagnonEngine* engine,
+    uint64_t host_budget_bytes,
+    int32_t* out_l2_kv_pages,
+    int32_t* out_l2_mamba_slots
+) {
+    if (!engine || !engine->loaded || !engine->qwen4_rt || !out_l2_kv_pages || !out_l2_mamba_slots) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        engine->hicache.release();
+        *out_l2_kv_pages = 0;
+        *out_l2_mamba_slots = 0;
+        if (host_budget_bytes < 128ULL * 1024 * 1024) {
+            return MAGNON_OK;
+        }
+
+        auto& rt = *engine->qwen4_rt;
+        auto& hc = engine->hicache;
+        hc.is_bf16_kv  = (engine->cfg.kv_dtype == MAGNON_KV_BF16);
+        hc.ssm_fp32    = (engine->cfg.ssm_dtype == MAGNON_SSM_FP32);
+        hc.has_suffix  = (rt.suffix_ws.hist_buf != nullptr);
+        hc.has_dflash2 = (engine->dflash2_rt && engine->dflash2_rt->enabled);
+        hc.page_bytes  = hc.is_bf16_kv ? sm89::HICACHE_BF16_PAGE_BYTES : sm89::HICACHE_FP4_PAGE_BYTES;
+
+        size_t mbytes = 0;
+        for_each_mamba_slice(rt, engine->dflash2_rt.get(), 0, hc.ssm_fp32, hc.has_suffix, hc.has_dflash2,
+                             [&](void*, size_t n) { mbytes += n; });
+        hc.mamba_slot_bytes = hal::align_up(mbytes, 4096);
+
+        // Allocate ~18% of L2 host budget to Mamba checkpoints (clamped [2..128]), rest to L2 KV pages
+        uint64_t max_mamba_budget = std::min<uint64_t>(host_budget_bytes / 2, static_cast<uint64_t>(host_budget_bytes * 0.18));
+        int32_t n_mamba = static_cast<int32_t>(max_mamba_budget / hc.mamba_slot_bytes);
+        if (n_mamba < 2 && host_budget_bytes >= 2ULL * hc.mamba_slot_bytes + 32ULL * 1024 * 1024) {
+            n_mamba = 2;
+        }
+        n_mamba = std::min<int32_t>(n_mamba, 128);
+        uint64_t mamba_total = static_cast<uint64_t>(n_mamba) * hc.mamba_slot_bytes;
+        uint64_t kv_budget   = (host_budget_bytes > mamba_total) ? (host_budget_bytes - mamba_total) : 0;
+        int32_t n_pages      = static_cast<int32_t>(std::min<uint64_t>(kv_budget / hc.page_bytes, 2000000ULL));
+        if (n_pages < 256) {
+            return MAGNON_OK;
+        }
+
+        size_t kv_mmap_b    = hal::align_up(static_cast<size_t>(n_pages) * hc.page_bytes, 4096);
+        size_t mamba_mmap_b = (n_mamba > 0) ? hal::align_up(mamba_total, 4096) : 0;
+
+        // Anonymous mmap: zero startup latency, zero physical RSS until actual L1->L2 offload!
+        void* kv_p = mmap(nullptr, kv_mmap_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (kv_p == MAP_FAILED) {
+            return MAGNON_ERR_OOM;
+        }
+        madvise(kv_p, kv_mmap_b, MADV_HUGEPAGE);
+
+        void* mb_p = nullptr;
+        if (mamba_mmap_b > 0) {
+            mb_p = mmap(nullptr, mamba_mmap_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mb_p == MAP_FAILED) {
+                munmap(kv_p, kv_mmap_b);
+                return MAGNON_ERR_OOM;
+            }
+            madvise(mb_p, mamba_mmap_b, MADV_HUGEPAGE);
+        }
+
+        uint8_t* pb = nullptr;
+        cudaError_t ce = cudaHostAlloc(&pb, HiCacheHostPool::PINNED_BOUNCE_BYTES, cudaHostAllocDefault);
+        if (ce != cudaSuccess) {
+            munmap(kv_p, kv_mmap_b);
+            if (mb_p) munmap(mb_p, mamba_mmap_b);
+            return MAGNON_ERR_OOM;
+        }
+
+        hc.l2_kv_base          = reinterpret_cast<uint8_t*>(kv_p);
+        hc.l2_kv_mmap_bytes    = kv_mmap_b;
+        hc.l2_mamba_base       = reinterpret_cast<uint8_t*>(mb_p);
+        hc.l2_mamba_mmap_bytes = mamba_mmap_b;
+        hc.pinned_bounce       = pb;
+        hc.l2_kv_pages         = n_pages;
+        hc.l2_mamba_slots      = n_mamba;
+        hc.l2_mrope_deltas.assign(n_mamba, 0);
+        hc.enabled             = true;
+
+        *out_l2_kv_pages    = n_pages;
+        *out_l2_mamba_slots = n_mamba;
+        std::fprintf(stderr,
+            "[magnon] L2 Host HiCache ready (lazy mmap, 0 GPU VRAM): %.2f GB KV (%d pages = %d tokens) + %.2f GB Mamba (%d slots, %.1f MB/slot)\n",
+            kv_mmap_b / 1e9, n_pages, n_pages * 4,
+            mamba_mmap_b / 1e9, n_mamba, hc.mamba_slot_bytes / 1e6
+        );
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] hicache_init error: %s\n", e.what());
+        return MAGNON_ERR_INTERNAL;
+    }
+}
+
+MagnonStatus magnon_engine_hicache_offload_pages(
+    MagnonEngine* engine,
+    const int32_t* gpu_page_ids,
+    const int32_t* l2_page_ids,
+    int32_t num_pages
+) {
+    if (!engine || !engine->qwen4_rt || !engine->hicache.enabled) return MAGNON_ERR_INVALID_ARG;
+    if (num_pages <= 0) return MAGNON_OK;
+    if (!gpu_page_ids || !l2_page_ids) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        auto& rt = *engine->qwen4_rt;
+        auto& hc = engine->hicache;
+        cudaStream_t s = engine->streams.compute_main;
+
+        // Reuse idle phase_slab[0..16MB) as GPU bounce + [16MB..16MB+64KB) for d_page_ids (0 extra VRAM!)
+        uint8_t* gpu_bounce = rt.qsa_pf_ws.k_s8;
+        int32_t* d_pids     = reinterpret_cast<int32_t*>(gpu_bounce + HiCacheHostPool::PINNED_BOUNCE_BYTES);
+        const int max_chunk = static_cast<int>(HiCacheHostPool::PINNED_BOUNCE_BYTES / hc.page_bytes);
+
+        for (int off = 0; off < num_pages; off += max_chunk) {
+            int cnt = std::min(max_chunk, num_pages - off);
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, gpu_page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            sm89::hicache_gather_pages_sm89(
+                hc.is_bf16_kv, rt.max_kv_pages,
+                rt.kv_k_bf16, rt.kv_v_bf16,
+                rt.kv_k_fp4, rt.kv_k_sf, rt.kv_v_fp4, rt.kv_v_sf,
+                rt.idx_comp_k_fp8, rt.idx_comp_k_s,
+                d_pids, cnt, gpu_bounce, s
+            );
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(hc.pinned_bounce, gpu_bounce, static_cast<size_t>(cnt) * hc.page_bytes, cudaMemcpyDeviceToHost, s));
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            for (int i = 0; i < cnt; ++i) {
+                int32_t l2p = l2_page_ids[off + i];
+                if (l2p >= 0 && l2p < hc.l2_kv_pages) {
+                    std::memcpy(
+                        hc.l2_kv_base + static_cast<size_t>(l2p) * hc.page_bytes,
+                        hc.pinned_bounce + static_cast<size_t>(i) * hc.page_bytes,
+                        hc.page_bytes
+                    );
+                }
+            }
+        }
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] hicache_offload_pages error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_hicache_load_pages(
+    MagnonEngine* engine,
+    const int32_t* l2_page_ids,
+    const int32_t* gpu_page_ids,
+    int32_t num_pages
+) {
+    if (!engine || !engine->qwen4_rt || !engine->hicache.enabled) return MAGNON_ERR_INVALID_ARG;
+    if (num_pages <= 0) return MAGNON_OK;
+    if (!l2_page_ids || !gpu_page_ids) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        auto& rt = *engine->qwen4_rt;
+        auto& hc = engine->hicache;
+        cudaStream_t s = engine->streams.compute_main;
+
+        uint8_t* gpu_bounce = rt.qsa_pf_ws.k_s8;
+        int32_t* d_pids     = reinterpret_cast<int32_t*>(gpu_bounce + HiCacheHostPool::PINNED_BOUNCE_BYTES);
+        const int max_chunk = static_cast<int>(HiCacheHostPool::PINNED_BOUNCE_BYTES / hc.page_bytes);
+
+        for (int off = 0; off < num_pages; off += max_chunk) {
+            int cnt = std::min(max_chunk, num_pages - off);
+            for (int i = 0; i < cnt; ++i) {
+                int32_t l2p = l2_page_ids[off + i];
+                if (l2p >= 0 && l2p < hc.l2_kv_pages) {
+                    std::memcpy(
+                        hc.pinned_bounce + static_cast<size_t>(i) * hc.page_bytes,
+                        hc.l2_kv_base + static_cast<size_t>(l2p) * hc.page_bytes,
+                        hc.page_bytes
+                    );
+                }
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, gpu_page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(gpu_bounce, hc.pinned_bounce, static_cast<size_t>(cnt) * hc.page_bytes, cudaMemcpyHostToDevice, s));
+            sm89::hicache_scatter_pages_sm89(
+                hc.is_bf16_kv, rt.max_kv_pages,
+                rt.kv_k_bf16, rt.kv_v_bf16,
+                rt.kv_k_fp4, rt.kv_k_sf, rt.kv_v_fp4, rt.kv_v_sf,
+                rt.idx_comp_k_fp8, rt.idx_comp_k_s,
+                d_pids, cnt, gpu_bounce, s
+            );
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] hicache_load_pages error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_hicache_offload_mamba(
+    MagnonEngine* engine,
+    int32_t gpu_mamba_slot,
+    int32_t l2_mamba_slot
+) {
+    if (!engine || !engine->qwen4_rt || !engine->hicache.enabled) return MAGNON_ERR_INVALID_ARG;
+    auto& rt = *engine->qwen4_rt;
+    auto& hc = engine->hicache;
+    if (gpu_mamba_slot < 0 || gpu_mamba_slot >= rt.max_mamba_slots ||
+        l2_mamba_slot < 0 || l2_mamba_slot >= hc.l2_mamba_slots || !hc.l2_mamba_base) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        cudaStream_t s = engine->streams.compute_main;
+
+        // Flush any uncommitted ReplaySSM deltas into h0 before saving snapshot!
+        if (!rt.gdn_ws.ssm_fp32 && rt.mamba_active_req_slot[gpu_mamba_slot] >= 0) {
+            sm89::gdn_replayssm_force_flush_slot_bf16_sm89(
+                reinterpret_cast<__nv_bfloat16*>(rt.gdn_ssm_state),
+                rt.mamba_active_req_slot[gpu_mamba_slot],
+                gpu_mamba_slot, rt.gdn_ws, s
+            );
+        }
+        hc.l2_mrope_deltas[l2_mamba_slot] = rt.slot_mrope_delta[gpu_mamba_slot];
+
+        uint8_t* host_dst = hc.l2_mamba_base + static_cast<size_t>(l2_mamba_slot) * hc.mamba_slot_bytes;
+        size_t h_off = 0;
+        size_t p_off = 0;
+        auto flush_d2h = [&]() {
+            if (p_off == 0) return;
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            std::memcpy(host_dst + h_off, hc.pinned_bounce, p_off);
+            h_off += p_off;
+            p_off = 0;
+        };
+
+        for_each_mamba_slice(
+            rt, engine->dflash2_rt.get(), gpu_mamba_slot,
+            hc.ssm_fp32, hc.has_suffix, hc.has_dflash2,
+            [&](void* dev_ptr, size_t nbytes) {
+                if (p_off + nbytes > HiCacheHostPool::PINNED_BOUNCE_BYTES) {
+                    flush_d2h();
+                }
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(hc.pinned_bounce + p_off, dev_ptr, nbytes, cudaMemcpyDeviceToHost, s));
+                p_off += nbytes;
+            }
+        );
+        flush_d2h();
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] hicache_offload_mamba error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_hicache_load_mamba(
+    MagnonEngine* engine,
+    int32_t l2_mamba_slot,
+    int32_t gpu_mamba_slot
+) {
+    if (!engine || !engine->qwen4_rt || !engine->hicache.enabled) return MAGNON_ERR_INVALID_ARG;
+    auto& rt = *engine->qwen4_rt;
+    auto& hc = engine->hicache;
+    if (gpu_mamba_slot < 0 || gpu_mamba_slot >= rt.max_mamba_slots ||
+        l2_mamba_slot < 0 || l2_mamba_slot >= hc.l2_mamba_slots || !hc.l2_mamba_base) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(engine->cfg.device_id));
+        cudaStream_t s = engine->streams.compute_main;
+
+        rt.slot_mrope_delta[gpu_mamba_slot] = hc.l2_mrope_deltas[l2_mamba_slot];
+        rt.mamba_active_req_slot[gpu_mamba_slot] = -1;
+
+        const uint8_t* host_src = hc.l2_mamba_base + static_cast<size_t>(l2_mamba_slot) * hc.mamba_slot_bytes;
+        size_t h_off = 0;
+        size_t p_off = 0;
+        auto flush_h2d = [&]() {
+            if (p_off == 0) return;
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            p_off = 0;
+        };
+
+        for_each_mamba_slice(
+            rt, engine->dflash2_rt.get(), gpu_mamba_slot,
+            hc.ssm_fp32, hc.has_suffix, hc.has_dflash2,
+            [&](void* dev_ptr, size_t nbytes) {
+                if (p_off + nbytes > HiCacheHostPool::PINNED_BOUNCE_BYTES) {
+                    flush_h2d();
+                }
+                std::memcpy(hc.pinned_bounce + p_off, host_src + h_off, nbytes);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(dev_ptr, hc.pinned_bounce + p_off, nbytes, cudaMemcpyHostToDevice, s));
+                h_off += nbytes;
+                p_off += nbytes;
+            }
+        );
+        flush_h2d();
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] hicache_load_mamba error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
 }
 
 } // extern "C"

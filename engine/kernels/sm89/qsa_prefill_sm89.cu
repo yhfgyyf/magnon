@@ -124,6 +124,29 @@ idx_quant_q_fp8_k(
     *reinterpret_cast<uint32_t*>(idx_q_fp8 + static_cast<int64_t>(t) * 512 + tid * 4) = packed;
 }
 
+// Direct gather paged comp_k_fp8[phys(b), 128] E4M3 + comp_k_s[phys(b)] -> contiguous idx_k_fp8/idx_k_s.
+// 2x less HBM read and zero online FP8 quantization!
+// Grid: (num_blks + 15) / 16, Block: 128 threads (16 blocks/CTA, 8 threads/block x 16B = 128B uint4 copy).
+__global__ void __launch_bounds__(128, 6)
+idx_gather_k_fp8_direct_k(
+    const uint8_t* __restrict__ comp_k_fp8,
+    const float*   __restrict__ comp_k_s,
+    const int32_t* __restrict__ page_table_row,
+    uint8_t* __restrict__ idx_k_fp8,
+    float*   __restrict__ idx_k_s,
+    int num_blks
+) {
+    const int sub  = threadIdx.x >> 3; // 0..15 blocks per CTA
+    const int lane = threadIdx.x & 7;  // 0..7 -> 16B each = 128B
+    const int b    = blockIdx.x * 16 + sub;
+    if (b >= num_blks) return;
+
+    const int phys_b = page_to_phys(page_table_row, b);
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(comp_k_fp8 + static_cast<int64_t>(phys_b) * 128) + lane);
+    reinterpret_cast<uint4*>(idx_k_fp8 + static_cast<int64_t>(b) * 128)[lane] = v;
+    if (lane == 0) idx_k_s[b] = __ldg(comp_k_s + phys_b);
+}
+
 // Gather paged comp_k_cache[phys(b), 128] BF16 -> contiguous idx_k_fp8[b, 128] E4M3 + idx_k_s[b] f32.
 // Grid: (num_blks + 3) / 4, Block: 128 threads (4 warps, 1 warp = 1 block of 128 dims!).
 __global__ void __launch_bounds__(128, 6)
@@ -1872,11 +1895,15 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
     int32_t* out_topk,
     int T, int past_len,
     QsaPrefillWorkspace& ws,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const uint8_t* comp_k_fp8,
+    const float*   comp_k_s
 ) {
     static const bool disabled = (std::getenv("MAGNON_NO_IDX_FP8") != nullptr);
     if (disabled || !ws.k_s8 || !ws.v_fp8_t4) return false;
     if (T < 1) return false;
+    const bool use_direct_fp8 = (comp_k_fp8 != nullptr && comp_k_s != nullptr);
+    if (!use_direct_fp8 && !comp_k_cache) return false;
 
     const int total_kv        = past_len + T;
     const int max_full_blocks = total_kv >> 2;
@@ -1885,11 +1912,11 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
         return false;
     }
 
-    // Alias temporary FP8 indexer buffers inside ws.v_fp8_t4 (68 MB) and ws.k_s8 (68 MB):
+    // Alias temporary FP8 indexer buffers inside ws.v_fp8_t4 (134 MB) and ws.k_s8 (134 MB):
     //   idx_q_fp8      : T * 512 B (<= 4.0 MB)
-    //   idx_k_fp8      : max_full_blocks * 128 B (<= 4.25 MB)
-    //   idx_k_s        : max_full_blocks * 4 B (<= 136 KB)
-    //   idx_logits_u16 : IDX_Q_CHUNK * out_cols * 2 B (<= 35.6 MB)
+    //   idx_k_fp8      : max_full_blocks * 128 B (<= 8.5 MB)
+    //   idx_k_s        : max_full_blocks * 4 B (<= 262 KB)
+    //   idx_logits_u16 : IDX_Q_CHUNK * out_cols * 2 B (<= 67.1 MB)
     uint8_t* idx_q_fp8 = ws.v_fp8_t4;
     size_t   q_bytes   = (static_cast<size_t>(T) * 512 + 255ULL) & ~255ULL;
     uint8_t* idx_k_fp8 = idx_q_fp8 + q_bytes;
@@ -1898,9 +1925,15 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
     uint16_t* idx_logits_u16 = reinterpret_cast<uint16_t*>(ws.k_s8);
 
     idx_quant_q_fp8_k<<<T, 128, 0, stream>>>(idx_q_ready, idx_q_fp8, T);
-    idx_gather_quant_k_fp8_k<<<(max_full_blocks + 3) >> 2, 128, 0, stream>>>(
-        comp_k_cache, page_table_row, idx_k_fp8, idx_k_s, max_full_blocks
-    );
+    if (use_direct_fp8) {
+        idx_gather_k_fp8_direct_k<<<(max_full_blocks + 15) >> 4, 128, 0, stream>>>(
+            comp_k_fp8, comp_k_s, page_table_row, idx_k_fp8, idx_k_s, max_full_blocks
+        );
+    } else {
+        idx_gather_quant_k_fp8_k<<<(max_full_blocks + 3) >> 2, 128, 0, stream>>>(
+            comp_k_cache, page_table_row, idx_k_fp8, idx_k_s, max_full_blocks
+        );
+    }
 
     constexpr int Q_CHUNK = QsaPrefillWorkspace::IDX_Q_CHUNK;
     for (int q_start = 0; q_start < T; q_start += Q_CHUNK) {
