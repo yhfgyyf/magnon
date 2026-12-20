@@ -175,6 +175,34 @@ MagnonStatus magnon_engine_upload_blob_async(
     int32_t stream_idx
 );
 
+// Scatter descriptor for zero-pack streaming safetensors GPU upload
+typedef struct MagnonScatterSpan {
+    uint32_t src_off;       // byte offset within temporary GPU bounce buffer
+    uint32_t dst_placement; // MagnonPlacement (0=GpuTarget, 1=GpuDraft, 2=GpuVision, 4=GpuTargetTmp)
+    uint64_t dst_off;       // byte offset within destination GPU arena
+    uint64_t byte_len;      // bytes to copy
+} MagnonScatterSpan;
+
+// Allocate temporary double-buffered GPU bounce buffers for streaming safetensors scatter.
+MagnonStatus magnon_engine_begin_scatter(
+    MagnonEngine* engine,
+    uint64_t chunk_bytes
+);
+
+// Async H2D copy of chunk_bytes from pinned host_src -> GPU bounce[stream_idx],
+// followed by GPU scatter into destination GPU arenas on copy_stream[stream_idx].
+MagnonStatus magnon_engine_scatter_chunk_async(
+    MagnonEngine* engine,
+    const void* host_pinned_src,
+    uint64_t chunk_bytes,
+    const MagnonScatterSpan* spans,
+    uint32_t num_spans,
+    int32_t stream_idx
+);
+
+// Sync both copy streams and immediately release temporary GPU scatter buffers (0 steady-state VRAM!).
+MagnonStatus magnon_engine_end_scatter(MagnonEngine* engine);
+
 // Synchronize copy stream `stream_idx` before reusing its double-buffered pinned staging buffer
 MagnonStatus magnon_engine_sync_copy_stream(MagnonEngine* engine, int32_t stream_idx);
 

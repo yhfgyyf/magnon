@@ -3,7 +3,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Stack: Rust + C++20 + CUDA/PTX](https://img.shields.io/badge/Stack-Rust%20%2B%20C%2B%2B20%20%2F%20CUDA%20%2F%20PTX-red.svg)](#架构与目录结构)
 [![Zero Python / PyTorch](https://img.shields.io/badge/Runtime-Zero%20Python%20%2F%20PyTorch-brightgreen.svg)](#架构与目录结构)
-[![SM89 Kernels: 292/292 Zero Spill](https://img.shields.io/badge/SM89%20Kernels-292%2F292%20Zero%20Spill-success.svg)](#5-验证精度审计与性能基准)
+[![SM89 Kernels: 293/293 Zero Spill](https://img.shields.io/badge/SM89%20Kernels-293%2F293%20Zero%20Spill-success.svg)](#5-验证精度审计与性能基准)
 [![ModelScope NVFP4](https://img.shields.io/badge/ModelScope-Qwen4--35B--A3B--NVFP4-indigo.svg)](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4)
 [![HuggingFace DFlash2-FP8](https://img.shields.io/badge/HuggingFace-DFlash2--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
 
@@ -12,7 +12,7 @@
 **Magnon** 是完全从底层重构的纯原生 **C++20 / CUDA / Inline PTX + Rust** 大模型推理引擎，**彻底移除 Python、PyTorch（`libtorch`）、`transformers`、Triton 与 SGLang 运行时开销**。当前专注于单卡已解锁 **RTX 4090 48GB (`sm_89`)** 上 **`Qwen4-35B-A3B-NVFP4` + `DFlash2-FP8`** 的极限全功能推理（纯文本 + 27 层原版 BF16 视觉多模态、Tool Calling、Thinking 推理分离、OpenAI / SGLang 全套 HTTP/SSE 接口），并通过清晰解耦的 **`HAL` + `Model IR` + `KernelRegistry`** 架构便于后续扩展至更多显卡架构（`sm_120` 等）与模型。
 
 - **纯原生零 Python / PyTorch 开销（`ldd` 严格验证）**：仅编译为单个原生可执行文件（`magnon`）与单个 CUDA 动态库（`libmagnon_engine.so`），只链接标准 `libc`/`libstdc++`、`libcudart.so.13` 与 `libcublasLt.so.13`。静态单次分配 GPU/锁页 Arena 彻底消除 Python GIL、PyTorch 显存碎片与 Triton JIT 冷启动开销。
-- **权重加载提速 `6.4×`，服务就绪提速 `9.6×`**：离线 `.magnon` 二进制预打包缓存 + 自适应 `mincore` 双流 DMA + 透明大页 UVA 锁页 PLE，`25.20 GB` GPU 权重 + `20.48 GB` PLE 表总加载仅 **`17.49 s`**，HTTP `/health` 就绪（含 `557 ms` 预捕获 17 个分桶 CUDA Graph）仅 **`18.70 s`** — 对比 SGLang `v2.7.0` 的 **`111.43 s` 权重 / `179.0 s` 就绪**。
+- **零额外磁盘直读 `.safetensors` 流式加载 + GPU Scatter（省 `43 GiB` 磁盘，热 GPU 流式 `14.06 GB/s`）**：无需离线预打包缓存，直接流式读取原始 HuggingFace `.safetensors` 分片：并行无 `Value` 头文件索引仅 **`14.8 ms`** 解析全部 124,267 个张量（直接跳过纯 MTP Shard 11，0 字节读取）；64 MB 锁页双缓冲顺序流读送入零溢出 `weight_scatter_spans_k` GPU HBM 散射内核（`~900 GB/s`，`25.23 GB` GPU 权重热读仅 **`1.79 s` / `14.06 GB/s`**）；配合 `MemFree` 自稳态混合 Page-Cache + 零污染 `O_DIRECT` PLE 加载（采用 `POSIX_FADV_RANDOM` 规避 Linux 7.0 大 Folio `kswapd` 误驱逐，温启动时后台 `O_DIRECT` 与 GPU DMA 并发重叠）— 在内存紧张场景下比旧版 `.magnon` 还快 **`2.0–2.3×`**，较 SGLang `v2.7.0`（`111.43 s` 权重 / `179.0 s` 就绪）提速 **`6–9×`**。*（仍向下兼容可选 `--pack-path` `.magnon` 模式。）*
 - **`2.45M` 纯显存 GPU KV + `2.31M` L2 内存 HiCache（总计 `4.75M` KV 容量，留 `707 MiB` 安全余量）**：
   - 通过 GPU 打包后立即释放 160 个冗余原版 BF16 稠密权重（`+2.82 GB`）、静态 `scratch_arena` 互斥阶段内存复用（`2,556 → 1,109 MB`，`+1.45 GB`）以及移除 QSA 索引器重复 BF16 `idx_comp_k` 副本（`-640 B/tok`，仅留 FP8 零量化 `uint4` 直读），将纯显存 L1 FP4 KV 扩展至 **`2,445,880 tokens`**（`14.09 GB`，较 SGLang `v2.7.0` 的 `1.93M` 多 **`+26.7%`**），同时稳定保留 **`707 MiB`** 显存安全余量。
   - 默认内置零额外显存开销的 **L2 Host RAM HiCache**（自动按需惰性 `mmap` + `MADV_HUGEPAGE` 最高 `16.0 GiB`，提供 **`2,305,736` KV tokens + `70` 个 Mamba/DFlash2 状态快照**），与 L1 构成两级 Radix 树（总容量 **`4,751,616 tokens`**），L2→L1 恢复实测提速 **`2.90×`** 且首 token 精度漂移 **`|dlp0| = 0.0000000`**。
@@ -21,11 +21,11 @@
     - `M <= 8`（`B=1` 解码）：**Exact-Act `W8A16` FP8-E4M3 SM89 TC GEMM**（激活 100% 保持精确 BF16，权重 512 字节 MMA 瓦片带宽较 DF11 再降 `33%`，核内自复位 Split-K 零额外启动），将 `edit_t0/t1` 推至 **`1,042.6 / 1,028.2 tok/s`（`+48.7% / +58.3%`）**，`b1_prose` 达 **`351.2 tok/s`（`+36.5%`）**，`daily_t0` 达 **`434.8 tok/s`（`+34.7%`）**。
     - `M = 9..127`（`B=2..15` 解码）：**DF11-EXPREL** 无损保真指数差分压缩 BF16 GEMM（`3.61 GB → 2.71 GB`，0 escape）+ 融合 Hyper-Connections，将 `HH B=10` 推至 **`6,983.3 tok/s`（`+52.7%`）**、`coding_b10` 推至 **`1,731.2 tok/s`（`+5.5%`）**。
     - `M >= 128`（`B=16..32` 与 Prefill）：**全精度 FP32 累加 FP8-PC Tensor Core GEMM（`FAST_ACCUM=0`）**，充分利用解锁后 4090 的 `~660 TFLOPS` 全精度 FP32 累加 FP8 算力，无降精度漂移，推动 `95K / 110K` 冷启动 Prefill 达 **`28.41K / 28.20K tok/s`（`+2.5% / +2.9%`）**。
-  - **`292 / 292` 个零寄存器溢出 SM89 CUDA / Inline PTX 算子（`LDL=0, STL=0`）**：
+  - **`293 / 293` 个零寄存器溢出 SM89 CUDA / Inline PTX 算子（`LDL=0, STL=0`）**：
     - 零额外显存原地重排 **NVFP4 MoE**（`M<=64` 纯 BF16 `PRMT+HMUL2` 精确确定性 W4A16 TC 解码 + `M>64` 全速 W4A8 `QMMA.16832` 成对 SiLU）。
     - 统一 **W4 Group-512 LM Head**（共享 `256 MB` 索引），同时加速 Target Greedy（`K=1`）、Target 精确 BF16 随机采样（`K=32`）与 DFlash2 草稿（`K=16`），DP4A + 3 级流水 IMMA + 精确 BF16 Top-64 重排。
     - **CUDA 13.2 硬件条件图（`cudaGraphCondTypeIf`）** GPU 自治投机闭环，在 GPU Suffix Mode 1A 命中时硬件直跳 5 层 DFlash2 与草稿 LM Head（零中途 CPU 同步），融合 **`B=1 W=8` 贝叶斯最优 Tree Verify**、**启动预捕获分桶 CUDA Graph**、**静态 `W=1` Auto-Bypass**、**Warp-K4 四 Token 瓦片 Ragged GDN Prefill**、**单次异步核 `reset_mamba_slot_k`**、**零溢出 `uint4` L1↔L2 HiCache 页搬运** 及 **2-Pass `uint4` 共享内存极速采样**。
-- **严格对标原始 BF16 权重精度**：所有精度审计直接对比 **原版 BF16 `Qwen4-35B-A3B` 黄金基准**（`golden_bf16_ref.json`，而非量化版 SGLang 输出）：**Top-1 `98.55%`（`272/276`）、Top-5 `100.00%`（`276/276`）**（BF16 KV + FP32 SSM）；线上默认服务配置（FP4 KV + BF16 ReplaySSM）**Top-1 `98.19%` / Top-5 `100.00%`、`Mean |d_logprob| = 0.03231`**；纯 Rust Tokenizer **`100%` bit-exact**；视觉多模态**逐字完全一致**；HiCache L2→L1 恢复 **`0` logit 漂移**；DFlash2 **`4/6` 黄金完全一致**。
+- **严格对标原始 BF16 权重精度**：所有精度审计直接对比 **原版 BF16 `Qwen4-35B-A3B` 黄金基准**（`golden_bf16_ref.json`，而非量化版 SGLang 输出）：**Top-1 `98.55%`（`272/276`）、Top-5 `100.00%`（`276/276`）**（BF16 KV + FP32 SSM）；直读 `.safetensors` 线上默认服务配置（FP4 KV + BF16 ReplaySSM）**Top-1 `98.19%` / Top-5 `100.00%`、`Mean |d_logprob| = 0.02999`**；纯 Rust Tokenizer **`100%` bit-exact**；视觉多模态**逐字完全一致**；HiCache L2→L1 恢复 **`0` logit 漂移**；DFlash2 **`4/6` 黄金完全一致**。
 
 ---
 
@@ -38,8 +38,8 @@
 
 | 指标 | SGLang `v2.7.0` | **Magnon（原生 C++/Rust）** | 优势 |
 |---|---:|---:|---:|
-| **权重加载耗时（`bench-load`）** | `111.43 s` | **`17.49 s`** *（GPU 25.2 GB @ 3.61 GB/s + PLE 20.5 GB + 初始化 1.1 s）* | **`6.4×` 提速** 🏆 |
-| **HTTP `/health` 就绪（冷/温启动）** | `179.0 s` | **`18.7 – 20.3 s`** *（含 `543 ms` 预捕获 17 个分桶 CUDA Graph）* | **`8.8–9.6×` 提速** 🏆 |
+| **直读 `.safetensors` 权重加载（零额外磁盘）** | `111.43 s` | **`1.79 s` 热 GPU（`14.06 GB/s`，`14.8 ms` 索引）** / **`~15–20 s` 空闲温启动** *（混合 Page-Cache + `O_DIRECT` PLE）* | **`6–9×` 提速，省 `43 GiB` 磁盘** 🏆 |
+| **HTTP `/health` 就绪（温启动）** | `179.0 s` | **`~16–20 s`（64 GB 空闲内存）** *（含 `548 ms` 预捕获 17 个分桶 CUDA Graph；内存紧张时较 `.magnon` 快 `2.0–2.3×`）* | **`~9×` 提速** 🏆 |
 | **L1 纯显存 GPU KV 容量（`B=32`, FP4）** | `1,930,000 tok` | **`2,445,880 tok`** *（`14.09 GB`，保留 `707 MiB` 安全余量）* | **`+26.7%` 纯显存 KV** 🏆 |
 | **L2 内存 HiCache（两级 Radix 树）** | `~2,895,000 tok` *（ratio `1.5×`）* | **`2,305,736 tok` + `70` Mamba 快照** *（`16 GiB` 惰性 mmap，`0` 显存开销）* | **L1+L2 合计 `4.75M`** 🏆 |
 
@@ -81,7 +81,7 @@
 |---|---:|---|
 | **纯 Rust 分词器一致性（`verify-tokenizer`）** | **通过** | **`15/15` 原文 + `5/5` 对话模板 = `100% BIT-EXACT`**（`30.3 ms` 加载） |
 | **Teacher-Forced Logits 对比原始 BF16（`BF16 KV + FP32 SSM`）** | **通过** | **Top-1 `272/276 (98.55%)`**、**Top-5 `276/276 (100.00%)`**、**均值 `\|d_logprob\| = 0.02900`**（`short_hi 11/11`、`hh_verbatim 64/64`、`long_4k_needle 9/9`） |
-| **Teacher-Forced Logits 对比原始 BF16（线上默认 `FP4 KV + BF16 SSM`）** | **通过** | **Top-1 `271/276 (98.19%)`**、**Top-5 `276/276 (100.00%)`**、**均值 `\|d_logprob\| = 0.03231`**（`short_hi 11/11`、`long_4k_needle 9/9`） |
+| **Teacher-Forced Logits 对比原始 BF16（线上默认 `FP4 KV + BF16 SSM`）** | **通过** | **Top-1 `271/276 (98.19%)`**、**Top-5 `276/276 (100.00%)`**、**均值 `\|d_logprob\| = 0.02999`**（直读 `.safetensors`：`short_hi 11/11`、`long_4k_needle 9/9`） |
 | **DFlash2-FP8 投机解码一致性（`audit-dflash2 --fp4-kv --bf16-ssm`）** | **通过** | **`4/6` 黄金逐字完全一致**（`thinking_math 891.4 tok/s`、`long_4k_needle 898.3 tok/s`） |
 | **27 层 BF16 视觉多模态（`audit-vision`, `DET_C2`）** | **通过** | **逐字完全一致（`" Red and blue."`）**，`ViT = 79.2 ms`，`step 4 <|im_end|> \|dlp\| = 0.00004` |
 | **L2 内存 HiCache 精度与高并发压力测试（`tests/test_hicache.py`）** | **通过** | **`B=1` 恢复 `68.1 ms` vs 冷启动 `197.2 ms`（提速 `2.90×`）**、**`\|dlp0\| = 0.0000000`**、**`B=4`（`4/4`）与 `B=8`（`8/8`）全一致**、`/flush_cache` 零泄漏 |
@@ -119,7 +119,7 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 cmake --build build -j$(nproc)
 
-# 2. 校验全部 292 个 SM89 内核零寄存器溢出（LDL=0, STL=0）
+# 2. 校验全部 293 个 SM89 内核零寄存器溢出（LDL=0, STL=0）
 
 # 3. 编译纯 Rust CLI、加载器、分词器、调度器与 HTTP/SSE 服务
 MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
@@ -127,29 +127,16 @@ MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 
 ---
 
-## 4. 离线预打包与一键启动服务
+## 4. 零缓存直读 `.safetensors` 一键启动服务
 
-### 第一步：一次性离线打包（生成 `.magnon` + `.magnon.ple`）
-
-将 safetensors 转为零反序列化、按显存 Arena 对齐的二进制缓存（后续加载仅 `~17.5 s`）：
-
-```bash
-export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-./target/release/magnon pack \
-  --model-dir ./models/Qwen4-35B-A3B-NVFP4 \
-  --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 \
-  --out ./cache/qwen4_nvfp4_dflash2_bf16.magnon
-```
-
-### 第二步：启动 OpenAI / SGLang 兼容服务
+Magnon 直接从原始 HuggingFace `.safetensors` 分片流式加载并经由零溢出 GPU Scatter 内核归位显存，**无需任何离线预打包或额外 43 GiB 磁盘缓存**（若省略 `--draft-dir` 将自动发现同级 `Qwen4-35B-A3B-Dflash2-FP8` 目录；同时仍向下兼容可选 `--pack-path` `.magnon` 缓存）：
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ./target/release/magnon serve \
   --model-dir ./models/Qwen4-35B-A3B-NVFP4 \
-  --pack-path ./cache/qwen4_nvfp4_dflash2_bf16.magnon \
+  --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --host 0.0.0.0 --port 30000
 ```
@@ -171,13 +158,13 @@ magnon/
 │   ├── magnon-scheduler/  # 连续批处理 + 两级 L1/L2 Radix HiCache + 突发合并调度
 │   ├── magnon-tokenizer/  # 纯 Rust Qwen4 BPE、对话模板、思考与工具调用解析器
 │   ├── magnon-vision/     # 纯 Rust Qwen4 图像预处理、切块与 3D MRoPE 坐标生成
-│   ├── magnon-loader/     # Safetensors -> .magnon 打包器 + 自适应 mincore 双流 DMA 加载器
+│   ├── magnon-loader/     # 零缓存直读 .safetensors + GPU Scatter + 混合 Page-Cache/O_DIRECT PLE 加载器（兼容可选 .magnon）
 │   └── magnon-ffi/        # Magnon C ABI 安全 Rust 封装
 ├── engine/
 │   ├── include/magnon/    # C ABI（c_api.h）、HAL（arena/device/kernel_registry）、Model IR 与算子头文件
 │   ├── src/core/          # 静态 Arena、CUDA 13.2 条件图、L2 内存 HiCache 池与 C ABI 入口
 │   ├── src/models/        # Qwen4-35B-A3B 主模型（阶段复用 scratch）、DFlash2-FP8 草稿与 27L BF16 视觉塔
-│   └── kernels/           # 292 个零溢出 SM89 CUDA/PTX 内核（NVFP4 MoE、W8A16/DF11、W4 LM Head、QSA、GDN、DFlash2、HiCache、Tree、Suffix、ViT）
+│   └── kernels/           # 293 个零溢出 SM89 CUDA/PTX 内核（NVFP4 MoE、W8A16/DF11、W4 LM Head、QSA、GDN、DFlash2、HiCache、Scatter、Tree、Suffix、ViT）
 ├── tests/                 # HTTP/SSE 测试集、L2 HiCache 测试（test_hicache.py）与 C++ 内核一致性单测
 ```
 
@@ -188,20 +175,20 @@ magnon/
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# 1. SASS 零寄存器溢出检查（292/292 内核 LDL=0, STL=0）
+# 1. SASS 零寄存器溢出检查（293/293 内核 LDL=0, STL=0）
 
 # 2. C++ 内核级数值一致性单测（DF11-EXPREL 与 NVFP4 MoE）
 ./build/test_df11_parity
 ./build/test_moe_parity
 
-# 3. 模型加载耗时基准
-./target/release/magnon bench-load --pack-path ./cache/qwen4_nvfp4_dflash2_bf16.magnon
+# 3. 零缓存直读 .safetensors 加载耗时基准
+./target/release/magnon bench-load --model-dir ./models/Qwen4-35B-A3B-NVFP4 --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
 
 # 4. 纯 Rust 分词器、原始 BF16 精度审计、DFlash2 与视觉多模态验收
 ./target/release/magnon verify-tokenizer --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_tokenizer.json
-./target/release/magnon audit-bf16 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --pack-path ./cache/qwen4_nvfp4_dflash2_bf16.magnon --golden ./golden_bf16_ref.json --teacher-force
-./target/release/magnon audit-dflash2 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --pack-path ./cache/qwen4_nvfp4_dflash2_bf16.magnon --golden ./golden_bf16_ref.json --fp4-kv --bf16-ssm
-./target/release/magnon audit-vision --model-dir ./models/Qwen4-35B-A3B-NVFP4 --pack-path ./cache/qwen4_nvfp4_dflash2_bf16.magnon --golden ./golden_bf16_ref.json
+./target/release/magnon audit-bf16 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_bf16_ref.json --fp4-kv --bf16-ssm --teacher-force
+./target/release/magnon audit-dflash2 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 --golden ./golden_bf16_ref.json --fp4-kv --bf16-ssm
+./target/release/magnon audit-vision --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_bf16_ref.json
 
 # 5. 全套 10 端点 HTTP/SSE 与高命中服务测试
 ```

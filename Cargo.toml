@@ -31,7 +31,6 @@ fancy-regex = "0.14"
 memmap2 = "0.9"
 rayon = "1.10"
 libc = "0.2"
-io-uring = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 uuid = { version = "1.12", features = ["v4"] }
 crc32fast = "1.4"

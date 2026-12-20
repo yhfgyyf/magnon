@@ -6,11 +6,11 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 crc32fast.workspace = true
-io-uring.workspace = true
 libc.workspace = true
 magnon-ffi = { path = "../magnon-ffi" }
 memmap2.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

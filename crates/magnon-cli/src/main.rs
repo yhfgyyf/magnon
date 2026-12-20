@@ -3,13 +3,60 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use magnon_ffi::{EngineHandle, MagnonEngineConfig, MagnonSamplingParams, query_device};
-use magnon_loader::{PackOptions, PleLoadMode, load_packed_into_engine, pack_qwen4_dflash2};
+use magnon_loader::{
+    LoadReport, PackOptions, PleLoadMode, load_packed_into_engine, load_safetensors_into_engine,
+    pack_qwen4_dflash2,
+};
 use magnon_tokenizer::{
     ChatMessage, ChatTemplateOptions, Qwen4Tokenizer, render_chat_string, render_chat_tokens,
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
+
+fn resolve_draft_dir(
+    model_dir: &Path,
+    draft_dir: Option<&Path>,
+    enable_dflash2: bool,
+) -> Option<PathBuf> {
+    if !enable_dflash2 {
+        return None;
+    }
+    if let Some(d) = draft_dir {
+        return Some(d.to_path_buf());
+    }
+    if let Some(parent) = model_dir.parent() {
+        let cand = parent.join("Qwen4-35B-A3B-Dflash2-FP8");
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn load_weights(
+    model_dir: Option<&Path>,
+    draft_dir: Option<&Path>,
+    pack_path: Option<&Path>,
+    enable_dflash2: bool,
+    engine: &mut EngineHandle,
+    ple_mode: PleLoadMode,
+) -> Result<LoadReport> {
+    if let Some(pp) = pack_path {
+        return load_packed_into_engine(pp, engine, ple_mode);
+    }
+    let mdir = model_dir.context(
+        "either --model-dir (direct streaming safetensors) or --pack-path (.magnon) must be provided",
+    )?;
+    let resolved_draft = resolve_draft_dir(mdir, draft_dir, enable_dflash2);
+    if enable_dflash2 && resolved_draft.is_none() {
+        tracing::warn!(
+            "DFlash2 enabled but no --draft-dir provided or auto-found next to {}; running without draft weights",
+            mdir.display()
+        );
+    }
+    load_safetensors_into_engine(mdir, resolved_draft.as_deref(), engine, ple_mode)
+}
 
 #[derive(Parser)]
 #[command(name = "magnon", version, about = "Ultra-fast native Rust+C++/CUDA/PTX inference engine for Qwen4-35B-A3B-NVFP4 + DFlash2")]
@@ -52,10 +99,14 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         write_ple: bool,
     },
-    /// Benchmark .magnon model loading directly into GPU + Pinned Host arenas
+    /// Benchmark model loading directly into GPU + Pinned Host arenas (direct safetensors or .magnon)
     BenchLoad {
         #[arg(long)]
-        pack_path: PathBuf,
+        model_dir: Option<PathBuf>,
+        #[arg(long)]
+        draft_dir: Option<PathBuf>,
+        #[arg(long)]
+        pack_path: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         device_id: i32,
         #[arg(long, default_value_t = false)]
@@ -66,7 +117,7 @@ enum Commands {
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
-        pack_path: PathBuf,
+        pack_path: Option<PathBuf>,
         #[arg(long)]
         golden: PathBuf,
         #[arg(long, default_value_t = 0)]
@@ -93,7 +144,9 @@ enum Commands {
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
-        pack_path: PathBuf,
+        draft_dir: Option<PathBuf>,
+        #[arg(long)]
+        pack_path: Option<PathBuf>,
         #[arg(long)]
         golden: PathBuf,
         #[arg(long, default_value_t = 0)]
@@ -112,7 +165,9 @@ enum Commands {
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
-        pack_path: PathBuf,
+        draft_dir: Option<PathBuf>,
+        #[arg(long)]
+        pack_path: Option<PathBuf>,
         #[arg(long)]
         golden: PathBuf,
         #[arg(long, default_value_t = 0)]
@@ -125,7 +180,10 @@ enum Commands {
         #[arg(long)]
         model_dir: PathBuf,
         #[arg(long)]
-        pack_path: PathBuf,
+        draft_dir: Option<PathBuf>,
+        /// Optional legacy pre-packed .magnon cache; omit to stream directly from HuggingFace safetensors!
+        #[arg(long)]
+        pack_path: Option<PathBuf>,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
         #[arg(long, default_value_t = 30099)]
@@ -271,6 +329,8 @@ async fn main() -> Result<()> {
             pack_qwen4_dflash2(&model_dir, draft_dir.as_deref(), &out, &opts)?;
         }
         Commands::BenchLoad {
+            model_dir,
+            draft_dir,
             pack_path,
             device_id,
             skip_ple,
@@ -283,7 +343,14 @@ async fn main() -> Result<()> {
             } else {
                 PleLoadMode::Sync
             };
-            let rep = load_packed_into_engine(&pack_path, &mut engine, ple_mode)?;
+            let rep = load_weights(
+                model_dir.as_deref(),
+                draft_dir.as_deref(),
+                pack_path.as_deref(),
+                true,
+                &mut engine,
+                ple_mode,
+            )?;
             let st = engine.get_stats()?;
             println!(
                 "LOAD BENCHMARK: total={:.2}s | GPU {:.2}GB in {:.2}s ({:.2} GB/s) | PLE {:.2}GB in {:.2}s | Finalize={:.2}ms | tensors={} | free_vram={:.2}GB",
@@ -320,7 +387,14 @@ async fn main() -> Result<()> {
             cfg.enable_dflash2 = 0;
 
             let mut engine = EngineHandle::create(&cfg)?;
-            let rep = load_packed_into_engine(&pack_path, &mut engine, PleLoadMode::Sync)?;
+            let rep = load_weights(
+                Some(&model_dir),
+                None,
+                pack_path.as_deref(),
+                false,
+                &mut engine,
+                PleLoadMode::Sync,
+            )?;
             info!(
                 "Loaded pack in {:.2}s (kv={}, ssm={})",
                 rep.total_ms / 1000.0,
@@ -460,6 +534,7 @@ async fn main() -> Result<()> {
         }
         Commands::AuditDflash2 {
             model_dir,
+            draft_dir,
             pack_path,
             golden,
             device_id,
@@ -478,7 +553,14 @@ async fn main() -> Result<()> {
             cfg.enable_dflash2 = 1;
 
             let mut engine = EngineHandle::create(&cfg)?;
-            let rep = load_packed_into_engine(&pack_path, &mut engine, PleLoadMode::Sync)?;
+            let rep = load_weights(
+                Some(&model_dir),
+                draft_dir.as_deref(),
+                pack_path.as_deref(),
+                true,
+                &mut engine,
+                PleLoadMode::Sync,
+            )?;
             info!(
                 "Loaded pack with DFlash2-FP8 in {:.2}s (kv={}, ssm={})",
                 rep.total_ms / 1000.0,
@@ -586,6 +668,7 @@ async fn main() -> Result<()> {
         }
         Commands::AuditVision {
             model_dir,
+            draft_dir,
             pack_path,
             golden,
             device_id,
@@ -602,7 +685,14 @@ async fn main() -> Result<()> {
             cfg.enable_vision = 1;
 
             let mut engine = EngineHandle::create(&cfg)?;
-            let rep = load_packed_into_engine(&pack_path, &mut engine, PleLoadMode::Sync)?;
+            let rep = load_weights(
+                Some(&model_dir),
+                draft_dir.as_deref(),
+                pack_path.as_deref(),
+                dflash2,
+                &mut engine,
+                PleLoadMode::Sync,
+            )?;
             info!("Loaded pack with Vision in {:.2}s", rep.total_ms / 1000.0);
 
             // Build exact 256x256 left-red / right-blue image matching golden_bf16_ref.json
@@ -735,6 +825,7 @@ async fn main() -> Result<()> {
         }
         Commands::Serve {
             model_dir,
+            draft_dir,
             pack_path,
             host,
             port,
@@ -764,7 +855,14 @@ async fn main() -> Result<()> {
             cfg.enable_vision = if no_vision { 0 } else { 1 };
 
             let mut engine = EngineHandle::create(&cfg)?;
-            load_packed_into_engine(&pack_path, &mut engine, PleLoadMode::Sync)?;
+            load_weights(
+                Some(&model_dir),
+                draft_dir.as_deref(),
+                pack_path.as_deref(),
+                !no_dflash2,
+                &mut engine,
+                PleLoadMode::Sync,
+            )?;
             engine.warmup_graphs()?;
 
             // Resolve L2 Host RAM HiCache budget (lazy mmap: 0 startup latency, 0 GPU VRAM!)
