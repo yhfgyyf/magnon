@@ -80,17 +80,24 @@ fn preprocess_cache() -> &'static Mutex<VecDeque<(u64, PreprocessedImage)>> {
 /// hit in O(1) (~0.05 ms) without re-running PNG decode, CatmullRom resize, or patchify!
 pub fn preprocess_image_url_cached(url: &str) -> Result<PreprocessedImage> {
     let key = hash_bytes_64(url.as_bytes());
-    if let Ok(mut guard) = preprocess_cache().lock() {
+    {
+        let mut guard = preprocess_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            let entry = guard.remove(pos).unwrap();
-            let cloned = entry.1.clone();
-            guard.push_back(entry);
-            return Ok(cloned);
+            if let Some(entry) = guard.remove(pos) {
+                let cloned = entry.1.clone();
+                guard.push_back(entry);
+                return Ok(cloned);
+            }
         }
     }
     let mut prep = preprocess_image_url(url)?;
     prep.image_hash = key;
-    if let Ok(mut guard) = preprocess_cache().lock() {
+    {
+        let mut guard = preprocess_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
             guard.remove(pos);
         } else if guard.len() >= 32 {

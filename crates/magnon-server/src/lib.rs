@@ -4,8 +4,9 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -14,7 +15,7 @@ use axum::{
 };
 use base64::Engine as _;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use futures::stream::Stream;
+use futures::{FutureExt, stream::Stream};
 use magnon_ffi::MagnonSamplingParams;
 use magnon_scheduler::{
     FinishReason, GenerationRequest, SchedulerHandle, StreamEvent, VisionImageInput,
@@ -31,12 +32,13 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io::{Read, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 const IMAGE_PAD_ID: u32 = 248056;
@@ -365,10 +367,12 @@ fn build_openai_logprobs(
 // Health / Models / Metrics / Flush
 // ----------------------------------------------------------------------------
 async fn health(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
-    if st.ready.load(Ordering::Acquire) {
-        (StatusCode::OK, "OK")
-    } else {
+    if !st.ready.load(Ordering::Acquire) {
         (StatusCode::SERVICE_UNAVAILABLE, "LOADING")
+    } else if !st.scheduler.is_alive() {
+        (StatusCode::SERVICE_UNAVAILABLE, "SCHEDULER_STOPPED")
+    } else {
+        (StatusCode::OK, "OK")
     }
 }
 
@@ -2275,32 +2279,33 @@ async fn responses_api(
                         }
                         *reasoning_open = Some((rs_id, out_idx, String::new()));
                     }
-                    let (rs_id, out_idx, rs_acc) = reasoning_open.as_mut().unwrap();
-                    rs_acc.push_str(rtxt);
-                    if wants_summary {
-                        push_ev(
-                            out,
-                            seq,
-                            "response.reasoning_summary_text.delta",
-                            json!({
-                                "item_id": rs_id,
-                                "output_index": *out_idx,
-                                "summary_index": 0,
-                                "delta": rtxt
-                            }),
-                        );
-                    } else {
-                        push_ev(
-                            out,
-                            seq,
-                            "response.reasoning_text.delta",
-                            json!({
-                                "item_id": rs_id,
-                                "output_index": *out_idx,
-                                "content_index": 0,
-                                "delta": rtxt
-                            }),
-                        );
+                    if let Some((rs_id, out_idx, rs_acc)) = reasoning_open.as_mut() {
+                        rs_acc.push_str(rtxt);
+                        if wants_summary {
+                            push_ev(
+                                out,
+                                seq,
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "item_id": rs_id,
+                                    "output_index": *out_idx,
+                                    "summary_index": 0,
+                                    "delta": rtxt
+                                }),
+                            );
+                        } else {
+                            push_ev(
+                                out,
+                                seq,
+                                "response.reasoning_text.delta",
+                                json!({
+                                    "item_id": rs_id,
+                                    "output_index": *out_idx,
+                                    "content_index": 0,
+                                    "delta": rtxt
+                                }),
+                            );
+                        }
                     }
                 };
 
@@ -2346,21 +2351,22 @@ async fn responses_api(
                             );
                             *message_open = Some((msg_id, out_idx, String::new()));
                         }
-                        let (msg_id, out_idx, msg_acc) = message_open.as_mut().unwrap();
-                        msg_acc.push_str(ntxt);
-                        full_output_text.push_str(ntxt);
-                        push_ev(
-                            out,
-                            seq,
-                            "response.output_text.delta",
-                            json!({
-                                "item_id": msg_id,
-                                "output_index": *out_idx,
-                                "content_index": 0,
-                                "delta": ntxt,
-                                "logprobs": []
-                            }),
-                        );
+                        if let Some((msg_id, out_idx, msg_acc)) = message_open.as_mut() {
+                            msg_acc.push_str(ntxt);
+                            full_output_text.push_str(ntxt);
+                            push_ev(
+                                out,
+                                seq,
+                                "response.output_text.delta",
+                                json!({
+                                    "item_id": msg_id,
+                                    "output_index": *out_idx,
+                                    "content_index": 0,
+                                    "delta": ntxt,
+                                    "logprobs": []
+                                }),
+                            );
+                        }
                     }
                     for call in calls {
                         close_reasoning(out, seq, reasoning_open, completed_items, "completed");
@@ -4000,6 +4006,56 @@ async fn anthropic_messages(
     .into_response()
 }
 
+/// Zero-overhead per-request panic isolation layer: ensures an unexpected panic inside any
+/// HTTP request handler returns a clean 500 JSON error without ever tearing down the server.
+async fn catch_request_panic(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    match AssertUnwindSafe(next.run(req)).catch_unwind().await {
+        Ok(resp) => resp,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_owned()
+            };
+            error!("Caught panic in HTTP handler for {path}: {msg}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": format!("Internal server error: {msg}"),
+                        "type": "server_error"
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => { info!("Received SIGINT, shutting down Magnon HTTP server gracefully..."); }
+        _ = terminate => { info!("Received SIGTERM, shutting down Magnon HTTP server gracefully..."); }
+    }
+}
+
 pub async fn serve_http(host: &str, port: u16, state: Arc<ServerState>) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health))
@@ -4014,12 +4070,15 @@ pub async fn serve_http(host: &str, port: u16, state: Arc<ServerState>) -> anyho
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/generate", post(native_generate))
+        .layer(middleware::from_fn(catch_request_panic))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     info!("Magnon HTTP server listening on http://{addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }

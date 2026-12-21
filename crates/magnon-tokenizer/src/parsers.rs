@@ -31,9 +31,11 @@ impl Qwen4ReasoningParser {
     }
 
     fn partial_suffix_len(s: &str, needle: &str) -> usize {
-        let max_k = s.len().min(needle.len().saturating_sub(1));
+        let sb = s.as_bytes();
+        let nb = needle.as_bytes();
+        let max_k = sb.len().min(nb.len().saturating_sub(1));
         for k in (1..=max_k).rev() {
-            if s.is_char_boundary(s.len() - k) && s[s.len() - k..] == needle[..k] {
+            if sb.ends_with(&nb[..k]) && s.is_char_boundary(sb.len() - k) {
                 return k;
             }
         }
@@ -291,13 +293,13 @@ fn parse_single_tool_block(
         let Some(rel_end) = body[val_start..].find("</parameter>") else {
             break;
         };
-        let mut val_end = val_start + rel_end;
-        if val_end >= 2 && &body[val_end - 2..val_end] == "\r\n" {
-            val_end -= 2;
-        } else if val_end >= 1 && &body[val_end - 1..val_end] == "\n" {
-            val_end -= 1;
+        let val_end = val_start + rel_end;
+        let mut raw_val = &body[val_start..val_end];
+        if let Some(stripped) = raw_val.strip_suffix("\r\n") {
+            raw_val = stripped;
+        } else if let Some(stripped) = raw_val.strip_suffix('\n') {
+            raw_val = stripped;
         }
-        let raw_val = &body[val_start..val_end];
         let json_val = if param_is_string_schema(tools, &name, &key) {
             Value::String(raw_val.to_owned())
         } else {
@@ -313,4 +315,70 @@ fn parse_single_tool_block(
         name,
         arguments: Value::Object(args).to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_param_ending_with_multibyte_utf8_no_newline() {
+        // Exact repro of production crash: parameter value ends with 3-byte Chinese char '装' right before </parameter>
+        let raw = "<tool_call>\n<function=shell>\n<parameter=description>\n停止当前任务并用清华源重新安装</parameter>\n<parameter=cmd>\necho 🚀</parameter>\n</function>\n</tool_call>";
+        let (normal, calls) = parse_qwen4_tool_calls(raw);
+        assert!(normal.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        let v: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(v["description"], "停止当前任务并用清华源重新安装");
+        assert_eq!(v["cmd"], "echo 🚀");
+    }
+
+    #[test]
+    fn tool_param_empty_after_newline_never_underflows() {
+        let raw = "<tool_call>\n<function=noop>\n<parameter=a>\n</parameter>\n<parameter=b></parameter>\n<parameter=c>\r\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_qwen4_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        let v: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(v["a"], "");
+        assert_eq!(v["b"], "");
+        assert_eq!(v["c"], "");
+    }
+
+    #[test]
+    fn streaming_reasoning_and_tool_parser_char_by_char_utf8() {
+        let full = "<think>先检查中文装包状态🚀</think>准备调用工具：<tool_call>\n<function=run>\n<parameter=msg>安装完成</parameter>\n</function>\n</tool_call>完成！";
+        let mut rp = Qwen4ReasoningParser::new(true);
+        let mut tp = Qwen4StreamToolParser::new(true, None);
+        let mut r_acc = String::new();
+        let mut n_acc = String::new();
+        let mut calls = Vec::new();
+        for ch in full.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let rd = rp.push(s);
+            r_acc.push_str(&rd.reasoning_text);
+            if !rd.normal_text.is_empty() {
+                let td = tp.push(&rd.normal_text);
+                n_acc.push_str(&td.normal_text);
+                calls.extend(td.tool_calls);
+            }
+        }
+        let rd = rp.flush();
+        r_acc.push_str(&rd.reasoning_text);
+        if !rd.normal_text.is_empty() {
+            let td = tp.push(&rd.normal_text);
+            n_acc.push_str(&td.normal_text);
+            calls.extend(td.tool_calls);
+        }
+        let td = tp.flush();
+        n_acc.push_str(&td.normal_text);
+        calls.extend(td.tool_calls);
+
+        assert_eq!(r_acc, "先检查中文装包状态🚀");
+        assert_eq!(n_acc, "准备调用工具：完成！");
+        assert_eq!(calls.len(), 1);
+        let v: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(v["msg"], "安装完成");
+    }
 }

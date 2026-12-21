@@ -312,3 +312,16 @@
   - **Zero-Regression Suites**:
     - `bench_true_hh.py` (`al=8.000`): `B=1: 1,162.2` (`6.88ms`), `B=10: 6,996.0` (`11.44ms`), `B=24: 12,983.5` (`14.79ms`), `B=32: 14,873.3 tok/s` (`17.21ms`).
     - `eval_realworld.py` (`0` parity mismatches): `EDIT t0/t1: 1,031.4 / 1,022.7`, `daily_t0: 428.9` (SGLang `322.9`, `+32.8%`), `daily_t1: 353.7` (SGLang `244.1`, `+44.9%`), `Warmed Daily B=8: 1,025.9` (SGLang `791.0`, `+29.7%`), `pf_94825: 28,289.3`, `pf_110200: 27,984.7 tok/s`.
+
+
+## M10 Production Stability Hardening — UTF-8 Tool Parser Crash Fix & Per-Request Panic Isolation (`tc`, 2026-12-21)
+- **Production Crash Root Cause (`5647c610`, 14:58:21)**:
+  - `crates/magnon-tokenizer/src/parsers.rs:295` (`parse_single_tool_block`) sliced `&body[val_end - 2..val_end]` to trim `\r\n`, which landed inside multi-byte UTF-8 characters (e.g. Chinese `'装'`, bytes 140..143) when a tool parameter ended with non-ASCII text immediately before `</parameter>` (and could also underflow past `val_start` on empty parameters).
+  - Because `Cargo.toml` set `[profile.release] panic = "abort"`, that single tokio request-handler panic terminated the entire `magnon` process.
+- **Full-Codebase Stability Hardening (0.00% Hot-Path Performance Impact)**:
+  1. **UTF-8 Safe Tool/Reasoning/BPE Parsing**: Replaced byte-offset trimming in `parsers.rs` with panic-free `strip_suffix("\r\n").or_else(|| raw_val.strip_suffix('\n'))` and byte-safe `partial_suffix_len` (`ends_with`); fixed zero-length regex char-boundary progress guard + multi-error draining loop in `bpe.rs` (`IncrementalDecoder::push`); added unit tests reproducing Chinese/emoji tool calls & char-by-char streaming (`3/3` PASS).
+  2. **Per-Request Panic Isolation & Graceful Shutdown**: Switched release profile to `panic = "unwind"` (`Cargo.toml`), installed a structured global panic hook with full thread/location/backtrace logging (`magnon-cli/src/main.rs`), added zero-overhead `catch_request_panic` Axum middleware returning clean HTTP `500` JSON + `SIGINT`/`SIGTERM` graceful shutdown (`magnon-server/src/lib.rs`), and replaced `.unwrap()` in SSE state handling.
+  3. **Poison-Safe Caches & Scheduler 1M/OOM Guards**: Made `SegmentTokenCache` (`chat_template.rs`) and `preprocess_cache` (`magnon-vision/src/lib.rs`) poison-safe (`unwrap_or_else(|e| e.into_inner())`); enforced `MAX_MODEL_LEN = 1_048_576` on admission and decode in `magnon-scheduler/src/lib.rs` (clean error/length termination instead of GPU page-table OOB or solo-OOM 100%-CPU busy-loop), removed remaining `.unwrap()`s in page allocators, and wired `SchedulerHandle::is_alive()` into `/health`.
+- **Verified on Live `tc` (`PID 2126484`, `http://127.0.0.1:30000/health` `200 OK`)**:
+  - **Exact `5647c610` Replay**: `completed=True` in `1.86 s` (`47,920` tokens) with valid Chinese `function_call` JSON; forced `"重新安装"` tool-call test PASS; malformed JSON / bad base64 image / `max_tokens=0` all handled cleanly (`200 OK` health afterward).
+  - **Zero-Slowdown Check (`bench_true_hh.py`, `al=8.000`)**: `B=1: 1,160.7` (`6.89 ms`), `B=10: 7,016.0` (`11.40 ms`), `B=24: 13,008.7` (`14.76 ms`), `B=32: 14,876.5 tok/s` (`17.21 ms`); `verify-tokenizer`: `15/15 + 5/5` 100% bit-exact.

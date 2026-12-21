@@ -468,7 +468,9 @@ pub fn render_chat_tokens(
     let mut miss_bytes: usize = 0;
 
     {
-        let guard = seg_token_cache().read().unwrap();
+        let guard = seg_token_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         for (i, s) in segs.iter().enumerate() {
             if s.text.len() >= SEG_CACHE_MIN_BYTES {
                 let k = segment_cache_key(&s.text, s.allow_special);
@@ -517,7 +519,10 @@ pub fn render_chat_tokens(
         }
 
         if !to_insert.is_empty() {
-            if let Ok(mut guard) = seg_token_cache().write() {
+            let mut guard = seg_token_cache()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            {
                 guard.tick += 1;
                 let cur_tick = guard.tick;
                 for (k, v) in to_insert {

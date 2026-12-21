@@ -244,8 +244,9 @@ impl Qwen4Tokenizer {
                     let s = m.start();
                     let e = m.end();
                     if e == s {
-                        // defensive progress guard
-                        pos += 1;
+                        // defensive progress guard (always advance to next valid UTF-8 char boundary!)
+                        let step = text[pos..].chars().next().map_or(1, char::len_utf8);
+                        pos += step;
                         continue;
                     }
                     self.byte_pair_encode(&bytes[s..e], out);
@@ -341,30 +342,37 @@ impl IncrementalDecoder {
             return String::new();
         }
         self.pending.extend_from_slice(tok.decode_single_token_bytes(id));
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let res = s.to_owned();
-                self.pending.clear();
-                res
-            }
-            Err(e) => {
-                let valid_up_to = e.valid_up_to();
-                let mut res = String::new();
-                if valid_up_to > 0 {
-                    res.push_str(std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or(""));
+        let mut res = String::new();
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    res.push_str(s);
+                    self.pending.clear();
+                    break;
                 }
-                if e.error_len().is_some() {
-                    // Truly invalid UTF-8 byte sequence: emit replacement and advance
-                    res.push('\u{FFFD}');
-                    let skip = valid_up_to + e.error_len().unwrap_or(1);
-                    self.pending.drain(..skip);
-                } else {
-                    // Incomplete trailing UTF-8 sequence: keep remainder until next token
-                    self.pending.drain(..valid_up_to);
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        res.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or(""),
+                        );
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        // Truly invalid UTF-8 byte sequence: emit replacement and continue draining
+                        res.push('\u{FFFD}');
+                        let skip = (valid_up_to + err_len).min(self.pending.len());
+                        self.pending.drain(..skip);
+                    } else {
+                        // Incomplete trailing UTF-8 sequence: keep remainder until next token
+                        if valid_up_to > 0 {
+                            self.pending.drain(..valid_up_to);
+                        }
+                        break;
+                    }
                 }
-                res
             }
         }
+        res
     }
 
     pub fn flush(&mut self) -> String {
