@@ -183,50 +183,215 @@ __global__ void vision_qkv_split_rope2d_k(
     v_out[out_idx] = __float2bfloat16_rn(vv);
 }
 
-// 4. Bidirectional Multi-Head Attention (16 heads, D=72, exact FP32 online softmax)
-__global__ void vision_full_attn_k(
+// 4. Bidirectional Multi-Head FlashAttention-2 (16 heads, D=72, SM89 BF16 Tensor Core mma.m16n8k16, exact FP32 online softmax)
+__global__ void __launch_bounds__(128, 2) vision_full_attn_k(
     const __nv_bfloat16* __restrict__ q,   // [N, 16, 72]
     const __nv_bfloat16* __restrict__ k,   // [N, 16, 72]
     const __nv_bfloat16* __restrict__ v,   // [N, 16, 72]
     __nv_bfloat16* __restrict__ out,       // [N, 16, 72]
     int N
 ) {
-    // Grid: (N, 16), Block: 96 threads (3 warps; d < 72 active!)
-    int n = blockIdx.x;
-    int h = blockIdx.y;
-    int d = threadIdx.x;
-    if (n >= N) return;
+    // Grid: ((N + 63) / 64, 16), Block: 128 threads (4 warps x 16 query rows = 64 queries/CTA)
+    constexpr int BR = 64;
+    constexpr int BC = 32;
+    constexpr int D = 72;
+    constexpr int DP = 80; // padded to multiple of 16 for mma.m16n8k16 & 16B alignment
+    constexpr int64_t ROW_STRIDE = 16 * D; // 1152
 
-    const float scale = rsqrtf(float(VisionConfig::HEAD_DIM));
-    float qv = (d < 72) ? (__bfloat162float(q[(static_cast<int64_t>(n) * 16 + h) * 72 + d]) * scale) : 0.0f;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2; // 0..7
+    const int t = lane & 3;  // 0..3
+    const int h = blockIdx.y;
+    const int q_base = blockIdx.x * BR + wid * 16;
+    const int r0 = q_base + g;
+    const int r1 = q_base + g + 8;
 
-    __shared__ float sw[3];
-    int lane = d & 31, wid = d >> 5;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float acc_o = 0.0f;
+    const float scale = rsqrtf(float(D));
 
-    for (int j = 0; j < N; ++j) {
-        int64_t kidx = (static_cast<int64_t>(j) * 16 + h) * 72 + d;
-        float kv = (d < 72) ? __bfloat162float(k[kidx]) : 0.0f;
-        float vv = (d < 72) ? __bfloat162float(v[kidx]) : 0.0f;
-        float prod = qv * kv;
-        for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, off);
-        if (lane == 0) sw[wid] = prod;
-        __syncthreads();
-        float sc = sw[0] + sw[1] + sw[2];
-        __syncthreads();
-        float nm = fmaxf(m_max, sc);
-        float eo = __expf(m_max - nm);
-        float ec = __expf(sc - nm);
-        l_sum = l_sum * eo + ec;
-        acc_o = acc_o * eo + ec * vv;
-        m_max = nm;
+    __shared__ __align__(16) uint16_t sK[BC][DP];
+    __shared__ __align__(16) uint16_t sV[BC][DP];
+
+    // Load Q [16 x 80] once into registers (5 k-tiles of 16; cols 72..79 zero-padded)
+    uint32_t q_reg[5][4];
+    auto load_q_pair = [&](int row, int col) -> uint32_t {
+        if (row < N && col < D) {
+            return *reinterpret_cast<const uint32_t*>(q + static_cast<int64_t>(row) * ROW_STRIDE + h * D + col);
+        }
+        return 0u;
+    };
+    #pragma unroll
+    for (int kt = 0; kt < 5; ++kt) {
+        const int k0 = kt * 16;
+        q_reg[kt][0] = load_q_pair(r0, k0 + 2 * t);
+        q_reg[kt][1] = load_q_pair(r1, k0 + 2 * t);
+        q_reg[kt][2] = load_q_pair(r0, k0 + 2 * t + 8);
+        q_reg[kt][3] = load_q_pair(r1, k0 + 2 * t + 8);
     }
 
-    if (d < 72) {
-        out[(static_cast<int64_t>(n) * 16 + h) * 72 + d] =
-            __float2bfloat16_rn((l_sum > 0.0f) ? (acc_o / l_sum) : 0.0f);
+    float o_reg[9][4];
+    #pragma unroll
+    for (int nt = 0; nt < 9; ++nt) {
+        o_reg[nt][0] = 0.0f;
+        o_reg[nt][1] = 0.0f;
+        o_reg[nt][2] = 0.0f;
+        o_reg[nt][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int j0 = 0; j0 < N; j0 += BC) {
+        // Cooperative 16B vectorized load of sK[32][80] & sV[32][80] (32 * 10 = 320 uint4s)
+        #pragma unroll
+        for (int idx = tid; idx < BC * (DP / 8); idx += 128) {
+            const int rr = idx / (DP / 8);
+            const int c8 = (idx % (DP / 8)) * 8;
+            const int j = j0 + rr;
+            if (j < N && c8 < D) {
+                const int64_t off = static_cast<int64_t>(j) * ROW_STRIDE + h * D + c8;
+                *reinterpret_cast<uint4*>(&sK[rr][c8]) = *reinterpret_cast<const uint4*>(k + off);
+                *reinterpret_cast<uint4*>(&sV[rr][c8]) = *reinterpret_cast<const uint4*>(v + off);
+            } else {
+                *reinterpret_cast<uint4*>(&sK[rr][c8]) = zero4;
+                *reinterpret_cast<uint4*>(&sV[rr][c8]) = zero4;
+            }
+        }
+        __syncthreads();
+
+        // 1. S = Q @ K^T [16 x 32] via 20 x mma.m16n8k16
+        float s_reg[4][4];
+        #pragma unroll
+        for (int jt = 0; jt < 4; ++jt) {
+            s_reg[jt][0] = 0.0f;
+            s_reg[jt][1] = 0.0f;
+            s_reg[jt][2] = 0.0f;
+            s_reg[jt][3] = 0.0f;
+            const int n0 = jt * 8;
+            #pragma unroll
+            for (int kt = 0; kt < 5; ++kt) {
+                const int k0 = kt * 16;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[n0 + g][k0 + 2 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[n0 + g][k0 + 2 * t + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(s_reg[jt][0]), "+f"(s_reg[jt][1]), "+f"(s_reg[jt][2]), "+f"(s_reg[jt][3])
+                    : "r"(q_reg[kt][0]), "r"(q_reg[kt][1]), "r"(q_reg[kt][2]), "r"(q_reg[kt][3]),
+                      "r"(b0), "r"(b1)
+                );
+            }
+        }
+
+        // 2. Scale, mask out-of-bounds KV columns, online softmax row max
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int jt = 0; jt < 4; ++jt) {
+            const int col0 = j0 + jt * 8 + 2 * t;
+            const int col1 = col0 + 1;
+            s_reg[jt][0] = (col0 < N) ? (s_reg[jt][0] * scale) : -1e30f;
+            s_reg[jt][1] = (col1 < N) ? (s_reg[jt][1] * scale) : -1e30f;
+            s_reg[jt][2] = (col0 < N) ? (s_reg[jt][2] * scale) : -1e30f;
+            s_reg[jt][3] = (col1 < N) ? (s_reg[jt][3] * scale) : -1e30f;
+            rm0 = fmaxf(rm0, fmaxf(s_reg[jt][0], s_reg[jt][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_reg[jt][2], s_reg[jt][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        const float nm0 = fmaxf(m0, rm0);
+        const float nm1 = fmaxf(m1, rm1);
+        const float alpha0 = __expf(m0 - nm0);
+        const float alpha1 = __expf(m1 - nm1);
+
+        #pragma unroll
+        for (int nt = 0; nt < 9; ++nt) {
+            o_reg[nt][0] *= alpha0;
+            o_reg[nt][1] *= alpha0;
+            o_reg[nt][2] *= alpha1;
+            o_reg[nt][3] *= alpha1;
+        }
+        l0 *= alpha0;
+        l1 *= alpha1;
+        m0 = nm0;
+        m1 = nm1;
+
+        // 3. P = exp(S - m), accumulate l_sum, pack P -> BF16 MMA fragments in registers
+        float rl0 = 0.0f, rl1 = 0.0f;
+        #pragma unroll
+        for (int jt = 0; jt < 4; ++jt) {
+            const int col0 = j0 + jt * 8 + 2 * t;
+            const int col1 = col0 + 1;
+            s_reg[jt][0] = (col0 < N) ? __expf(s_reg[jt][0] - m0) : 0.0f;
+            s_reg[jt][1] = (col1 < N) ? __expf(s_reg[jt][1] - m0) : 0.0f;
+            s_reg[jt][2] = (col0 < N) ? __expf(s_reg[jt][2] - m1) : 0.0f;
+            s_reg[jt][3] = (col1 < N) ? __expf(s_reg[jt][3] - m1) : 0.0f;
+            rl0 += s_reg[jt][0] + s_reg[jt][1];
+            rl1 += s_reg[jt][2] + s_reg[jt][3];
+        }
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 1);
+        rl0 += __shfl_xor_sync(0xffffffffu, rl0, 2);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 1);
+        rl1 += __shfl_xor_sync(0xffffffffu, rl1, 2);
+        l0 += rl0;
+        l1 += rl1;
+
+        auto pack_bf2 = [](float a, float b) -> uint32_t {
+            __nv_bfloat162 v2 = __floats2bfloat162_rn(a, b);
+            return *reinterpret_cast<uint32_t*>(&v2);
+        };
+        uint32_t p_reg[2][4];
+        #pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            p_reg[kt][0] = pack_bf2(s_reg[2 * kt][0],     s_reg[2 * kt][1]);
+            p_reg[kt][1] = pack_bf2(s_reg[2 * kt][2],     s_reg[2 * kt][3]);
+            p_reg[kt][2] = pack_bf2(s_reg[2 * kt + 1][0], s_reg[2 * kt + 1][1]);
+            p_reg[kt][3] = pack_bf2(s_reg[2 * kt + 1][2], s_reg[2 * kt + 1][3]);
+        }
+
+        // 4. O += P @ V [16 x 72] via 18 x mma.m16n8k16
+        #pragma unroll
+        for (int nt = 0; nt < 9; ++nt) {
+            const int dcol = nt * 8 + g;
+            #pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const int k0 = kt * 16;
+                const uint32_t b0 = static_cast<uint32_t>(sV[k0 + 2 * t][dcol])
+                                  | (static_cast<uint32_t>(sV[k0 + 2 * t + 1][dcol]) << 16);
+                const uint32_t b1 = static_cast<uint32_t>(sV[k0 + 2 * t + 8][dcol])
+                                  | (static_cast<uint32_t>(sV[k0 + 2 * t + 9][dcol]) << 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(o_reg[nt][0]), "+f"(o_reg[nt][1]), "+f"(o_reg[nt][2]), "+f"(o_reg[nt][3])
+                    : "r"(p_reg[kt][0]), "r"(p_reg[kt][1]), "r"(p_reg[kt][2]), "r"(p_reg[kt][3]),
+                      "r"(b0), "r"(b1)
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Normalize and store Out [16 x 72]
+    const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    #pragma unroll
+    for (int nt = 0; nt < 9; ++nt) {
+        const int col = nt * 8 + 2 * t;
+        if (r0 < N) {
+            __nv_bfloat162 v2 = __floats2bfloat162_rn(o_reg[nt][0] * inv0, o_reg[nt][1] * inv0);
+            *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(r0) * ROW_STRIDE + h * D + col) =
+                *reinterpret_cast<uint32_t*>(&v2);
+        }
+        if (r1 < N) {
+            __nv_bfloat162 v2 = __floats2bfloat162_rn(o_reg[nt][2] * inv1, o_reg[nt][3] * inv1);
+            *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(r1) * ROW_STRIDE + h * D + col) =
+                *reinterpret_cast<uint32_t*>(&v2);
+        }
     }
 }
 
@@ -336,8 +501,8 @@ void launch_vision_full_attn(
     int N,
     cudaStream_t s
 ) {
-    dim3 grid(N, VisionConfig::NUM_HEADS);
-    vision_full_attn_k<<<grid, 96, 0, s>>>(q, k, v, out, N);
+    dim3 grid((N + 63) / 64, VisionConfig::NUM_HEADS);
+    vision_full_attn_k<<<grid, 128, 0, s>>>(q, k, v, out, N);
 }
 
 void launch_vision_add_bias_residual(
