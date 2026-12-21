@@ -21,11 +21,11 @@ use magnon_scheduler::{
     FinishReason, GenerationRequest, SchedulerHandle, StreamEvent, VisionImageInput,
 };
 use magnon_tokenizer::{
-    ChatMessage, ChatTemplateOptions, ParsedToolCall, Qwen4ReasoningParser, Qwen4StreamToolParser,
-    Qwen4Tokenizer, parse_qwen4_tool_calls_with_schemas, render_chat_tokens,
+    ChatMessage, ChatTemplateOptions, ModelTokenizer, ParsedToolCall,
 };
 use magnon_vision::{
     build_mrope_positions, build_multimodal_radix_keys, preprocess_image_urls_cached,
+    preprocess_muse_image_urls_cached,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,7 +41,6 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 use uuid::Uuid;
 
-const IMAGE_PAD_ID: u32 = 248056;
 const REASONING_STATE_PREFIX: &str = "sglang-reasoning-v1.";
 
 #[derive(Debug, Clone, Copy)]
@@ -89,7 +88,7 @@ impl DefaultSampling {
 
 pub struct ServerState {
     pub served_model_name: String,
-    pub tokenizer: Arc<Qwen4Tokenizer>,
+    pub tokenizer: Arc<ModelTokenizer>,
     pub scheduler: SchedulerHandle,
     pub default_sampling: DefaultSampling,
     pub ready: AtomicBool,
@@ -113,7 +112,7 @@ impl IncrementalDecoder {
         }
     }
 
-    fn push(&mut self, tok: &Qwen4Tokenizer, tid: u32) -> String {
+    fn push(&mut self, tok: &ModelTokenizer, tid: u32) -> String {
         self.pending.push(tid);
         let s = tok.decode(&self.pending, false);
         if !s.contains('\u{FFFD}') || self.pending.len() >= 6 {
@@ -124,7 +123,7 @@ impl IncrementalDecoder {
         }
     }
 
-    fn flush(&mut self, tok: &Qwen4Tokenizer) -> String {
+    fn flush(&mut self, tok: &ModelTokenizer) -> String {
         if self.pending.is_empty() {
             return String::new();
         }
@@ -279,6 +278,8 @@ async fn flush_sse_events(
 async fn expand_vision_tokens(
     raw_ids: Vec<u32>,
     urls: Vec<String>,
+    image_pad_id: u32,
+    is_muse: bool,
 ) -> anyhow::Result<(
     Vec<u32>,
     Option<Vec<u32>>,
@@ -289,7 +290,11 @@ async fn expand_vision_tokens(
         return Ok((raw_ids, None, None, Vec::new()));
     }
     tokio::task::spawn_blocking(move || {
-        let preps = preprocess_image_urls_cached(&urls)?;
+        let preps = if is_muse {
+            preprocess_muse_image_urls_cached(&urls)?
+        } else {
+            preprocess_image_urls_cached(&urls)?
+        };
         let mut images = Vec::with_capacity(preps.len());
         let mut grids = Vec::with_capacity(preps.len());
         let mut merged_counts = Vec::with_capacity(preps.len());
@@ -308,30 +313,43 @@ async fn expand_vision_tokens(
             });
         }
 
-        let mut expanded = Vec::with_capacity(raw_ids.len() + merged_counts.iter().sum::<usize>());
+        let mut expanded = Vec::with_capacity(raw_ids.len() + merged_counts.iter().sum::<usize>() + images.len() * 2);
         let mut img_idx = 0usize;
         for &id in &raw_ids {
-            if id == IMAGE_PAD_ID && img_idx < merged_counts.len() {
+            if id == image_pad_id && img_idx < merged_counts.len() {
                 let n = merged_counts[img_idx];
                 img_idx += 1;
-                for _ in 0..n {
-                    expanded.push(IMAGE_PAD_ID);
+                if is_muse {
+                    // Muse-Glimmer: wrap patch run with <|image_start|> (200080) ... <|image_end|> (200081)
+                    expanded.push(200_080);
+                    for _ in 0..n {
+                        expanded.push(image_pad_id);
+                    }
+                    expanded.push(200_081);
+                } else {
+                    for _ in 0..n {
+                        expanded.push(image_pad_id);
+                    }
                 }
             } else {
                 expanded.push(id);
             }
         }
-        let pos3d = build_mrope_positions(&expanded, IMAGE_PAD_ID, &grids);
+        let pos3d = if is_muse {
+            None // Muse-Glimmer text decoder uses 1D RoPE
+        } else {
+            Some(build_mrope_positions(&expanded, image_pad_id, &grids))
+        };
         let rkeys =
-            build_multimodal_radix_keys(&expanded, IMAGE_PAD_ID, &image_hashes, &merged_counts);
-        Ok((expanded, Some(rkeys), Some(pos3d), images))
+            build_multimodal_radix_keys(&expanded, image_pad_id, &image_hashes, &merged_counts);
+        Ok((expanded, Some(rkeys), pos3d, images))
     })
     .await
     .map_err(|e| anyhow::anyhow!("vision preprocess worker failed: {e}"))?
 }
 
 fn build_openai_logprobs(
-    tok: &Qwen4Tokenizer,
+    tok: &ModelTokenizer,
     tokens: &[(u32, f32, Option<Vec<(u32, f32)>>)],
 ) -> Value {
     let content: Vec<Value> = tokens
@@ -398,7 +416,7 @@ async fn flush_cache(State(st): State<Arc<ServerState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "freed_pages": freed_pages,
-        "freed_tokens": freed_pages * magnon_scheduler::KV_PAGE_SIZE
+        "freed_tokens": freed_pages * st.scheduler.kv_page_size
     }))
 }
 
@@ -417,7 +435,7 @@ async fn server_info(State(st): State<Arc<ServerState>>) -> Json<Value> {
         "enable_cache_report": true,
         "enable_hierarchical_cache": true,
         "speculative_algorithm": "DFLASH",
-        "speculative_num_draft_tokens": 8
+        "speculative_num_draft_tokens": st.scheduler.max_spec_tokens
     }))
 }
 
@@ -504,7 +522,7 @@ async fn chat_completions(
     };
 
     let (raw_ids, effective_effort) =
-        match render_chat_tokens(&st.tokenizer, &req.messages, req.tools.as_deref(), &opts) {
+        match st.tokenizer.render_chat_tokens(&req.messages, req.tools.as_deref(), &opts) {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -517,7 +535,7 @@ async fn chat_completions(
 
     let img_urls = extract_image_urls(&req.messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -659,8 +677,8 @@ async fn chat_completions(
         }
     }
 
-    let (reasoning_opt, after_think) = if thinking_enabled {
-        let mut rp = Qwen4ReasoningParser::new(true);
+    let (reasoning_opt, after_think) = if thinking_enabled || st.tokenizer.is_muse_glimmer() {
+        let mut rp = st.tokenizer.new_reasoning_parser(thinking_enabled);
         let d1 = rp.push(&raw_text);
         let d2 = rp.flush();
         let r = format!("{}{}", d1.reasoning_text, d2.reasoning_text);
@@ -670,8 +688,12 @@ async fn chat_completions(
         (None, raw_text)
     };
 
-    let (content_str, tool_calls) = if has_tools || after_think.contains("<tool_call>") {
-        parse_qwen4_tool_calls_with_schemas(&after_think, req.tools.as_deref())
+    let (content_str, tool_calls) = if has_tools
+        || after_think.contains("<tool_call>")
+        || after_think.contains("<atem:function_calls>")
+    {
+        st.tokenizer
+            .parse_tool_calls_with_schemas(&after_think, req.tools.as_deref())
     } else {
         (after_think, Vec::new())
     };
@@ -738,7 +760,7 @@ async fn chat_completions(
 #[allow(clippy::too_many_arguments)]
 fn async_stream_chat(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
-    tok: Arc<Qwen4Tokenizer>,
+    tok: Arc<ModelTokenizer>,
     req_id: String,
     model_name: String,
     created: u64,
@@ -767,8 +789,8 @@ fn async_stream_chat(
         }
 
         let mut dec = IncrementalDecoder::new();
-        let mut rparser = Qwen4ReasoningParser::new(thinking_enabled);
-        let mut tparser = Qwen4StreamToolParser::new(has_tools, tools.as_deref());
+        let mut rparser = tok.new_reasoning_parser(thinking_enabled);
+        let mut tparser = tok.new_tool_parser(has_tools, tools.as_deref());
         let mut stop_filter = StreamStopFilter::new(stops);
         let mut emitted_tool_calls = 0usize;
         let mut finish_reason = FinishReason::Length;
@@ -1864,7 +1886,7 @@ async fn responses_api(
         preserve_thinking: Some(true),
     };
     let (raw_ids, effective_effort) =
-        match render_chat_tokens(&st.tokenizer, &messages, tools_slice, &opts) {
+        match st.tokenizer.render_chat_tokens(&messages, tools_slice, &opts) {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -1877,7 +1899,7 @@ async fn responses_api(
 
     let img_urls = extract_image_urls(&messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -1991,8 +2013,8 @@ async fn responses_api(
             }
 
             let mut dec = IncrementalDecoder::new();
-            let mut rparser = Qwen4ReasoningParser::new(thinking_enabled);
-            let mut tparser = Qwen4StreamToolParser::new(
+            let mut rparser = tok.new_reasoning_parser(thinking_enabled);
+            let mut tparser = tok.new_tool_parser(
                 can_call_tools,
                 if chat_tools.is_empty() {
                     None
@@ -2580,8 +2602,8 @@ async fn responses_api(
         }
     }
     let raw_text = st.tokenizer.decode(&gen_ids, false);
-    let (reasoning_opt, after_think) = if thinking_enabled {
-        let mut rp = Qwen4ReasoningParser::new(true);
+    let (reasoning_opt, after_think) = if thinking_enabled || st.tokenizer.is_muse_glimmer() {
+        let mut rp = st.tokenizer.new_reasoning_parser(thinking_enabled);
         let d1 = rp.push(&raw_text);
         let d2 = rp.flush();
         let r = format!("{}{}", d1.reasoning_text, d2.reasoning_text);
@@ -2590,8 +2612,11 @@ async fn responses_api(
     } else {
         (None, raw_text)
     };
-    let (content_str, tool_calls) = if can_call_tools || after_think.contains("<tool_call>") {
-        parse_qwen4_tool_calls_with_schemas(
+    let (content_str, tool_calls) = if can_call_tools
+        || after_think.contains("<tool_call>")
+        || after_think.contains("<atem:function_calls>")
+    {
+        st.tokenizer.parse_tool_calls_with_schemas(
             &after_think,
             if chat_tools.is_empty() {
                 None
@@ -3387,7 +3412,7 @@ async fn anthropic_count_tokens(
         reasoning_effort: None,
         preserve_thinking: Some(true),
     };
-    let (raw_ids, _) = match render_chat_tokens(&st.tokenizer, &messages, tools_slice, &opts) {
+    let (raw_ids, _) = match st.tokenizer.render_chat_tokens(&messages, tools_slice, &opts) {
         Ok(v) => v,
         Err(e) => {
             return anthropic_error(
@@ -3398,7 +3423,8 @@ async fn anthropic_count_tokens(
         }
     };
     let img_urls = extract_image_urls(&messages);
-    let (prompt_tokens, _, _, _) = match expand_vision_tokens(raw_ids, img_urls).await {
+    let (prompt_tokens, _, _, _) =
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
         Ok(v) => v,
         Err(e) => {
             return anthropic_error(
@@ -3449,7 +3475,7 @@ async fn anthropic_messages(
         preserve_thinking: Some(true),
     };
     let (raw_ids, effective_effort) =
-        match render_chat_tokens(&st.tokenizer, &messages, tools_slice, &opts) {
+        match st.tokenizer.render_chat_tokens(&messages, tools_slice, &opts) {
             Ok(v) => v,
             Err(e) => {
                 return anthropic_error(
@@ -3462,7 +3488,7 @@ async fn anthropic_messages(
 
     let img_urls = extract_image_urls(&messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
             Ok(v) => v,
             Err(e) => {
                 return anthropic_error(
@@ -3574,8 +3600,8 @@ async fn anthropic_messages(
 
             let mut dec = IncrementalDecoder::new();
             let mut stop_filter = StreamStopFilter::new(stops);
-            let mut rparser = Qwen4ReasoningParser::new(thinking_enabled);
-            let mut tparser = Qwen4StreamToolParser::new(
+            let mut rparser = tok.new_reasoning_parser(thinking_enabled);
+            let mut tparser = tok.new_tool_parser(
                 can_call_tools,
                 if chat_tools.is_empty() {
                     None
@@ -3934,8 +3960,8 @@ async fn anthropic_messages(
         }
     }
 
-    let (reasoning_opt, after_think) = if thinking_enabled {
-        let mut rp = Qwen4ReasoningParser::new(true);
+    let (reasoning_opt, after_think) = if thinking_enabled || st.tokenizer.is_muse_glimmer() {
+        let mut rp = st.tokenizer.new_reasoning_parser(thinking_enabled);
         let d1 = rp.push(&raw_text);
         let d2 = rp.flush();
         let r = format!("{}{}", d1.reasoning_text, d2.reasoning_text);
@@ -3944,8 +3970,11 @@ async fn anthropic_messages(
     } else {
         (None, raw_text)
     };
-    let (content_str, tool_calls) = if can_call_tools || after_think.contains("<tool_call>") {
-        parse_qwen4_tool_calls_with_schemas(
+    let (content_str, tool_calls) = if can_call_tools
+        || after_think.contains("<tool_call>")
+        || after_think.contains("<atem:function_calls>")
+    {
+        st.tokenizer.parse_tool_calls_with_schemas(
             &after_think,
             if chat_tools.is_empty() {
                 None
