@@ -64,4 +64,28 @@ struct Fp8PcLinearWeight {
     int64_t  in_features  = 0;
 };
 
+// Dense NVFP4 block-16 linear weight (Muse-Glimmer target W4A4/W4A16 & DFlash2 W4A16)
+struct Nvfp4LinearWeight {
+    const uint8_t* qdata         = nullptr; // [N, K/2] packed 2x FP4 E2M1 (row-major)
+    const uint8_t* block_scale   = nullptr; // [N, K/16] fp8_e4m3fn (row-major linear)
+    const uint8_t* sf_swizzled   = nullptr; // optional cuBLASLt 128x4 swizzled VEC16_UE4M3 scale layout!
+    const float*   weight_scale2 = nullptr; // [1] fp32 device ptr (amax / 2688.0)
+    const float*   input_scale   = nullptr; // optional [1] fp32 static calibrated activation scale (W4A4)
+    float          h_weight_scale2 = 1.0f;  // host-cached scalar for zero-sync cuBLASLt alpha
+    float          h_input_scale   = 1.0f;  // host-cached scalar for zero-sync cuBLASLt alpha
+    int64_t        out_features    = 0;
+    int64_t        in_features     = 0;
+    bool           valid() const { return qdata != nullptr && block_scale != nullptr && out_features > 0; }
+};
+
+// Dense MXFP8 block-32 linear weight (Muse-Glimmer ViT-G/14 vision encoder)
+struct Mxfp8LinearWeight {
+    const uint8_t* qdata          = nullptr; // [N, K] fp8_e4m3
+    const uint8_t* scale_inv_e8m0 = nullptr; // [N, K/32] uint8 UE8M0 exponent
+    const void*    bias_bf16      = nullptr; // optional [N] bf16 bias
+    int64_t        out_features   = 0;
+    int64_t        in_features    = 0;
+    bool           valid() const { return qdata != nullptr && scale_inv_e8m0 != nullptr && out_features > 0; }
+};
+
 } // namespace magnon::ir

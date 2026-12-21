@@ -4,11 +4,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use magnon_ffi::{EngineHandle, MagnonEngineConfig, MagnonSamplingParams, query_device};
 use magnon_loader::{
-    LoadReport, PackOptions, PleLoadMode, load_packed_into_engine, load_safetensors_into_engine,
-    pack_qwen4_dflash2,
+    LoadReport, ModelArch, PackOptions, PleLoadMode, detect_model_arch, load_packed_into_engine,
+    load_safetensors_into_engine, pack_qwen4_dflash2,
 };
 use magnon_tokenizer::{
-    ChatMessage, ChatTemplateOptions, Qwen4Tokenizer, render_chat_string, render_chat_tokens,
+    ChatMessage, ChatTemplateOptions, ModelTokenizer, Qwen4Tokenizer, render_chat_string,
+    render_chat_tokens, render_muse_chat_string, render_muse_chat_tokens,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,11 @@ fn resolve_draft_dir(
         return Some(d.to_path_buf());
     }
     if let Some(parent) = model_dir.parent() {
-        let cand = parent.join("Qwen4-35B-A3B-Dflash2-FP8");
+        let arch = detect_model_arch(model_dir);
+        let cand = match arch {
+            ModelArch::MuseGlimmer => parent.join("Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+            ModelArch::Qwen4 => parent.join("Qwen4-35B-A3B-Dflash2-FP8"),
+        };
         if cand.is_dir() {
             return Some(cand);
         }
@@ -125,6 +130,15 @@ enum Commands {
         /// Use FP4_BLOCK16 KV cache instead of Original BF16 KV cache
         #[arg(long, default_value_t = false)]
         fp4_kv: bool,
+        /// Explicit KV cache dtype override: "bf16", "fp4", "nvfp4_swa_fp8"
+        #[arg(long)]
+        kv_dtype: Option<String>,
+        /// MLP activation quantization mode: "auto", "dynamic", "static", "bf16"
+        #[arg(long, default_value = "auto")]
+        mlp_quant: String,
+        /// Golden JSON top-level key ("cases", "cases_w4a16_bf16kv", "cases_qat_nvfp4glob_bf16swa")
+        #[arg(long)]
+        ref_key: Option<String>,
         /// Use BF16 GDN SSM state instead of Original FP32 GDN SSM state
         #[arg(long, default_value_t = false)]
         bf16_ssm: bool,
@@ -153,6 +167,18 @@ enum Commands {
         device_id: i32,
         #[arg(long, default_value_t = false)]
         fp4_kv: bool,
+        /// Explicit KV cache dtype override: "bf16", "fp4", "nvfp4_swa_fp8"
+        #[arg(long)]
+        kv_dtype: Option<String>,
+        /// MLP activation quantization mode: "auto", "dynamic", "static", "bf16"
+        #[arg(long, default_value = "auto")]
+        mlp_quant: String,
+        /// Golden JSON top-level key ("cases", "cases_w4a16_bf16kv", "cases_qat_nvfp4glob_bf16swa")
+        #[arg(long)]
+        ref_key: Option<String>,
+        /// Disable CUDA Graph capture (for A/B speed check)
+        #[arg(long, default_value_t = false)]
+        no_graph: bool,
         #[arg(long, default_value_t = false)]
         bf16_ssm: bool,
         #[arg(long, default_value_t = 64)]
@@ -196,8 +222,8 @@ enum Commands {
         max_running_requests: i32,
         #[arg(long, default_value_t = 96)]
         max_mamba_cache_size: i32,
-        /// KV cache dtype: "fp4" (default, 1M+ ctx) or "bf16" (golden ref)
-        #[arg(long, default_value = "fp4")]
+        /// KV cache dtype: "auto" (Qwen4=fp4, Muse=nvfp4_swa_fp8), "fp4", "nvfp4_swa_fp8", or "bf16"
+        #[arg(long, default_value = "auto")]
         kv_dtype: String,
         /// GDN SSM dtype: "bf16" (default ReplaySSM v8) or "fp32" (golden ref)
         #[arg(long, default_value = "bf16")]
@@ -268,9 +294,10 @@ async fn main() -> Result<()> {
         }
         Commands::VerifyTokenizer { model_dir, golden } => {
             let t0 = std::time::Instant::now();
-            let tok = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let tok = ModelTokenizer::from_model_dir(&model_dir)?;
             info!(
-                "Loaded pure-Rust Qwen4Tokenizer (vocab={}) in {:.1}ms",
+                "Loaded pure-Rust {} Tokenizer (vocab={}) in {:.1}ms",
+                if tok.is_muse_glimmer() { "MuseGlimmer" } else { "Qwen4" },
                 tok.vocab_size(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -279,12 +306,13 @@ async fn main() -> Result<()> {
             let mut mismatches = 0usize;
             for (idx, item) in raw.iter().enumerate() {
                 let text = item["text"].as_str().unwrap();
-                let exp_sp: Vec<u32> = item["ids_allow_special"]
+                let exp_arr = item
+                    .get("ids_allow_special")
+                    .or_else(|| item.get("ids_no_bos"))
+                    .context("missing ids_allow_special / ids_no_bos")?
                     .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_u64().unwrap() as u32)
-                    .collect();
+                    .unwrap();
+                let exp_sp: Vec<u32> = exp_arr.iter().map(|v| v.as_u64().unwrap() as u32).collect();
                 let exp_dec = item["decoded"].as_str().unwrap();
                 let got_sp = tok.encode(text, true);
                 let got_dec = tok.decode(&got_sp, false);
@@ -298,11 +326,21 @@ async fn main() -> Result<()> {
             let chat = data["chat"].as_array().context("missing chat array")?;
             for (idx, item) in chat.iter().enumerate() {
                 let msgs: Vec<ChatMessage> = serde_json::from_value(item["messages"].clone())?;
-                let en = item["enable_thinking"].as_bool();
+                let tools_vec: Option<Vec<Value>> = item
+                    .get("tools")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.clone());
+                let tools_slice = tools_vec.as_deref();
+                let en = item.get("enable_thinking").and_then(|v| v.as_bool());
+                let effort = item
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let cur_date = item.get("current_date").and_then(|v| v.as_str());
                 let opts = ChatTemplateOptions {
                     add_generation_prompt: true,
                     enable_thinking: en,
-                    reasoning_effort: None,
+                    reasoning_effort: effort,
                     preserve_thinking: Some(true),
                 };
                 let exp_str = item["rendered"].as_str().unwrap();
@@ -312,8 +350,18 @@ async fn main() -> Result<()> {
                     .iter()
                     .map(|v| v.as_u64().unwrap() as u32)
                     .collect();
-                let got_str = render_chat_string(&msgs, None, &opts)?;
-                let (got_ids, _) = render_chat_tokens(&tok, &msgs, None, &opts)?;
+                let (got_str, got_ids) = match &tok {
+                    ModelTokenizer::Qwen4(qt) => {
+                        let s = render_chat_string(&msgs, tools_slice, &opts)?;
+                        let (ids, _) = render_chat_tokens(qt, &msgs, tools_slice, &opts)?;
+                        (s, ids)
+                    }
+                    ModelTokenizer::MuseGlimmer(mt) => {
+                        let s = render_muse_chat_string(&msgs, tools_slice, &opts, cur_date)?;
+                        let (ids, _) = render_muse_chat_tokens(mt, &msgs, tools_slice, &opts, cur_date)?;
+                        (s, ids)
+                    }
+                };
                 if got_str != exp_str || got_ids != exp_ids {
                     eprintln!(
                         "[CHAT MISMATCH #{idx}]\n  exp_str={exp_str:?}\n  got_str={got_str:?}\n  exp_ids={exp_ids:?}\n  got_ids={got_ids:?}"
@@ -360,6 +408,12 @@ async fn main() -> Result<()> {
         } => {
             let mut cfg = MagnonEngineConfig::default();
             cfg.device_id = device_id;
+            if let Some(ref mdir) = model_dir {
+                cfg.model_arch = match detect_model_arch(mdir) {
+                    ModelArch::MuseGlimmer => 2,
+                    ModelArch::Qwen4 => 1,
+                };
+            }
             let mut engine = EngineHandle::create(&cfg)?;
             let ple_mode = if skip_ple {
                 PleLoadMode::Skip
@@ -394,17 +448,39 @@ async fn main() -> Result<()> {
             golden,
             device_id,
             fp4_kv,
+            kv_dtype,
+            mlp_quant,
+            ref_key,
             bf16_ssm,
             cases,
             teacher_force,
             repeat,
             max_steps,
         } => {
-            let tok = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let tok = ModelTokenizer::from_model_dir(&model_dir)?;
+            let arch = detect_model_arch(&model_dir);
             let mut cfg = MagnonEngineConfig::default();
             cfg.device_id = device_id;
             cfg.max_running_requests = 4;
-            cfg.kv_dtype = if fp4_kv { 0 } else { 1 };
+            cfg.model_arch = match arch {
+                ModelArch::MuseGlimmer => 2,
+                ModelArch::Qwen4 => 1,
+            };
+            cfg.kv_dtype = match kv_dtype.as_deref() {
+                Some("bf16") => 1,
+                Some("fp4") | Some("nvfp4") => 0,
+                Some("nvfp4_swa_fp8") | Some("fp8_swa") => 2,
+                Some("fp8") => 3,
+                Some(other) => bail!("unsupported --kv-dtype: {other}"),
+                None => if fp4_kv { 0 } else { 1 },
+            };
+            cfg.mlp_act_quant = match mlp_quant.as_str() {
+                "auto" => 0,
+                "dynamic" => 1,
+                "static" => 2,
+                "bf16" | "w4a16" => 3,
+                other => bail!("unsupported --mlp-quant: {other}"),
+            };
             cfg.ssm_dtype = if bf16_ssm { 0 } else { 1 };
             cfg.df11_mode = 0;
             cfg.enable_dflash2 = 0;
@@ -418,15 +494,31 @@ async fn main() -> Result<()> {
                 &mut engine,
                 PleLoadMode::Sync,
             )?;
+            let kv_label = match cfg.kv_dtype {
+                0 => "FP4_BLOCK16",
+                1 => "BF16",
+                2 => "NVFP4_SWA_FP8",
+                _ => "FP8",
+            };
             info!(
-                "Loaded pack in {:.2}s (kv={}, ssm={})",
+                "Loaded model in {:.2}s (kv={kv_label}, mlp_quant={mlp_quant}, ssm={})",
                 rep.total_ms / 1000.0,
-                if fp4_kv { "FP4_BLOCK16" } else { "BF16" },
                 if bf16_ssm { "BF16" } else { "FP32" }
             );
 
             let data: Value = serde_json::from_str(&std::fs::read_to_string(&golden)?)?;
-            let cases_obj = data["cases"].as_object().context("missing cases object")?;
+            let resolved_key = if let Some(ref rk) = ref_key {
+                rk.as_str()
+            } else if data.get("cases").is_some() {
+                "cases"
+            } else if cfg.mlp_act_quant == 3 && cfg.kv_dtype == 1 {
+                "cases_w4a16_bf16kv"
+            } else {
+                "cases_qat_nvfp4glob_bf16swa"
+            };
+            let cases_obj = data[resolved_key]
+                .as_object()
+                .with_context(|| format!("missing golden key '{resolved_key}'"))?;
             let filter: Option<Vec<String>> = cases.map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
             let case_order = ["short_hi", "math_train", "cn_quicksort", "thinking_math", "hh_verbatim", "long_4k_needle"];
 
@@ -562,15 +654,40 @@ async fn main() -> Result<()> {
             golden,
             device_id,
             fp4_kv,
+            kv_dtype,
+            mlp_quant,
+            ref_key,
+            no_graph,
             bf16_ssm,
             max_tokens,
             cases,
         } => {
-            let tok = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let tok = ModelTokenizer::from_model_dir(&model_dir)?;
+            let arch = detect_model_arch(&model_dir);
+            let eos_ids: Vec<i32> = tok.eos_token_ids().into_iter().map(|x| x as i32).collect();
             let mut cfg = MagnonEngineConfig::default();
             cfg.device_id = device_id;
             cfg.max_running_requests = 4;
-            cfg.kv_dtype = if fp4_kv { 0 } else { 1 };
+            cfg.model_arch = match arch {
+                ModelArch::MuseGlimmer => 2,
+                ModelArch::Qwen4 => 1,
+            };
+            cfg.kv_dtype = match kv_dtype.as_deref() {
+                Some("bf16") => 1,
+                Some("fp4") | Some("nvfp4") => 0,
+                Some("nvfp4_swa_fp8") | Some("fp8_swa") => 2,
+                Some("fp8") => 3,
+                Some(other) => bail!("unsupported --kv-dtype: {other}"),
+                None => if fp4_kv { 0 } else { 1 },
+            };
+            cfg.mlp_act_quant = match mlp_quant.as_str() {
+                "auto" => 0,
+                "dynamic" => 1,
+                "static" => 2,
+                "bf16" | "w4a16" => 3,
+                other => bail!("unsupported --mlp-quant: {other}"),
+            };
+            cfg.enable_cuda_graph = if no_graph { 0 } else { 1 };
             cfg.ssm_dtype = if bf16_ssm { 0 } else { 1 };
             cfg.df11_mode = 0;
             cfg.enable_dflash2 = 1;
@@ -584,15 +701,29 @@ async fn main() -> Result<()> {
                 &mut engine,
                 PleLoadMode::Sync,
             )?;
+            if !no_graph {
+                let _ = engine.warmup_graphs();
+            }
             info!(
-                "Loaded pack with DFlash2-FP8 in {:.2}s (kv={}, ssm={})",
+                "Loaded model with DFlash2 in {:.2}s (kv={}, mlp={mlp_quant}, graph={})",
                 rep.total_ms / 1000.0,
-                if fp4_kv { "FP4_BLOCK16" } else { "BF16" },
-                if bf16_ssm { "BF16" } else { "FP32" }
+                cfg.kv_dtype,
+                !no_graph
             );
 
             let data: Value = serde_json::from_str(&std::fs::read_to_string(&golden)?)?;
-            let cases_obj = data["cases"].as_object().context("missing cases object")?;
+            let resolved_key = if let Some(ref rk) = ref_key {
+                rk.as_str()
+            } else if data.get("cases").is_some() {
+                "cases"
+            } else if cfg.mlp_act_quant == 3 && cfg.kv_dtype == 1 {
+                "cases_w4a16_bf16kv"
+            } else {
+                "cases_qat_nvfp4glob_bf16swa"
+            };
+            let cases_obj = data[resolved_key]
+                .as_object()
+                .with_context(|| format!("missing golden key '{resolved_key}'"))?;
             let filter: Option<Vec<String>> = cases.map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
             let case_order = ["short_hi", "math_train", "cn_quicksort", "thinking_math", "hh_verbatim", "long_4k_needle"];
 
@@ -622,7 +753,8 @@ async fn main() -> Result<()> {
                 let prompt = c["prompt"].as_str().unwrap();
                 let exp_text = c["text"].as_str().unwrap();
                 let exp_lps = c["output_token_logprobs"].as_array().unwrap();
-                let target_n = max_tokens.min(exp_lps.len()).max(exp_lps.len());
+                let exp_ids: Vec<u32> = exp_lps.iter().map(|x| x[1].as_u64().unwrap() as u32).collect();
+                let target_n = max_tokens.max(exp_lps.len());
                 let prompt_ids: Vec<i32> = tok.encode(prompt, true).into_iter().map(|x| x as i32).collect();
 
                 let mut prefill_sampling = sampling;
@@ -633,7 +765,7 @@ async fn main() -> Result<()> {
                 let res0 = engine.prefill_single(0, &prompt_ids, 0, true, prefill_sampling)?;
                 let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-                let mut gen_ids: Vec<u32> = Vec::with_capacity(target_n + 8);
+                let mut gen_ids: Vec<u32> = Vec::with_capacity(target_n + 16);
                 let mut cur_seq_len = prompt_ids.len() as i32;
                 let mut last_tok = res0.accepted_tokens[0];
                 gen_ids.push(last_tok as u32);
@@ -641,7 +773,7 @@ async fn main() -> Result<()> {
                 let mut steps = 0usize;
                 let mut acc_sum = 0usize;
                 let dec_t0 = std::time::Instant::now();
-                while gen_ids.len() < target_n && last_tok != 248044 && last_tok != 248046 {
+                while gen_ids.len() < target_n && !eos_ids.contains(&last_tok) {
                     let res = engine.decode_single(0, cur_seq_len, last_tok, sampling)?;
                     let na = res.num_accepted as usize;
                     steps += 1;
@@ -650,16 +782,15 @@ async fn main() -> Result<()> {
                         let tid = res.accepted_tokens[k];
                         gen_ids.push(tid as u32);
                         last_tok = tid;
-                        if tid == 248044 || tid == 248046 || gen_ids.len() >= target_n {
+                        if eos_ids.contains(&tid) || gen_ids.len() >= target_n {
                             break;
                         }
                     }
                     cur_seq_len += na as i32;
                 }
                 let dec_s = dec_t0.elapsed().as_secs_f64();
-                let dec_toks = gen_ids.len().saturating_sub(1);
-                let got_text = tok.decode(&gen_ids[..gen_ids.len().min(exp_lps.len())], true);
-                let eq = got_text == exp_text;
+                let cmp_n = gen_ids.len().min(exp_ids.len());
+                let eq = gen_ids[..cmp_n] == exp_ids[..cmp_n];
                 total_cases += 1;
                 if eq { exact_cases += 1; }
                 grand_steps += steps;
@@ -667,16 +798,16 @@ async fn main() -> Result<()> {
                 grand_dec_s += dec_s;
 
                 let al = if steps > 0 { acc_sum as f64 / steps as f64 } else { 0.0 };
-                let tps = if dec_s > 0.0 { dec_toks as f64 / dec_s } else { 0.0 };
+                let tps = if dec_s > 0.0 { acc_sum as f64 / dec_s } else { 0.0 };
                 println!(
-                    "[DFLASH2 {name}] prompt={} | gen={} | steps={steps} | al={al:.2} | pf={prefill_ms:.1}ms dec={:.1}ms ({tps:.1} tok/s) | GOLDEN_MATCH={eq}",
+                    "[DFLASH2 {name}] prompt={} | gen={} | steps={steps} | al={al:.2} | pf={prefill_ms:.1}ms dec={:.1}ms ({tps:.1} tok/s) | GOLDEN_ID_MATCH={eq}",
                     prompt_ids.len(),
                     gen_ids.len(),
                     dec_s * 1000.0,
                 );
                 if !eq {
-                    let exp_ids: Vec<u32> = exp_lps.iter().map(|x| x[1].as_u64().unwrap() as u32).collect();
                     let first_diff = gen_ids.iter().zip(exp_ids.iter()).position(|(a, b)| a != b);
+                    let got_text = tok.decode(&gen_ids[..cmp_n], false);
                     let exp_snip: String = exp_text.chars().take(120).collect();
                     let got_snip: String = got_text.chars().take(120).collect();
                     let p0_top3: Vec<(i32, f32)> = (0..3).map(|k| (res0.top_ids[0][k], res0.top_logprobs[0][k])).collect();
@@ -865,12 +996,30 @@ async fn main() -> Result<()> {
             hicache_host_gb,
         } => {
             let t0 = std::time::Instant::now();
-            let tok = std::sync::Arc::new(Qwen4Tokenizer::from_model_dir(&model_dir)?);
+            let arch = detect_model_arch(&model_dir);
+            let tok = std::sync::Arc::new(ModelTokenizer::from_model_dir(&model_dir)?);
             let mut cfg = MagnonEngineConfig::default();
             cfg.device_id = device_id;
-            cfg.max_running_requests = max_running_requests.clamp(1, 32);
+            cfg.model_arch = match arch {
+                ModelArch::Qwen4 => magnon_ffi::MagnonModelArch::Qwen435BNvfp4 as i32,
+                ModelArch::MuseGlimmer => magnon_ffi::MagnonModelArch::MuseGlimmer30B as i32,
+            };
+            cfg.max_running_requests = max_running_requests.clamp(1, 64);
             cfg.max_mamba_cache_size = max_mamba_cache_size.max(cfg.max_running_requests);
-            cfg.kv_dtype = if kv_dtype.eq_ignore_ascii_case("bf16") { 1 } else { 0 };
+            cfg.kv_dtype = if kv_dtype.eq_ignore_ascii_case("bf16") {
+                1
+            } else if kv_dtype.eq_ignore_ascii_case("nvfp4_swa_fp8") || kv_dtype.eq_ignore_ascii_case("fp8_swa") {
+                2
+            } else if kv_dtype.eq_ignore_ascii_case("fp8") {
+                3
+            } else if kv_dtype.eq_ignore_ascii_case("auto") {
+                match arch {
+                    ModelArch::MuseGlimmer => 2, // Proven optimal Blackwell recipe: NVFP4 Global + FP8-E4M3 SWA!
+                    ModelArch::Qwen4 => 0,
+                }
+            } else {
+                0
+            };
             cfg.ssm_dtype = if ssm_dtype.eq_ignore_ascii_case("fp32") { 1 } else { 0 };
             cfg.enable_dflash2 = if no_dflash2 { 0 } else { 1 };
             cfg.enable_suffix_draft = if no_suffix { 0 } else { 1 };
@@ -917,10 +1066,16 @@ async fn main() -> Result<()> {
             };
 
             let st = engine.get_stats()?;
+            let kv_label = match cfg.kv_dtype {
+                0 => "FP4_BLOCK16",
+                1 => "BF16",
+                2 => "NVFP4_SWA_FP8",
+                _ => "FP8",
+            };
             info!(
                 "Magnon Engine ready in {:.2}s (kv={}, max_kv_tokens={}, ssm={}, dflash2={}, suffix={}, vision={}, hicache_host={:.1}GiB)",
                 t0.elapsed().as_secs_f64(),
-                if cfg.kv_dtype == 1 { "BF16" } else { "FP4_BLOCK16" },
+                kv_label,
                 st.max_kv_tokens,
                 if cfg.ssm_dtype == 1 { "FP32" } else { "BF16-ReplaySSM" },
                 cfg.enable_dflash2,
