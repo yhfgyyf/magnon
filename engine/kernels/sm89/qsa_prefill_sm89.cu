@@ -1954,7 +1954,7 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
         int key_splits = 1;
         if (max_b_chunk > 512 && q_ctas < 64) {
             int max_tiles = (max_b_chunk + 63) >> 6;
-            key_splits = std::min(16, std::max(1, 128 / std::max(1, q_ctas)));
+            key_splits = std::min(128, std::max(1, 128 / std::max(1, q_ctas)));
             key_splits = std::min(key_splits, std::max(1, max_tiles / 4));
         }
 
