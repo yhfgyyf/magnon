@@ -300,3 +300,27 @@ Generated `tests/golden_muse_tokenizer.json` (12 raw + 7 chat cases) and `tests/
 - **Concurrent Batch Stress (`m5_part1_api_and_batch.py`, 200 max_tokens/req)**: `B=8: 680.4 tok/s` (`+29%`), `B=16: 693.0 tok/s` (1st-run graph capture, `1,324` steady), `B=32: 1,940.6 tok/s` (`+28%`), **`B=64: 3,182.3 tok/s` (`3.74s` vs `9.86s` baseline = `2.63×`, peak `4,455 tok/s`, 0 leaks)**.
 - **L2 Host RAM HiCache (`tests/test_hicache.py --max-tokens 160`)**: **100% PASS** (`|dlp0| = 0.0000000` bit-exact L2→L1 restore, `B=4` & `B=8` concurrent churn 100% PASS, 0 leaks).
 - **Unit Tests & Qwen4 `sm_89`**: `ctest` **3/3 PASS** (both default FP8/MXFP8 & `MAGNON_ATTN_FP8=0`), `cargo test --release --workspace` **5/5 PASS**, Qwen4 `sm_89` cross-compile **`300` kernels, `0` spills**.
+
+
+---
+
+## M8: DFlash2 Shared `lm_head` Scaling Fix & Head-to-Head vs Latest SGLang (`main` + PR `#59635`) (2026-12-21, Verified)
+
+### 1. Root Cause & Fix (`engine/src/models/muse_glimmer/muse_glimmer_runtime.cpp:1625-1629`)
+- **Bug**: DFlash2 draft forward passed the target model's `apply_lm_softcap = true, MUSE_LM_OUT_MULT = 0.196116, MUSE_LM_SOFTCAP = 20.0` to the shared `lm_head` unary logits.
+- **Official Contract**: `Muse-Glimmer-1.5-30B-NVFP4-assistant/config.json` omits both fields, so official SGLang (`dflash_utils.py` + `dflash.py`) uses `output_multiplier = 1.0`, `final_logit_softcapping = None` (raw unscaled logits). Shrinking unary logits by `5.1×` distorted greedy `CandidateSelector` paths and flattened `t=1.0` draft softmax to effective `T ≈ 5.1`.
+- **Fix**: Set `/*apply_lm_softcap=*/false` on the DFlash2 draft `lm_head` call (`ctest` **3/3 PASS**, `0` spills on all 97 SM120 kernels).
+
+### 2. Identical-Dataset Head-to-Head vs Latest SGLang (`RTX PRO 6000`, Quiet GPU)
+- **SGLang Reference**: `sgl-project/sglang` `main` (`d3297a1dd9`) + PR `#59635` (`cc2621c010`, `flashinfer 0.7.8`, `sglang-kernel 0.4.12`), tested in 3 configs (all `--language-model-only --context-length 524288 --mem-fraction-static 0.80 --max-running-requests 64`):
+  - **S1** (Official Default): `--speculative-draft-model-quantization fp8 --kv-cache-dtype fp8_e4m3` (auto `marlin` W4A16 on SM120).
+  - **S2** (PR `#59635` SM120 NVFP4 KV): `--kv-cache-dtype nvfp4 --speculative-draft-model-quantization modelopt_fp4 --speculative-draft-kv-cache-dtype bf16` (`marlin` + XQA decode-verify).
+  - **S3** (Explicit W4A4): S1 + `--fp4-gemm-backend flashinfer_cutlass`.
+- **Magnon M2** (Default Production, **50L ViT-G/14 Vision + 16 GiB L2 HiCache ON**):
+  - **Cold Startup / VRAM**: **`2.06 s`** (`37.4 GB` used / `59.8 GB` free) vs SGLang S1 `478.9 s` (1st JIT, `95.1 GB`), S2 `65.26 s` (warm JIT, `90.4 GB`), S3 `151.65 s` (`94.9 GB`).
+  - **Cold Prefill (`4.6K / 35K / 70K / 140K / 280K / 427.5K`)**: **`14,891 / 14,345 / 12,929 / 10,724 / 7,914 / 6,111 tok/s`** (`1.98–2.80×` vs S1/S2; `1.23–1.51×` vs S3; `6/6` Needle Recall).
+  - **`B=1` `t=0` Decode**: `edit_verbatim` `847 → 1,090.1 tok/s` (`AL=14.38`, beats S1 `924` / S2 `913` / S3 `956`); `math_reasoning` `411 → 655.6 tok/s` (beats S1 `601` / S2 `588` / S3 `571`); `code_quicksort` `199 → 253.2 tok/s`.
+  - **`B=1` `t=1.0, p=0.95` Decode**: `code_quicksort` `119.8 → 464.4 tok/s` (**`3.88×`**, >2× vs S1/S2/S3); `math_reasoning` `131.4 → 519.0 tok/s` (**`3.95×`**); `edit_verbatim` `170.8 → 669.9 tok/s` (**`3.92×`**).
+  - **Long-Ctx Decode (`4.6K / 35K / 70K / 140K / 280K / 427.5K`)**: `485.1 / 484.3 / 322.4 / 346.7 / 360.8 / 242.7 tok/s` (beats S1/S2/S3 at `4.6K`, `35K`, `280K`, and beats S1 default at `427.5K`).
+  - **Concurrent Batch (`B=8 / 16 / 32 / 64`, 200 tok/req)**: `B=8` **`1,032.5 tok/s`** (`+44%`, `1.61×` S1, `1.33×` S3); `B=32` **`1,917.7 tok/s`** (`1.77×` S1, `1.09×` S3); `B=64` **`3,199.4 tok/s`** (**`2.83×`** S1, **`2.94×`** S2, **`1.62×`** S3).
+  - **Accuracy**: Golden TF vs W4A16+BF16 `262/265 (98.87%)`, `max |Δlp| = 0.356` (ties S3 W4A4 `262/265`, lower max err vs `0.566`); vs QAT `261/264 (98.86%)` (ties S1/S2, beats S3 `259/264`), Top-5 `100.00%`, `6/6` Needle Recall.

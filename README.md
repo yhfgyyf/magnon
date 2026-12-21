@@ -16,7 +16,7 @@
 
 | Model Family | Target GPU | Quantization & Speculative Stack | Zero-Spill Kernels | Peak Highlights |
 |---|---|---|---:|---|
-| **[Muse-Glimmer-1.5-30B-NVFP4](#muse-glimmer-15-30b-nvfp4-on-blackwell-rtx-pro-6000-sm_120)** *(52L Dense GQA-16 + 50L ViT-G/14 Vision + Official DFlash2 `W=16`)* | **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB GDDR7)** | NVFP4 W4A4 (`1,716 TF`) / W4A16 + Dynamic **MXFP8** (`966 TF`) + **FP8-E4M3 TC** Warp-Specialized Attention (`569 TF`) + QAT NVFP4 Global KV / FP8 SWA-2048 + `4.76M` L1+L2 KV | **97 / 97** (`LDL=0, STL=0`) | **`1.38 s`** NVMe load (`14.1 GB/s`), **`610 tok/s`** `B=1` edit, **`4,455 tok/s`** peak / **`3,182 tok/s`** E2E at `B=64`, **`6/6` 427.5K Needle** (`6,135 tok/s` pf, `320 tok/s` dec @ 280K), **`265/265 (100%)`** greedy parity |
+| **[Muse-Glimmer-1.5-30B-NVFP4](#muse-glimmer-15-30b-nvfp4-on-blackwell-rtx-pro-6000-sm_120)** *(52L Dense GQA-16 + 50L ViT-G/14 Vision + Official DFlash2 `W=16`)* | **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB GDDR7)** | NVFP4 W4A4 (`1,716 TF`) / W4A16 + Dynamic **MXFP8** (`966 TF`) + **FP8-E4M3 TC** Warp-Specialized Attention (`569 TF`) + QAT NVFP4 Global KV / FP8 SWA-2048 + `4.76M` L1+L2 KV | **97 / 97** (`LDL=0, STL=0`) | **`2.06 s`** cold startup (`31.7×` vs SGLang), **`1,090 tok/s`** `B=1` edit (`AL=14.4`), **`1,033 tok/s`** `B=8`, **`3,199 tok/s`** E2E / **`4,455 tok/s`** peak `B=64` (**`2.83×`** vs SGLang), **`1.98–2.80×`** prefill (`4.6K–427.5K`, `6/6` Needle), **`265/265 (100%)`** BF16 / **`261/264 (98.86%)`** QAT parity |
 | **[Qwen4-35B-A3B-NVFP4](#qwen4-35b-a3b-nvfp4-on-unlocked-rtx-4090-48gb-sm_89)** *(MoE + GDN + QSA 1M + 27L BF16 ViT + DFlash2-FP8 `W=8`)* | **Unlocked RTX 4090 48GB (`sm_89`, full FP32-acc TC)** | NVFP4 MoE (`W4A16`/`W4A8`) + Exact-Act `W8A16` / `DF11-EXPREL` / FP32-Acc `FP8-PC` + W4 Group-512 LM Head + CUDA 13.2 Conditional Graphs + `4.75M` L1+L2 KV | **300 / 300** (`LDL=0, STL=0`) | **`+52.7%`** high-hit throughput (`14,920 tok/s` `HH B=32`), **`+48.7% ~ +58.3%`** `B=1` edit (`1,043 tok/s`), **`19/19`** real-world workloads faster than SGLang `v2.7.0`, **`98.55%`** Top-1 vs Original BF16 |
 
 ### Core Engineering Principles
@@ -54,22 +54,38 @@
 
 | Context Length | Passcode | Baseline Prefill (TTFT) | **Optimized Prefill (TTFT)** | Prefill Speedup | Decode (`W=16`) B→A | Recall |
 |---:|---|---:|---:|---:|---:|:-:|
-| **`4,568 tok`** | `ORION-4821` | `11,813 tok/s` (`0.39 s`) | **`15,053 tok/s`** (`0.30 s`) | **`1.27×`** | `165.3 → 162.9 tok/s` | **PASS** |
-| **`35,166 tok`** | `TITAN-9374` | `10,501 tok/s` (`3.35 s`) | **`14,452 tok/s`** (`2.43 s`) | **`1.38×`** | `209.3 → 236.4 tok/s` | **PASS** |
-| **`70,169 tok`** | `VEGA-6159` | `8,616 tok/s` (`8.14 s`) | **`13,025 tok/s`** (`5.39 s`) | **`1.51×`** | `220.6 → 228.5 tok/s` | **PASS** |
-| **`140,184 tok`** | `LYRA-2846` | `6,231 tok/s` (`22.50 s`) | **`10,795 tok/s`** (`12.99 s`) | **`1.73×`** | `166.8 → 197.0 tok/s` | **PASS** |
-| **`280,186 tok`** | `DRACO-7503` | `3,963 tok/s` (`70.70 s`) | **`7,953 tok/s`** (`35.23 s`) | **`2.01×`** | `164.7 → 320.1 tok/s` (**`1.94×`**) | **PASS** |
-| **`427,460 tok`** | `NOVA-8612` | `2,859 tok/s` (`149.52 s`) | **`6,135 tok/s`** (`69.68 s`) | **`2.15×`** | `91.6 → 166.9 tok/s` (**`1.82×`**) | **PASS** |
+| **`4,568 tok`** | `ORION-4821` | `11,813 tok/s` (`0.39 s`) | **`14,891 tok/s`** (`0.31 s`) | **`1.26×`** | `165.3 → 485.1 tok/s` (**`2.93×`**) | **PASS** |
+| **`35,166 tok`** | `TITAN-9374` | `10,501 tok/s` (`3.35 s`) | **`14,345 tok/s`** (`2.45 s`) | **`1.37×`** | `209.3 → 484.3 tok/s` (**`2.31×`**) | **PASS** |
+| **`70,169 tok`** | `VEGA-6159` | `8,616 tok/s` (`8.14 s`) | **`12,929 tok/s`** (`5.43 s`) | **`1.50×`** | `220.6 → 322.4 tok/s` (**`1.46×`**) | **PASS** |
+| **`140,184 tok`** | `LYRA-2846` | `6,231 tok/s` (`22.50 s`) | **`10,724 tok/s`** (`13.07 s`) | **`1.72×`** | `166.8 → 346.7 tok/s` (**`2.08×`**) | **PASS** |
+| **`280,186 tok`** | `DRACO-7503` | `3,963 tok/s` (`70.70 s`) | **`7,914 tok/s`** (`35.40 s`) | **`2.00×`** | `164.7 → 360.8 tok/s` (**`2.19×`**) | **PASS** |
+| **`427,460 tok`** | `NOVA-8612` | `2,859 tok/s` (`149.52 s`) | **`6,111 tok/s`** (`69.95 s`) | **`2.14×`** | `91.6 → 242.7 tok/s` (**`2.65×`**) | **PASS** |
 
 #### B. Concurrent Throughput & `nsys` Whole-Engine Ledger (`B = 1 .. 64`)
 
 | Scenario | GPU Kernel Time (`nsys`) | Launches (`nsys`) | End-to-End Throughput | Peak Steady Decode |
 |---|---:|---:|---:|---:|
-| **`B=1` Real-World HTTP** (`edit_verbatim / math`) | — | — | **`610.0 / 382.7 tok/s`** | `770.4 tok/s` (`AL=11.2`) |
-| **`B=8` DFlash2 `W=16`** (`nsys_batch_b8`, 96 tok) | `3,382 → 2,270 ms` (**`1.49×`**) | `112K → 80K` (`1.40×↓`) | `449.1 → 686.0 tok/s` (`85.8/req`, **`1.53×`**) | **`1,194.6 tok/s`** |
-| **`B=32` Auto-Bypass `W=1`** (`nsys_batch_b32`, 96 tok) | `4,995 → 3,334 ms` (**`1.50×`**) | `215K → 136K` (`1.58×↓`) | `1,219.3 → 1,829.3 tok/s` (`57.2/req`, **`1.50×`**) | **`2,444.8 tok/s`** |
-| **`B=64` Auto-Bypass `W=1`** (`nsys_batch_b64`, 96 tok) | `11,101 → 5,182 ms` (**`2.14×`**) | `453K → 187K` (`2.42×↓`) | `1,091.8 → 2,787.7 tok/s` (`43.6/req`, **`2.55×`**) | **`4,455.4 tok/s`** (**`2.03×`**) |
-| **`B=64` Stress (200 max_tokens/req)** (`m5_part1`) | — | — | `1,210.7 → 3,182.3 tok/s` (`3.74s` vs `9.86s`, **`2.63×`**) | `49.7 tok/s` per req, **0 leaks** |
+| **`B=1` Real-World HTTP** (`edit_verbatim / math_reasoning`, `t=0`) | — | — | **`727.4 / 584.2 tok/s`** | **`1,090.1 / 655.6 tok/s`** (`AL=14.4`) |
+| **`B=1` Stochastic Leviathan** (`code / math / edit`, `t=1.0, p=0.95`) | — | — | **`428.0 / 473.5 / 529.7 tok/s`** | **`464.4 / 519.0 / 669.9 tok/s`** |
+| **`B=8` DFlash2 `W=16`** (200 tok/req / `nsys_batch_b8`) | `3,382 → 2,270 ms` (**`1.49×`**) | `112K → 80K` (`1.40×↓`) | **`1,032.5 tok/s`** (`129.1/req`) | **`1,804.8 tok/s`** |
+| **`B=32` Auto-Bypass `W=1`** (200 tok/req / `nsys_batch_b32`) | `4,995 → 3,334 ms` (**`1.50×`**) | `215K → 136K` (`1.58×↓`) | **`1,917.7 tok/s`** (`59.9/req`) | **`2,444.8 tok/s`** |
+| **`B=64` Auto-Bypass `W=1`** (200 tok/req / `nsys_batch_b64`) | `11,101 → 5,182 ms` (**`2.14×`**) | `453K → 187K` (`2.42×↓`) | **`3,199.4 tok/s`** (`3.71s`, **`2.64×`**) | **`4,455.4 tok/s`** (`50.0/req`, **0 leaks**) |
+
+#### C. Head-to-Head vs Latest SGLang (`main` + PR `#59635`, Same GPU & Identical Datasets)
+
+> Tested back-to-back on quiet RTX PRO 6000 against `sgl-project/sglang` `main` (`d3297a1dd9`) + official Muse Glimmer 1.5 PR `#59635` (`cc2621c010`, `flashinfer 0.7.8`, `sglang-kernel 0.4.12`) across 3 SGLang configs (all `--language-model-only --context-length 524288 --mem-fraction-static 0.80 --max-running-requests 64`; SGLang OOMs on CUDA Graph `kv_indices` at default `1M` context). Magnon runs with **50L ViT-G/14 Vision + 16 GiB L2 HiCache enabled**.
+
+| Benchmark / Metric | **Magnon (Default)** | SGLang S1 (`fp8_e4m3`, default `marlin`) | SGLang S2 (`nvfp4` PR59635, `marlin`+XQA) | SGLang S3 (`fp8_e4m3`, `flashinfer_cutlass` W4A4) | Magnon vs S1 (Default) / S3 |
+|---|---:|---:|---:|---:|---:|
+| **Cold Startup to `/health`** | **`2.06 s`** | `478.9 s` *(1st JIT)* | `65.26 s` *(warm JIT)* | `151.65 s` *(autotune)* | **`31.7×`** *(warm)* 🏆 |
+| **VRAM Used / Free (96 GB)** | **`37.4 / 59.8 GB`** *(+50L ViT)* | `95.1 / 2.2 GB` *(text-only)* | `90.4 / 6.8 GB` *(text-only)* | `94.9 / 2.3 GB` *(text-only)* | **`-57.7 GB` VRAM** 🏆 |
+| **Cold Prefill `4.6K / 70K / 140K`** | **`14,891 / 12,929 / 10,724`** | `5,898 / 5,129 / 4,512` | `5,765 / 5,001 / 4,412` | `12,127 / 9,227 / 7,539` | **`2.38–2.52×` / `1.23–1.42×`** 🏆 |
+| **Cold Prefill `280K / 427.5K`** | **`7,914 / 6,111 tok/s`** | `3,657 / 3,091` | `3,605 / 3,235` | `5,470 / 4,264` | **`1.98–2.16×` / `1.43–1.45×`** 🏆 |
+| **`B=1` `t=0` Decode (`edit / math / code`)** | **`1,090 / 656 / 253 tok/s`** | `924 / 601 / 197` | `913 / 506 / 233` | `956 / 571 / 275` | **`1.09–1.28×`** 🏆 |
+| **`B=1` `t=1.0, p=0.95` (`code / math / edit`)** | **`464 / 519` / `670 tok/s`** | `159–250 / 391–476 / 777–938` | `183–232 / 522–562 / 810–901` | `210–222 / 494–547 / 821–1,008` | **`2.93×` code, `1.33×` math vs S1** |
+| **Concurrent `B=8` / `B=32` / `B=64`** | **`1,033 / 1,918 / 3,199 tok/s`** | `642 / 1,082 / 1,130` | `612 / 988 / 1,090` | `774–840 / 1,766 / 1,973–2,010` | **`1.61× / 1.77× / 2.83×`** *(vs S1)* 🏆 |
+| **Golden 265-Step TF vs W4A16+BF16** | `262/265 (98.87%)`, `max 0.356` | **`265/265 (100%)`** *(W4A16)* | `263/265 (99.25%)` *(W4A16)* | `262/265 (98.87%)`, `max 0.566` | **Ties S3 W4A4, lower max err** |
+| **Golden 264-Step TF vs QAT & 427K Needle** | **`261/264 (98.86%)`**, **`6/6`** | `261/264 (98.86%)`, `6/6` | `261/264 (98.86%)`, `6/6` | `259/264 (98.11%)`, `6/6` | **Ties S1/S2, beats S3 W4A4** 🏆 |
 
 ### 3. Muse-Glimmer Accuracy & Functional Verification
 

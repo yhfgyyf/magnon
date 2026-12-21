@@ -1618,14 +1618,15 @@ private:
             muse_df_grouped_conv_finish_add_sm120(d_df_conv_tmp_, d_df_conv_coef_, dl.mlp_conv_base, d_h_buf_, B, s);
         }
 
-        // Draft norm + slice positions [1..15] + shared target lm_head (with softcap!) + CandidateSelector!
+        // Draft norm + slice positions [1..15] + shared target lm_head (raw unscaled unary logits:
+        // official Muse-Glimmer-1.5 DFlash2 uses output_multiplier=1.0, softcap=None!) + CandidateSelector!
         muse_rmsnorm_sm120(d_h_buf_, draft_w_.norm_w, d_norm_buf_, BW, MUSE_HIDDEN, MUSE_RMS_EPS, false, s);
         muse_df_slice_15_sm120(d_norm_buf_, d_df_sample_h_, B, MUSE_HIDDEN, s);
 
         nvfp4_w4a16_linear_sm120(
             d_df_sample_h_, weights_.lm_head, d_logits_buf_, B15,
             d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
-            /*apply_lm_softcap=*/true, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP
+            /*apply_lm_softcap=*/false
         );
         muse_df_topk16_sm120(d_logits_buf_, d_df_unary_v_, d_df_cand_ids_, B15, MUSE_VOCAB, s);
         ctx.backend->linear_bf16(d_df_sample_h_, draft_w_.sel_hidden_proj, d_df_sel_h_, B15, ctx.streams, s);
