@@ -275,3 +275,18 @@
   - **398K Cold Prefill**: **`~25.4 s`** (`~15.7K tok/s`) vs `43.37 s` before (**`1.7x` faster**).
   - **398K Decode (DFlash2)**: **`accept len = 3.20–3.90` (`300.8–391.8 tok/s`)** vs `accept len = 1.00–1.05` (`108–112 tok/s`) before (**`3.5x` faster**).
   - **398K Warm Radix Hit**: **`398,488 / 398,491` (`99.999%`) cached**, Turn 2 total **`0.56 s`**.
+
+
+## M8 465K+ Ultra-Long-Context Latency & Decode Throughput Optimization (`tc`, 2026-12-21)
+- **Root Causes Diagnosed & Fixed (Real-World `445K–465K` DSH Agent Multi-Turn Slowdowns)**:
+  1. **Single-Threaded CPU BPE Re-Tokenization (`~694 ms/turn` before GPU starts)**: Every multi-turn request sequentially re-tokenized all `650–676` unchanged history messages (`465K` tokens, `~6.95 MB` JSON) on 1 CPU thread. Added a thread-safe 128-bit content-hash per-segment BPE cache (`16,384` entries) + Rayon parallel encoding for cache-miss segments in `crates/magnon-tokenizer/src/chat_template.rs` (`verify-tokenizer`: `15/15` raw + `5/5` chat **100% bit-exact**).
+  2. **`465K` Decode QSA Indexer + Radix Top-512 Bottleneck (`2.138 ms/step` -> `0.554 ms/step`, `3.86x` faster)**:
+     - Added **`idx_mqa_decode_fp8_shared_k_u16_k`** (`__launch_bounds__(128, 6)`, `52 regs`, `12.5 KB` SMEM, `0` spills): streams `comp_k_fp8` **once** per request across all `W=2..8` speculative tokens (**`8x` less HBM bandwidth**: `1,190 MB -> 149 MB/step` @ 465K) and packs 2 query tokens per `mma.m16n8k32` B-matrix (`100%` Tensor Core utilization, `2x` fewer MMAs, bit-identical uint16 logits).
+     - Added 2-stage **`idx_radix_split_topk512_u16_k`** (`40 regs`, `1.1 KB` SMEM, `0` spills) + **`idx_radix_merge_topk512_u16_k`** (`34 regs`, `17.5 KB` SMEM, `0` spills): for `M <= 32` (`S = 16/8/4`, threshold `8,192` blocks = `32K` ctx, aliased inside existing `pf_ws->v_fp8_t4` with **`0` extra VRAM**), launches `128` CTAs for `B=1, W=8` with L1-resident slices (`~14.5 KB/CTA` @ 465K) and merges in SMEM with **100% exact top-512 set parity** (`8/8` rows, all `4,096` block IDs identical at `465K`).
+  3. **`> 256K` Sparse Prefill Scalar Fallback (`5.3x–6.1x` QSA Attention Speedup)**: Routed sparse prefill in `qsa_attn_prefill_paged_sm89` (hit whenever `past_len + T > 262,144` or `T < 64`) to SM89 BF16 Tensor Core **`qsa_decode_tc_sparse_1tok_k<false, ...>`** (`64` threads, `mma.m16n8k16`) instead of scalar `qsa_attn_gqa8_paged_k` (`T=4,515 @ 460K`: `273.7 ms -> 51.5 ms`; `T=1,279`: `86.0 ms -> 14.1 ms`; `T=198`: `19.6 ms -> 3.5 ms`), and raised tiny-delta prefill indexer `key_splits` cap (`16 -> 128`) in `qsa_prefill_sm89.cu`.
+- **Verified End-to-End on Live `tc` (`300/300` Kernels Zero-Spill, `free_vram=706.9 MiB`, `2,478,968` L1 KV)**:
+  - **CPU Tokenization (`start -> response.created`, `6.95 MB` / `465K` ctx)**: **`694 ms -> 197.2 ms`** cold (`3.5x`), **`12.1–15.3 ms`** warm (**`51x` faster**).
+  - **Cold `445,294`-Token Prefill (`634c3ff6`)**: **`21.02 s`** (**`21,186 tok/s`** vs `15.7K tok/s` at 398K before).
+  - **Warm `465K` TTFT (`30ba0820`, `delta = 1,279`)**: **`974.5 ms -> 115.4 ms`** (**`8.4x` faster**; `13.6 ms` CPU + `101.8 ms` GPU vs `694 ms + 249 ms`); near-full cache hit (`delta = 3`): **`22.0 ms`** TTFT, **`346.7 tok/s`** e2e (`841` tokens).
+  - **Warm `448K` Turn (`70725234`)**: `e2e_tps` **`129.0 -> 240.2 tok/s`** even with `6.2x` larger delta (`2,980` vs `480`), and **`385.4 tok/s`** e2e (`408.1 tok/s` decode, `24.2 ms` TTFT) on warm cache.
+  - **`465K` Decode Step Latency (`magnon.log`)**: **`10.00 ms/step -> 8.25–8.38 ms/step`** (**`+20%` faster**; `accept len = 3.35–3.80 -> 406–457 tok/s`, peak **`704.0 tok/s`** @ 465K ctx).

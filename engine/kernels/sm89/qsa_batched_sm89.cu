@@ -2079,6 +2079,520 @@ idx_mqa_decode_fp8_u16_k(
     }
 }
 
+// ============================================================================
+// 5E. Shared-K Multi-Token FP8 Decode Indexer (W=2..8) + 2-Stage Split-Merge
+//     Radix Top-512!
+//     - Streams comp_k_fp8 ONCE per request across all W<=8 speculative tokens
+//       (8x less HBM bandwidth at 465K-1M context) and packs 2 query tokens per
+//       mma.m16n8k32 B-matrix (100% Tensor Core utilization, 2x fewer MMAs!).
+//     - 100% bit-identical uint16 logits vs idx_mqa_decode_fp8_u16_k!
+//     - 2-Stage Split-Merge Radix Top-512 saturates all 128 SMs (128 CTAs for
+//       B=1, W=8) with L1-resident slices (~14.5 KB/CTA @ 465K) and 0 extra VRAM!
+// ============================================================================
+struct IdxDecodeSharedKSmem {
+    uint8_t Q[32 * 128];    // 4 KB: up to W=8 tokens x 4 heads x 128B (2 tokens per 8-row B tile)
+    uint8_t K[4][16 * 128]; // 8 KB: independent 2 KB K tile per warp (0 __syncthreads() in loop!)
+    float   Ks[4][16];      // 256 B
+    int32_t phys[4][16];    // 256 B
+};
+
+__global__ void __launch_bounds__(128, 6)
+idx_mqa_decode_fp8_shared_k_u16_k(
+    const uint8_t* __restrict__ Q_fp8,       // [B*W, 4, 128] e4m3
+    const uint8_t* __restrict__ comp_k_fp8,  // [max_pages, 128] e4m3
+    const float*   __restrict__ comp_k_s,    // [max_pages] f32
+    const int32_t* __restrict__ kv_page_table,
+    int max_pages_per_req,
+    const int32_t* __restrict__ req_slots,
+    const int32_t* __restrict__ past_lens,
+    uint16_t*      __restrict__ Logits,      // [B*W, DECODE_IDX_OUT_COLS] u16
+    int W,
+    const TreeVerifyState* __restrict__ tree
+) {
+    __shared__ __align__(128) IdxDecodeSharedKSmem smem;
+    const int cta          = blockIdx.x;
+    const int ctas_per_req = gridDim.x;
+    const int bi           = blockIdx.y;
+    const int past         = past_lens[bi];
+    const bool is_tree     = (tree != nullptr && tree->active != 0 && bi == 0);
+    const int max_blks     = is_tree ? (past >> 2) : ((past + W) >> 2);
+    const int max_eff_blks = min(max_blks, DECODE_IDX_OUT_COLS);
+    if (max_eff_blks <= 512) return;
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    // Load all W*4 query rows (up to 32 rows = 4 KB) into swizzled smem.Q (2 cp.async/thread)
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        int idx = s * 128 + tid;
+        int qr  = idx >> 3; // 0..31
+        int qc  = idx & 7;  // 0..7
+        int tok = qr >> 2;  // 0..7
+        bool vq = (tok < W);
+        const uint8_t* src = vq ? (Q_fp8 + (static_cast<int64_t>(bi * W) * 4 + qr) * 128 + qc * 16) : Q_fp8;
+        qsa_cp_async16_cg(&smem.Q[qsa_swizzle128(qr, qc)], src, vq);
+    }
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+    __syncthreads();
+
+    const int num_groups   = (max_eff_blks + 63) >> 6;
+    const int a_ld_row     = lane_id & 15;
+    const int a_ld_col16   = lane_id >> 4;
+    const int b_ld_row     = lane_id & 7;
+    const int b_ld_col16   = (lane_id >> 3) & 1;
+    const int group_id     = lane_id >> 2; // 0..7
+    const int tid_in_group = lane_id & 3;  // 0..3
+    const int kl_r0        = lane_id >> 3; // 0..3
+    const int kl_c16       = lane_id & 7;  // 0..7
+
+    const int32_t* pt_row = kv_page_table
+        ? (kv_page_table + static_cast<int64_t>(req_slots[bi]) * max_pages_per_req)
+        : nullptr;
+    uint8_t* k_buf = smem.K[warp_id];
+
+    auto mma_pair = [&](int p, int k32, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                        float& d0, float& d1, float& d2, float& d3) {
+        if (p * 2 >= W) return;
+        uint32_t b0, b1;
+        uint32_t baddr = qsa_smem_u32(&smem.Q[qsa_swizzle128(p * 8 + b_ld_row, k32 * 2 + b_ld_col16)]);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                     : "=r"(b0), "=r"(b1) : "r"(baddr));
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+        );
+    };
+
+    auto emit_pair = [&](int p, int key_base, float ks0, float ks1,
+                         float d0, float d1, float d2, float d3) {
+        if (p * 2 >= W) return;
+        float v0 = fmaxf(d0, 0.f) + fmaxf(d1, 0.f);
+        float v1 = fmaxf(d2, 0.f) + fmaxf(d3, 0.f);
+        v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+        v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+        int tok = p * 2 + (tid_in_group >> 1);
+        if ((tid_in_group & 1) == 0 && tok < W) {
+            int num_blks_tok = is_tree ? (past >> 2) : ((past + tok + 1) >> 2);
+            int eff_blks_tok = min(num_blks_tok, DECODE_IDX_OUT_COLS);
+            uint16_t* log_row = Logits + static_cast<int64_t>(bi * W + tok) * DECODE_IDX_OUT_COLS;
+            int pos0 = key_base + group_id;
+            int pos1 = pos0 + 8;
+            if (pos0 < eff_blks_tok) {
+                log_row[pos0] = qsa_nonneg_f32_to_u16_key(v0 * ks0);
+            }
+            if (pos1 < eff_blks_tok) {
+                log_row[pos1] = qsa_nonneg_f32_to_u16_key(v1 * ks1);
+            }
+        }
+    };
+
+    for (int group = cta; group < num_groups; group += ctas_per_req) {
+        int key_base = group * 64 + warp_id * 16;
+        if (key_base >= max_eff_blks) continue;
+
+        if (lane_id < 16) {
+            int kp = key_base + lane_id;
+            int pb = (kp < max_eff_blks) ? page_to_phys(pt_row, kp) : -1;
+            smem.phys[warp_id][lane_id] = pb;
+            smem.Ks[warp_id][lane_id]   = (pb >= 0) ? __ldg(comp_k_s + pb) : 0.0f;
+        }
+        __syncwarp();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            int r  = kl_r0 + s * 4;
+            int pb = smem.phys[warp_id][r];
+            bool vk = (pb >= 0);
+            const uint8_t* src = vk ? (comp_k_fp8 + static_cast<int64_t>(pb) * 128 + kl_c16 * 16) : comp_k_fp8;
+            qsa_cp_async16_cg(&k_buf[qsa_swizzle128(r, kl_c16)], src, vk);
+        }
+        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n");
+        __syncwarp();
+
+        float d00 = 0.f, d01 = 0.f, d02 = 0.f, d03 = 0.f;
+        float d10 = 0.f, d11 = 0.f, d12 = 0.f, d13 = 0.f;
+        float d20 = 0.f, d21 = 0.f, d22 = 0.f, d23 = 0.f;
+        float d30 = 0.f, d31 = 0.f, d32 = 0.f, d33 = 0.f;
+
+#pragma unroll
+        for (int k32 = 0; k32 < 4; ++k32) {
+            uint32_t a0, a1, a2, a3;
+            uint32_t aaddr = qsa_smem_u32(&k_buf[qsa_swizzle128(a_ld_row, k32 * 2 + a_ld_col16)]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(aaddr));
+            mma_pair(0, k32, a0, a1, a2, a3, d00, d01, d02, d03);
+            mma_pair(1, k32, a0, a1, a2, a3, d10, d11, d12, d13);
+            mma_pair(2, k32, a0, a1, a2, a3, d20, d21, d22, d23);
+            mma_pair(3, k32, a0, a1, a2, a3, d30, d31, d32, d33);
+        }
+
+        float ks0 = smem.Ks[warp_id][group_id];
+        float ks1 = smem.Ks[warp_id][group_id + 8];
+        emit_pair(0, key_base, ks0, ks1, d00, d01, d02, d03);
+        emit_pair(1, key_base, ks0, ks1, d10, d11, d12, d13);
+        emit_pair(2, key_base, ks0, ks1, d20, d21, d22, d23);
+        emit_pair(3, key_base, ks0, ks1, d30, d31, d32, d33);
+    }
+}
+
+static constexpr int IDX_RADIX_SPLIT_THRESHOLD = 8192; // <= 32K ctx: single-CTA direct output
+
+__global__ void __launch_bounds__(256, 4)
+idx_radix_split_topk512_u16_k(
+    const uint16_t* __restrict__ Logits,      // [M, DECODE_IDX_OUT_COLS]
+    const int32_t*  __restrict__ past_lens,
+    uint16_t*       __restrict__ split_keys,  // [M, num_splits, 512]
+    int32_t*        __restrict__ split_blks,  // [M, num_splits, 512]
+    int32_t*        __restrict__ out_topk,    // [M, 512] (used when end_b <= SPLIT_THRESHOLD)
+    int W,
+    int num_splits,
+    const TreeVerifyState* __restrict__ tree
+) {
+    const int sp  = blockIdx.x;
+    const int gt  = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int bi  = gt / W;
+    const int t   = gt - bi * W;
+    const int past = past_lens[bi];
+    const bool is_tree = (tree != nullptr && tree->active != 0 && bi == 0);
+    const int num_blks = is_tree ? (past >> 2) : ((past + t + 1) >> 2);
+    const int end_b = min(num_blks, DECODE_IDX_OUT_COLS);
+
+    if (end_b <= 512) {
+        if (sp == 0) {
+            int32_t* dst = out_topk + static_cast<int64_t>(gt) * 512;
+            for (int i = tid; i < 512; i += 256) {
+                dst[i] = (i < end_b) ? i : -1;
+            }
+        }
+        return;
+    }
+
+    const bool direct_out = (end_b <= IDX_RADIX_SPLIT_THRESHOLD);
+    if (direct_out && sp > 0) return;
+
+    int lo = 0;
+    int len = end_b;
+    uint16_t* dst_k = nullptr;
+    int32_t*  dst_b = out_topk + static_cast<int64_t>(gt) * 512;
+    const uint16_t* row_ptr = Logits + static_cast<int64_t>(gt) * DECODE_IDX_OUT_COLS;
+
+    if (!direct_out) {
+        int chunk_b = (((end_b + num_splits - 1) / num_splits) + 7) & ~7;
+        lo  = sp * chunk_b;
+        int hi = min(end_b, lo + chunk_b);
+        len = max(0, hi - lo);
+        int64_t slot_off = (static_cast<int64_t>(gt) * num_splits + sp) * 512;
+        dst_k = split_keys + slot_off;
+        dst_b = split_blks + slot_off;
+        if (len <= 512) {
+            for (int i = tid; i < 512; i += 256) {
+                if (i < len) {
+                    dst_k[i] = __ldg(row_ptr + lo + i);
+                    dst_b[i] = lo + i;
+                } else {
+                    dst_k[i] = 0u; // strictly < 0x8000u (all valid keys have bit 15 set!)
+                    dst_b[i] = -1;
+                }
+            }
+            return;
+        }
+    }
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_hi_thresh;
+    __shared__ uint32_t s_rem1;
+    __shared__ uint32_t s_thresh16;
+    __shared__ uint32_t s_rem_eq;
+    __shared__ uint32_t s_gt_cnt;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_eq_done;
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_woff[8];
+
+    const uint16_t* slice_ptr = row_ptr + lo; // 16-byte aligned (lo is multiple of 8)
+    const int n_vec  = len >> 3;
+    const int v_base = n_vec << 3;
+
+    // Pass 1: High byte histogram
+    s_hist[tid] = 0u;
+    __syncthreads();
+    for (int vi = tid; vi < n_vec; vi += 256) {
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(slice_ptr) + vi);
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) atomicAdd(&s_hist[p[k] >> 8], 1u);
+    }
+    if (tid < (len - v_base)) {
+        uint16_t kv = __ldg(slice_ptr + v_base + tid);
+        atomicAdd(&s_hist[kv >> 8], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u, ht = 0u;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = s_hist[b];
+            if (acc + c >= 512u) { ht = static_cast<uint32_t>(b); break; }
+            acc += c;
+        }
+        s_hi_thresh = ht;
+        s_rem1      = 512u - acc;
+    }
+    __syncthreads();
+
+    // Pass 2: Low byte histogram
+    const uint32_t hi_t = s_hi_thresh;
+    s_hist[tid] = 0u;
+    __syncthreads();
+    for (int vi = tid; vi < n_vec; vi += 256) {
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(slice_ptr) + vi);
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if ((static_cast<uint32_t>(p[k]) >> 8) == hi_t) atomicAdd(&s_hist[p[k] & 0xFFu], 1u);
+        }
+    }
+    if (tid < (len - v_base)) {
+        uint16_t kv = __ldg(slice_ptr + v_base + tid);
+        if ((static_cast<uint32_t>(kv) >> 8) == hi_t) atomicAdd(&s_hist[kv & 0xFFu], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t rem1 = s_rem1, acc = 0u, lt = 0u;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = s_hist[b];
+            if (acc + c >= rem1) { lt = static_cast<uint32_t>(b); break; }
+            acc += c;
+        }
+        uint32_t rem_eq = rem1 - acc;
+        s_thresh16 = (hi_t << 8) | lt;
+        s_rem_eq   = rem_eq;
+        s_gt_cnt   = 512u - rem_eq;
+        s_out_cnt  = 0u;
+        s_eq_done  = 0u;
+    }
+    __syncthreads();
+
+    const uint16_t thresh16 = static_cast<uint16_t>(s_thresh16);
+    const uint32_t gt_cnt   = s_gt_cnt;
+    const uint32_t rem_eq   = s_rem_eq;
+
+    // Pass 3a: Strictly greater keys
+    if (gt_cnt > 0u) {
+        for (int vi = tid; vi < n_vec; vi += 256) {
+            uint4 v = __ldg(reinterpret_cast<const uint4*>(slice_ptr) + vi);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+            int b0 = vi << 3;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (p[k] > thresh16) {
+                    uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                    if (pos < gt_cnt) {
+                        if (!direct_out) dst_k[pos] = p[k];
+                        dst_b[pos] = lo + b0 + k;
+                    }
+                }
+            }
+        }
+        if (tid < (len - v_base)) {
+            uint16_t kv = __ldg(slice_ptr + v_base + tid);
+            if (kv > thresh16) {
+                uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (pos < gt_cnt) {
+                    if (!direct_out) dst_k[pos] = kv;
+                    dst_b[pos] = lo + v_base + tid;
+                }
+            }
+        }
+    }
+
+    // Pass 3b: Deterministic tie-breaking for threshold-equal keys
+    if (rem_eq > 0u) {
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        __syncthreads();
+        for (int b0 = 0; b0 < len; b0 += 256) {
+            uint32_t base_done = s_eq_done;
+            if (base_done >= rem_eq) break;
+            int b = b0 + tid;
+            bool is_eq = (b < len) && (__ldg(slice_ptr + b) == thresh16);
+            uint32_t mask = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) s_wcnt[wid] = __popc(mask);
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    uint32_t c = s_wcnt[w];
+                    s_woff[w] = acc;
+                    acc += c;
+                }
+                s_eq_done = base_done + acc;
+            }
+            __syncthreads();
+            if (is_eq) {
+                uint32_t rank = base_done + s_woff[wid] + __popc(mask & ((1u << lane) - 1u));
+                if (rank < rem_eq) {
+                    if (!direct_out) dst_k[gt_cnt + rank] = thresh16;
+                    dst_b[gt_cnt + rank] = lo + b;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+idx_radix_merge_topk512_u16_k(
+    const uint16_t* __restrict__ split_keys,  // [M, num_splits, 512]
+    const int32_t*  __restrict__ split_blks,  // [M, num_splits, 512]
+    const int32_t*  __restrict__ past_lens,
+    int32_t*        __restrict__ out_topk,    // [M, 512]
+    int W,
+    int num_splits,
+    const TreeVerifyState* __restrict__ tree
+) {
+    const int gt  = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int bi  = gt / W;
+    const int t   = gt - bi * W;
+    const int past = past_lens[bi];
+    const bool is_tree = (tree != nullptr && tree->active != 0 && bi == 0);
+    const int num_blks = is_tree ? (past >> 2) : ((past + t + 1) >> 2);
+    const int end_b = min(num_blks, DECODE_IDX_OUT_COLS);
+    if (end_b <= IDX_RADIX_SPLIT_THRESHOLD) return;
+
+    __shared__ __align__(16) uint16_t s_keys[8192]; // 16 KB (supports up to 16 splits x 512)
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_hi_thresh;
+    __shared__ uint32_t s_rem1;
+    __shared__ uint32_t s_thresh16;
+    __shared__ uint32_t s_rem_eq;
+    __shared__ uint32_t s_gt_cnt;
+    __shared__ uint32_t s_out_cnt;
+    __shared__ uint32_t s_eq_done;
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_woff[8];
+
+    const int n_cand = num_splits * 512; // multiple of 512 (<= 8192)
+    const int n_vec  = n_cand >> 3;
+    const uint16_t* src_k = split_keys + static_cast<int64_t>(gt) * n_cand;
+    const int32_t*  src_b = split_blks + static_cast<int64_t>(gt) * n_cand;
+    int32_t*        dst   = out_topk   + static_cast<int64_t>(gt) * 512;
+
+    // Pass 1: Load split_keys once into SMEM + High byte histogram
+    s_hist[tid] = 0u;
+    __syncthreads();
+    for (int vi = tid; vi < n_vec; vi += 256) {
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(src_k) + vi);
+        reinterpret_cast<uint4*>(s_keys)[vi] = v;
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) atomicAdd(&s_hist[p[k] >> 8], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u, ht = 0u;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = s_hist[b];
+            if (acc + c >= 512u) { ht = static_cast<uint32_t>(b); break; }
+            acc += c;
+        }
+        s_hi_thresh = ht;
+        s_rem1      = 512u - acc;
+    }
+    __syncthreads();
+
+    // Pass 2: Low byte histogram (100% from SMEM, zero global re-reads!)
+    const uint32_t hi_t = s_hi_thresh;
+    s_hist[tid] = 0u;
+    __syncthreads();
+    for (int vi = tid; vi < n_vec; vi += 256) {
+        uint4 v = reinterpret_cast<const uint4*>(s_keys)[vi];
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if ((static_cast<uint32_t>(p[k]) >> 8) == hi_t) atomicAdd(&s_hist[p[k] & 0xFFu], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t rem1 = s_rem1, acc = 0u, lt = 0u;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c = s_hist[b];
+            if (acc + c >= rem1) { lt = static_cast<uint32_t>(b); break; }
+            acc += c;
+        }
+        uint32_t rem_eq = rem1 - acc;
+        s_thresh16 = (hi_t << 8) | lt;
+        s_rem_eq   = rem_eq;
+        s_gt_cnt   = 512u - rem_eq;
+        s_out_cnt  = 0u;
+        s_eq_done  = 0u;
+    }
+    __syncthreads();
+
+    const uint16_t thresh16 = static_cast<uint16_t>(s_thresh16);
+    const uint32_t gt_cnt   = s_gt_cnt;
+    const uint32_t rem_eq   = s_rem_eq;
+
+    // Pass 3a: Strictly greater keys (scatter winning block IDs from split_blks)
+    if (gt_cnt > 0u) {
+        for (int vi = tid; vi < n_vec; vi += 256) {
+            uint4 v = reinterpret_cast<const uint4*>(s_keys)[vi];
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+            int b0 = vi << 3;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (p[k] > thresh16) {
+                    uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                    if (pos < gt_cnt) dst[pos] = __ldg(src_b + b0 + k);
+                }
+            }
+        }
+    }
+
+    // Pass 3b: Deterministic tie-breaking for threshold-equal keys
+    if (rem_eq > 0u) {
+        const int wid  = tid >> 5;
+        const int lane = tid & 31;
+        __syncthreads();
+        for (int i0 = 0; i0 < n_cand; i0 += 256) {
+            uint32_t base_done = s_eq_done;
+            if (base_done >= rem_eq) break;
+            int idx = i0 + tid;
+            bool is_eq = (s_keys[idx] == thresh16);
+            uint32_t mask = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) s_wcnt[wid] = __popc(mask);
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    uint32_t c = s_wcnt[w];
+                    s_woff[w] = acc;
+                    acc += c;
+                }
+                s_eq_done = base_done + acc;
+            }
+            __syncthreads();
+            if (is_eq) {
+                uint32_t rank = base_done + s_woff[wid] + __popc(mask & ((1u << lane) - 1u));
+                if (rank < rem_eq) dst[gt_cnt + rank] = __ldg(src_b + idx);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4)
 idx_radix_topk512_batched_u16_k(
     const uint16_t* __restrict__ Logits, // [M, DECODE_IDX_OUT_COLS]
@@ -3194,20 +3708,49 @@ void qsa_indexer_batched_paged_sm89(
         );
         static const bool no_idx_fp8 =
             (std::getenv("MAGNON_NO_IDX_FP8") != nullptr && std::atoi(std::getenv("MAGNON_NO_IDX_FP8")) != 0);
+        static const bool no_idx_shared_k =
+            (std::getenv("MAGNON_NO_IDX_SHARED_K") != nullptr && std::atoi(std::getenv("MAGNON_NO_IDX_SHARED_K")) != 0);
         if (!no_idx_fp8 && pf_ws && pf_ws->k_s8 && pf_ws->v_fp8_t4 && comp_k_fp8 && comp_k_s && M <= 256) {
             uint8_t*  q_fp8      = pf_ws->v_fp8_t4;
             uint16_t* logits_u16 = reinterpret_cast<uint16_t*>(pf_ws->k_s8);
             idx_quant_q_fp8_batched_k<<<M, 128, 0, stream>>>(idx_q_ready, q_fp8, M);
-            int ctas_per_row = std::max(1, std::min(32, 256 / M));
-            dim3 gm(ctas_per_row, M);
-            idx_mqa_decode_fp8_u16_k<<<gm, 128, 0, stream>>>(
-                q_fp8, comp_k_fp8, comp_k_s,
-                kv_page_table, max_pages_per_req, d_req_slots, d_past_lens,
-                logits_u16, W, tree_state
-            );
-            idx_radix_topk512_batched_u16_k<<<M, 256, 0, stream>>>(
-                logits_u16, d_past_lens, out_topk, W, tree_state
-            );
+            if (!no_idx_shared_k && W >= 2 && W <= 8) {
+                int ctas_per_req = std::max(1, std::min(256, 256 / B));
+                dim3 gm(ctas_per_req, B);
+                idx_mqa_decode_fp8_shared_k_u16_k<<<gm, 128, 0, stream>>>(
+                    q_fp8, comp_k_fp8, comp_k_s,
+                    kv_page_table, max_pages_per_req, d_req_slots, d_past_lens,
+                    logits_u16, W, tree_state
+                );
+            } else {
+                int ctas_per_row = std::max(1, std::min(32, 256 / M));
+                dim3 gm(ctas_per_row, M);
+                idx_mqa_decode_fp8_u16_k<<<gm, 128, 0, stream>>>(
+                    q_fp8, comp_k_fp8, comp_k_s,
+                    kv_page_table, max_pages_per_req, d_req_slots, d_past_lens,
+                    logits_u16, W, tree_state
+                );
+            }
+            if (!no_idx_shared_k && M <= 32) {
+                int num_splits = (M <= 8) ? 16 : ((M <= 16) ? 8 : 4);
+                // Alias temporary split buffers inside pf_ws->v_fp8_t4 (128 MiB):
+                //   q_fp8      : [0 .. 16 KiB)
+                //   split_keys : [256 KiB .. 384 KiB)  (<= 32*4*512*2B = 128 KiB)
+                //   split_blks : [512 KiB .. 768 KiB)  (<= 32*4*512*4B = 256 KiB)
+                uint16_t* split_keys = reinterpret_cast<uint16_t*>(pf_ws->v_fp8_t4 + 262144);
+                int32_t*  split_blks = reinterpret_cast<int32_t*>(pf_ws->v_fp8_t4 + 524288);
+                dim3 gs(num_splits, M);
+                idx_radix_split_topk512_u16_k<<<gs, 256, 0, stream>>>(
+                    logits_u16, d_past_lens, split_keys, split_blks, out_topk, W, num_splits, tree_state
+                );
+                idx_radix_merge_topk512_u16_k<<<M, 256, 0, stream>>>(
+                    split_keys, split_blks, d_past_lens, out_topk, W, num_splits, tree_state
+                );
+            } else {
+                idx_radix_topk512_batched_u16_k<<<M, 256, 0, stream>>>(
+                    logits_u16, d_past_lens, out_topk, W, tree_state
+                );
+            }
             return;
         }
         qsa_indexer_topk512_paged_k<true><<<M, 128, 0, stream>>>(
@@ -3296,6 +3839,55 @@ void qsa_attn_prefill_paged_sm89(
     }
 
     int max_len = std::min(past_len + T, IDX_BUDGET);
+
+    // Fast SM89 Tensor Core 1-Token-Per-CTA path for ALL Sparse (>2048) Prefills
+    // when v24 is not used (including ALL >256K..1M long-context prefills and T < 64)!
+    static const bool no_sparse_tc =
+        (std::getenv("MAGNON_NO_QSA_SPARSE_TC") != nullptr && std::atoi(std::getenv("MAGNON_NO_QSA_SPARSE_TC")) != 0);
+    if (!no_sparse_tc) {
+        int num_splits = 1;
+        if (sk.partial_o && T <= 256 && max_len >= 128) {
+            int max_by_slots = std::max(1, QsaSplitKScratch::MAX_WORK_SLOTS / T);
+            int max_by_len   = std::max(1, max_len / 64);
+            int target_sp    = std::max(1, (512 + (T * 2) - 1) / (T * 2));
+            num_splits = std::min({QsaSplitKScratch::MAX_SPLITS, max_by_slots, max_by_len, target_sp});
+        }
+        if (num_splits <= 1) {
+            dim3 grid(T, 2, 1);
+            if (is_bf16_kv) {
+                qsa_decode_tc_sparse_1tok_k<false, false, false><<<grid, 64, 0, stream>>>(
+                    q, gate, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr,
+                    page_table_row, 0, nullptr, nullptr, topk_blocks, out,
+                    nullptr, nullptr, nullptr, past_len, 1, 1, nullptr
+                );
+            } else {
+                qsa_decode_tc_sparse_1tok_k<false, true, false><<<grid, 64, 0, stream>>>(
+                    q, gate, nullptr, nullptr, k_fp4, k_sf, v_fp4, v_sf,
+                    page_table_row, 0, nullptr, nullptr, topk_blocks, out,
+                    nullptr, nullptr, nullptr, past_len, 1, 1, nullptr
+                );
+            }
+        } else {
+            dim3 grid(T, 2, num_splits);
+            if (is_bf16_kv) {
+                qsa_decode_tc_sparse_1tok_k<false, false, true><<<grid, 64, 0, stream>>>(
+                    q, gate, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr,
+                    page_table_row, 0, nullptr, nullptr, topk_blocks, out,
+                    sk.partial_o, sk.partial_m, sk.partial_l, past_len, 1, num_splits, nullptr
+                );
+            } else {
+                qsa_decode_tc_sparse_1tok_k<false, true, true><<<grid, 64, 0, stream>>>(
+                    q, gate, nullptr, nullptr, k_fp4, k_sf, v_fp4, v_sf,
+                    page_table_row, 0, nullptr, nullptr, topk_blocks, out,
+                    sk.partial_o, sk.partial_m, sk.partial_l, past_len, 1, num_splits, nullptr
+                );
+            }
+            dim3 rg(T, 16);
+            qsa_splitk_reduce_k<<<rg, 256, 0, stream>>>(sk.partial_o, sk.partial_m, sk.partial_l, gate, out, num_splits);
+        }
+        return;
+    }
+
     int num_splits = 1;
     if (sk.partial_o && T <= 64 && max_len >= 128) {
         num_splits = std::min(QsaSplitKScratch::MAX_SPLITS, std::max(1, QsaSplitKScratch::MAX_WORK_SLOTS / T));

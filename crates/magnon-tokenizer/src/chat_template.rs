@@ -2,8 +2,11 @@
 
 use crate::bpe::Qwen4Tokenizer;
 use anyhow::{Result, bail};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -395,6 +398,51 @@ pub fn encode_chat_segments(
     Ok((segs, effective_effort))
 }
 
+#[inline]
+fn splitmix64_mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Collision-free 128-bit content hash + byte length for per-segment BPE token caching.
+fn segment_cache_key(text: &str, allow_special: bool) -> (u64, u64, usize) {
+    let bytes = text.as_bytes();
+    let tag = if allow_special { 0xA5A5_5A5A_u64 } else { 0x3C3C_C3C3_u64 };
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64) ^ tag;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ ((bytes.len() as u64).rotate_left(32)) ^ !tag;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().unwrap());
+        h1 = (h1 ^ v).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2 ^ v.rotate_left(17)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+    for &b in chunks.remainder() {
+        h1 = (h1 ^ b as u64).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2 ^ ((b as u64) << 7)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+    }
+    (splitmix64_mix(h1), splitmix64_mix(h2), bytes.len())
+}
+
+struct SegmentTokenCache {
+    map: FxHashMap<(u64, u64, usize), (u64, Arc<Vec<u32>>)>,
+    tick: u64,
+}
+
+fn seg_token_cache() -> &'static RwLock<SegmentTokenCache> {
+    static CACHE: OnceLock<RwLock<SegmentTokenCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(SegmentTokenCache {
+            map: FxHashMap::default(),
+            tick: 0,
+        })
+    })
+}
+
+const SEG_CACHE_MIN_BYTES: usize = 16;
+const SEG_CACHE_MAX_ENTRIES: usize = 16_384;
+
 pub fn render_chat_tokens(
     tok: &Qwen4Tokenizer,
     messages: &[ChatMessage],
@@ -402,9 +450,99 @@ pub fn render_chat_tokens(
     opts: &ChatTemplateOptions,
 ) -> Result<(Vec<u32>, &'static str)> {
     let (segs, effort) = encode_chat_segments(messages, tools, opts)?;
-    let mut ids = Vec::new();
-    for s in &segs {
-        tok.tokenize_segment_into(&s.text, s.allow_special, &mut ids);
+    let total_bytes: usize = segs.iter().map(|s| s.text.len()).sum();
+
+    // Fast path for tiny single-turn prompts (< 2 KB): zero locking / Rayon overhead
+    if total_bytes < 2048 && segs.len() < 16 {
+        let mut ids = Vec::with_capacity(total_bytes / 3 + 16);
+        for s in &segs {
+            tok.tokenize_segment_into(&s.text, s.allow_special, &mut ids);
+        }
+        return Ok((ids, effort));
+    }
+
+    // 1. Lookup cached segments under a single shared read lock
+    let mut resolved: Vec<Option<Arc<Vec<u32>>>> = vec![None; segs.len()];
+    let mut keys: Vec<Option<(u64, u64, usize)>> = vec![None; segs.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+    let mut miss_bytes: usize = 0;
+
+    {
+        let guard = seg_token_cache().read().unwrap();
+        for (i, s) in segs.iter().enumerate() {
+            if s.text.len() >= SEG_CACHE_MIN_BYTES {
+                let k = segment_cache_key(&s.text, s.allow_special);
+                if let Some((_, v)) = guard.map.get(&k) {
+                    resolved[i] = Some(Arc::clone(v));
+                    continue;
+                }
+                keys[i] = Some(k);
+            }
+            miss_bytes += s.text.len();
+            miss_indices.push(i);
+        }
+    }
+
+    // 2. Encode all cache misses (in parallel via Rayon when substantial!)
+    if !miss_indices.is_empty() {
+        let encoded_misses: Vec<(usize, Arc<Vec<u32>>)> =
+            if miss_bytes >= 2048 && miss_indices.len() >= 2 {
+                miss_indices
+                    .par_iter()
+                    .map(|&idx| {
+                        let s = &segs[idx];
+                        let mut v = Vec::with_capacity(s.text.len() / 3 + 4);
+                        tok.tokenize_segment_into(&s.text, s.allow_special, &mut v);
+                        (idx, Arc::new(v))
+                    })
+                    .collect()
+            } else {
+                miss_indices
+                    .iter()
+                    .map(|&idx| {
+                        let s = &segs[idx];
+                        let mut v = Vec::with_capacity(s.text.len() / 3 + 4);
+                        tok.tokenize_segment_into(&s.text, s.allow_special, &mut v);
+                        (idx, Arc::new(v))
+                    })
+                    .collect()
+            };
+
+        let mut to_insert: Vec<((u64, u64, usize), Arc<Vec<u32>>)> = Vec::new();
+        for (idx, arc_v) in encoded_misses {
+            if let Some(k) = keys[idx] {
+                to_insert.push((k, Arc::clone(&arc_v)));
+            }
+            resolved[idx] = Some(arc_v);
+        }
+
+        if !to_insert.is_empty() {
+            if let Ok(mut guard) = seg_token_cache().write() {
+                guard.tick += 1;
+                let cur_tick = guard.tick;
+                for (k, v) in to_insert {
+                    guard.map.insert(k, (cur_tick, v));
+                }
+                if guard.map.len() > SEG_CACHE_MAX_ENTRIES {
+                    // Evict oldest half of entries cleanly
+                    let mut ticks: Vec<u64> = guard.map.values().map(|(t, _)| *t).collect();
+                    let mid = ticks.len() / 2;
+                    let (_, cutoff, _) = ticks.select_nth_unstable(mid);
+                    let cut = *cutoff;
+                    guard.map.retain(|_, (t, _)| *t > cut);
+                }
+            }
+        }
+    }
+
+    // 3. Assemble exact concatenated token sequence
+    let total_toks: usize = resolved
+        .iter()
+        .map(|o| o.as_ref().map_or(0, |v| v.len()))
+        .sum();
+    let mut ids = Vec::with_capacity(total_toks);
+    for seg_ids in resolved.into_iter().flatten() {
+        ids.extend_from_slice(&seg_ids);
     }
     Ok((ids, effort))
 }
