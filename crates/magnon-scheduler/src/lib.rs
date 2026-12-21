@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 pub const KV_PAGE_SIZE: usize = 4;
+pub const MAX_MODEL_LEN: usize = 1_048_576;
 pub const QWEN4_EOS_IM_END: u32 = 248044;
 pub const QWEN4_EOS_ENDOFTEXT: u32 = 248046;
 
@@ -717,6 +718,11 @@ pub struct SchedulerHandle {
 }
 
 impl SchedulerHandle {
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        !self.cmd_tx.is_closed()
+    }
+
     pub fn spawn(mut engine: EngineHandle, cfg: MagnonEngineConfig) -> Result<Self> {
         let stats = engine.get_stats()?;
         let max_kv_tokens = stats.max_kv_tokens;
@@ -869,7 +875,11 @@ impl PoolAllocator {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            out.push(self.free_l2_pages.pop().unwrap());
+            let Some(p) = self.free_l2_pages.pop() else {
+                self.free_l2_pages.extend(out);
+                return None;
+            };
+            out.push(p);
         }
         Some(out)
     }
@@ -964,7 +974,11 @@ impl PoolAllocator {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            out.push(self.free_pages.pop().unwrap());
+            let Some(p) = self.free_pages.pop() else {
+                self.free_pages.extend(out);
+                return None;
+            };
+            out.push(p);
         }
         Some(out)
     }
@@ -1208,6 +1222,8 @@ fn run_scheduler_loop(
     chunk_size: usize,
 ) {
     let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots);
+    // Hard per-request context cap matching GPU page table capacity (<= 1,048,576 tokens)
+    let max_model_len: usize = (max_kv_pages * KV_PAGE_SIZE).min(MAX_MODEL_LEN);
     // In-scheduler ViT embedding LRU cache: image_hash -> (last_use_tick, num_merged_tokens, embeds_bf16)
     let mut vit_cache: FxHashMap<u64, (u64, usize, Vec<u16>)> = FxHashMap::default();
     let mut vit_cache_tick: u64 = 0;
@@ -1301,7 +1317,11 @@ fn run_scheduler_loop(
                 pools.free_req_slots.push(req_slot);
                 break;
             };
-            let (req, tx) = waiting.pop_front().unwrap();
+            let Some((mut req, tx)) = waiting.pop_front() else {
+                pools.free_req_slots.push(req_slot);
+                pools.free_mamba_slots.push(mamba_slot);
+                break;
+            };
             if req.prompt_tokens.is_empty() || req.max_tokens == 0 {
                 pools.free_req_slots.push(req_slot);
                 pools.free_mamba_slots.push(mamba_slot);
@@ -1312,6 +1332,26 @@ fn run_scheduler_loop(
                     completion_tokens: 0,
                 });
                 continue;
+            }
+            if req.prompt_tokens.len() >= max_model_len {
+                warn!(
+                    "Rejecting oversized prompt for req {}: {} >= max_model_len {}",
+                    req.req_id,
+                    req.prompt_tokens.len(),
+                    max_model_len
+                );
+                pools.free_req_slots.push(req_slot);
+                pools.free_mamba_slots.push(mamba_slot);
+                let _ = tx.send(StreamEvent::Error(format!(
+                    "Prompt length ({} tokens) exceeds maximum supported context length ({} tokens)",
+                    req.prompt_tokens.len(),
+                    max_model_len
+                )));
+                continue;
+            }
+            let max_allowed_gen = max_model_len.saturating_sub(req.prompt_tokens.len());
+            if req.max_tokens > max_allowed_gen {
+                req.max_tokens = max_allowed_gen;
             }
 
             let is_multimodal = !req.vision_images.is_empty();
@@ -1343,12 +1383,24 @@ fn run_scheduler_loop(
             let shared_cnt = shared_pages.len();
             let need_priv_pages = total_prompt_pages.saturating_sub(shared_cnt) + 2; // +2 decode headroom
             let Some(priv_pages) = pools.alloc_pages(need_priv_pages, engine, &metrics) else {
-                // Not enough KV pages yet -> push back and wait for running requests to finish!
+                // If no other requests are running and we still cannot fit after full eviction, reject
+                // this single request cleanly instead of spinning at 100% CPU forever!
                 if radix_node != 0 {
                     pools.radix.dec_ref(radix_node);
                 }
                 pools.free_req_slots.push(req_slot);
                 pools.free_mamba_slots.push(mamba_slot);
+                if running.is_empty() {
+                    error!(
+                        "Insufficient KV cache for solo req {} (need {} pages, max_kv_pages={})",
+                        req.req_id, need_priv_pages, max_kv_pages
+                    );
+                    let _ = tx.send(StreamEvent::Error(format!(
+                        "Insufficient GPU KV cache capacity for prompt ({} tokens)",
+                        req.prompt_tokens.len()
+                    )));
+                    continue;
+                }
                 waiting.push_front((req, tx));
                 break;
             };
@@ -1845,13 +1897,27 @@ fn run_scheduler_loop(
                 aborted_indices.push((idx, FinishReason::Aborted));
                 continue;
             }
+            if ar.seq_len + 8 > max_model_len {
+                warn!(
+                    "Request {} reached max_model_len ({}), finishing cleanly",
+                    ar.req.req_id, max_model_len
+                );
+                aborted_indices.push((idx, FinishReason::Length));
+                continue;
+            }
             let need_pages = (ar.seq_len + 8 + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
             if ar.kv_pages.len() < need_pages {
-                let extra = need_pages - ar.kv_pages.len() + 4; // grow in 16-token chunks
-                if let Some(more) = pools.alloc_pages(extra, engine, &metrics) {
-                    ar.kv_pages.extend(more);
+                let max_req_pages = max_model_len / KV_PAGE_SIZE;
+                let extra = (need_pages - ar.kv_pages.len() + 4)
+                    .min(max_req_pages.saturating_sub(ar.kv_pages.len()));
+                if extra > 0 {
+                    if let Some(more) = pools.alloc_pages(extra, engine, &metrics) {
+                        ar.kv_pages.extend(more);
+                    } else {
+                        warn!("KV cache full, finishing request {} early", ar.req.req_id);
+                        aborted_indices.push((idx, FinishReason::Length));
+                    }
                 } else {
-                    warn!("KV cache full, finishing request {} early", ar.req.req_id);
                     aborted_indices.push((idx, FinishReason::Length));
                 }
             }

@@ -225,6 +225,29 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // Structured panic hook: logs full thread, location, message & backtrace cleanly to magnon.log
+    std::panic::set_hook(Box::new(|info| {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_owned();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "<non-string panic payload>"
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            "PANIC on thread '{thread_name}' at {loc}: {msg}\nbacktrace:\n{bt}"
+        );
+    }));
+
     let cli = Cli::parse();
     match cli.cmd {
         Commands::CheckEnv { device_id } => {
