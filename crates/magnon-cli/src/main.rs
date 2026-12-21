@@ -905,11 +905,17 @@ async fn main() -> Result<()> {
                 cfg.enable_vision,
                 cfg.host_hicache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
+            let default_sampling = magnon_server::DefaultSampling::from_model_dir(&model_dir);
+            info!(
+                "Default sampling (generation_config.json): temperature={}, top_p={}, top_k={}",
+                default_sampling.temperature, default_sampling.top_p, default_sampling.top_k
+            );
             let scheduler = magnon_scheduler::SchedulerHandle::spawn(engine, cfg)?;
             let state = std::sync::Arc::new(magnon_server::ServerState {
                 served_model_name,
                 tokenizer: tok,
                 scheduler,
+                default_sampling,
                 ready: std::sync::atomic::AtomicBool::new(true),
             });
             magnon_server::serve_http(&host, port, state).await?;
