@@ -105,6 +105,13 @@ pub struct ParsedToolCall {
 
 /// Non-streaming Qwen4 tool-call extractor (`<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`).
 pub fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
+    parse_qwen4_tool_calls_with_schemas(text, None)
+}
+
+pub fn parse_qwen4_tool_calls_with_schemas(
+    text: &str,
+    tools: Option<&[Value]>,
+) -> (String, Vec<ParsedToolCall>) {
     let mut normal = String::new();
     let mut calls = Vec::new();
     let mut cursor = 0usize;
@@ -119,7 +126,7 @@ pub fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
             return (normal, calls);
         };
         let block = &text[after_open..after_open + rel_close];
-        if let Some(call) = parse_single_tool_block(block, call_idx) {
+        if let Some(call) = parse_single_tool_block(block, call_idx, tools) {
             calls.push(call);
             call_idx += 1;
         } else {
@@ -131,7 +138,132 @@ pub fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
     (normal, calls)
 }
 
-fn parse_single_tool_block(block: &str, idx: usize) -> Option<ParsedToolCall> {
+#[derive(Debug, Clone, Default)]
+pub struct StreamToolDelta {
+    pub normal_text: String,
+    pub tool_calls: Vec<ParsedToolCall>,
+}
+
+/// Incremental streaming Qwen4 tool-call splitter:
+/// - Streams normal text immediately without delay (only holding partial `<tool_call>` prefix).
+/// - Buffers `<tool_call>...</tool_call>` blocks and emits structured `ParsedToolCall`s upon `</tool_call>`.
+pub struct Qwen4StreamToolParser {
+    enabled: bool,
+    in_tool: bool,
+    buffer: String,
+    call_idx: usize,
+    tools: Vec<Value>,
+}
+
+impl Qwen4StreamToolParser {
+    pub fn new(enabled: bool, tools: Option<&[Value]>) -> Self {
+        Self {
+            enabled,
+            in_tool: false,
+            buffer: String::new(),
+            call_idx: 0,
+            tools: tools.map(|t| t.to_vec()).unwrap_or_default(),
+        }
+    }
+
+    pub fn push(&mut self, new_text: &str) -> StreamToolDelta {
+        if !self.enabled {
+            return StreamToolDelta {
+                normal_text: new_text.to_owned(),
+                tool_calls: Vec::new(),
+            };
+        }
+        let mut cur = std::mem::take(&mut self.buffer);
+        cur.push_str(new_text);
+        let mut out = StreamToolDelta::default();
+        let tools_opt = if self.tools.is_empty() {
+            None
+        } else {
+            Some(self.tools.as_slice())
+        };
+
+        loop {
+            if !self.in_tool {
+                if let Some(pos) = cur.find(TOOL_OPEN) {
+                    out.normal_text.push_str(&cur[..pos]);
+                    cur = cur[pos + TOOL_OPEN.len()..].to_owned();
+                    self.in_tool = true;
+                    continue;
+                }
+                let hold = Qwen4ReasoningParser::partial_suffix_len(&cur, TOOL_OPEN);
+                let split = cur.len() - hold;
+                out.normal_text.push_str(&cur[..split]);
+                self.buffer = cur[split..].to_owned();
+                break;
+            } else {
+                if let Some(pos) = cur.find(TOOL_CLOSE) {
+                    let block = &cur[..pos];
+                    if let Some(call) = parse_single_tool_block(block, self.call_idx, tools_opt) {
+                        out.tool_calls.push(call);
+                        self.call_idx += 1;
+                    } else {
+                        out.normal_text.push_str(TOOL_OPEN);
+                        out.normal_text.push_str(block);
+                        out.normal_text.push_str(TOOL_CLOSE);
+                    }
+                    cur = cur[pos + TOOL_CLOSE.len()..].to_owned();
+                    self.in_tool = false;
+                    continue;
+                }
+                self.buffer = cur;
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> StreamToolDelta {
+        let rem = std::mem::take(&mut self.buffer);
+        if rem.is_empty() {
+            return StreamToolDelta::default();
+        }
+        if self.in_tool {
+            self.in_tool = false;
+            // Incomplete `<tool_call>` (e.g. hit max_output_tokens) -> return as raw text
+            StreamToolDelta {
+                normal_text: format!("{TOOL_OPEN}{rem}"),
+                tool_calls: Vec::new(),
+            }
+        } else {
+            StreamToolDelta {
+                normal_text: rem,
+                tool_calls: Vec::new(),
+            }
+        }
+    }
+}
+
+fn param_is_string_schema(tools: Option<&[Value]>, fn_name: &str, param_key: &str) -> bool {
+    let Some(list) = tools else {
+        return false;
+    };
+    for t in list {
+        let fn_obj = t.get("function").unwrap_or(t);
+        if fn_obj.get("name").and_then(Value::as_str) == Some(fn_name) {
+            if let Some(pt) = fn_obj
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|props| props.get(param_key))
+                .and_then(|prop| prop.get("type"))
+                .and_then(Value::as_str)
+            {
+                return pt == "string";
+            }
+        }
+    }
+    false
+}
+
+fn parse_single_tool_block(
+    block: &str,
+    idx: usize,
+    tools: Option<&[Value]>,
+) -> Option<ParsedToolCall> {
     let trimmed = block.trim();
     let rest = trimmed.strip_prefix("<function=")?;
     let gt = rest.find('>')?;
@@ -166,8 +298,12 @@ fn parse_single_tool_block(block: &str, idx: usize) -> Option<ParsedToolCall> {
             val_end -= 1;
         }
         let raw_val = &body[val_start..val_end];
-        let json_val = serde_json::from_str::<Value>(raw_val)
-            .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+        let json_val = if param_is_string_schema(tools, &name, &key) {
+            Value::String(raw_val.to_owned())
+        } else {
+            serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+        };
         args.insert(key, json_val);
         pos = val_start + rel_end + "</parameter>".len();
     }

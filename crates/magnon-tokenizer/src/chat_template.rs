@@ -187,7 +187,11 @@ fn normalize_tools(tools: Option<&[Value]>) -> Vec<Value> {
             } else if let Some(f) = obj.get("function") {
                 Some(serde_json::json!({"type": "function", "function": f}))
             } else {
-                Some(serde_json::json!({"type": "function", "function": t}))
+                // Flat OpenAI Responses API function tool: {"type":"function","name":...,"description":...,"parameters":...}
+                let mut fn_obj = obj.clone();
+                fn_obj.remove("type");
+                fn_obj.remove("strict");
+                Some(serde_json::json!({"type": "function", "function": Value::Object(fn_obj)}))
             }
         })
         .collect()
