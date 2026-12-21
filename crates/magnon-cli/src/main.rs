@@ -64,7 +64,7 @@ fn load_weights(
 }
 
 #[derive(Parser)]
-#[command(name = "magnon", version, about = "Ultra-fast native Rust+C++/CUDA/PTX inference engine for Qwen4-35B-A3B-NVFP4 + DFlash2")]
+#[command(name = "magnon", version, about = "Native Rust + C++20/CUDA/PTX LLM & VLM inference engine")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
