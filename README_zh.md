@@ -143,7 +143,7 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
   --host 0.0.0.0 --port 30000
 ```
 
-完整兼容 `/v1/chat/completions`（流式 SSE、工具调用、`reasoning_content`、`logprobs`/`top_logprobs`、base64/URL 图片多模态）、`/v1/completions`、`/v1/responses`、`/generate`、`/v1/models`、`/flush_cache`、`/health`、`/metrics`。
+完整兼容 `/v1/chat/completions`（流式 SSE、工具调用、`reasoning_content`、`logprobs`/`top_logprobs`、base64/URL 图片多模态）、`/v1/completions`、`/v1/responses`（完整 OpenAI Responses SSE 生命周期、`reasoning_summary`、`encrypted_content`、`function_call`/`custom_tool_call`）、`/v1/messages` 与 `/v1/messages/count_tokens`（完整 Anthropic Messages API：流式 SSE、`thinking`、`tool_use`/`tool_result`、base64/URL 图片、`stop_sequences`、`cache_read_input_tokens`）、`/generate`、`/v1/models`、`/server_info`、`/v1/loads`、`/flush_cache`、`/health`、`/metrics`。
 
 > **运行时与显存/HiCache 开关（默认全开以获得最优速度、`2.45M` L1 + `2.31M` L2 KV 与原始 BF16 精度）**：
 > `MAGNON_VRAM_RESERVE_MB`（默认 `700`）、`MAGNON_GRAPH_HEADROOM_MB`（默认 `180`）、`MAGNON_HICACHE_HOST_GB` / `--hicache-host-gb`（默认自动最高 `16 GiB`，`0` 关闭 L2 HiCache）、`MAGNON_KEEP_BF16_DENSE=1`、`MAGNON_W8A16_DENSE=0|1|2`（默认 `2`，仅 `M<=8`）、`MAGNON_FP8_PREFILL=0|2|3|4`（默认 `4`，全精度 `FAST_ACCUM=0` FP32 累加）、`MAGNON_NO_DF11=1`、`MAGNON_NO_W4_LMHEAD=1`、`MAGNON_NO_CUDA_GRAPH=1`、`MAGNON_NO_BUCKET_GRAPH=1`、`MAGNON_NO_WARMUP_GRAPHS=1`、`MAGNON_NO_TREE_VERIFY=1`、`MAGNON_NO_RAGGED_PREFILL=1`。

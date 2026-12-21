@@ -38,7 +38,8 @@ impl FinishReason {
 
 #[derive(Debug, Clone)]
 pub struct VisionImageInput {
-    pub patches_bf16: Vec<u16>,
+    pub image_hash: u64,
+    pub patches_bf16: Arc<Vec<u16>>,
     pub num_patches: usize,
     pub grid_t: usize,
     pub grid_h: usize,
@@ -49,6 +50,9 @@ pub struct VisionImageInput {
 pub struct GenerationRequest {
     pub req_id: String,
     pub prompt_tokens: Vec<u32>,
+    /// Optional collision-free Radix keys (used for multimodal sequences where IMAGE_PAD tokens
+    /// carry image-hash-derived synthetic keys while `prompt_tokens` retains real token IDs).
+    pub radix_keys: Option<Vec<u32>>,
     pub positions_3d: Option<Vec<i32>>,
     pub vision_images: Vec<VisionImageInput>,
     pub max_tokens: usize,
@@ -1204,6 +1208,10 @@ fn run_scheduler_loop(
     chunk_size: usize,
 ) {
     let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots);
+    // In-scheduler ViT embedding LRU cache: image_hash -> (last_use_tick, num_merged_tokens, embeds_bf16)
+    let mut vit_cache: FxHashMap<u64, (u64, usize, Vec<u16>)> = FxHashMap::default();
+    let mut vit_cache_tick: u64 = 0;
+    const MAX_VIT_CACHE_ENTRIES: usize = 32;
     let mut waiting: VecDeque<(GenerationRequest, mpsc::UnboundedSender<StreamEvent>)> =
         VecDeque::new();
     let mut running: Vec<ActiveRequest> = Vec::new();
@@ -1307,10 +1315,13 @@ fn run_scheduler_loop(
             }
 
             let is_multimodal = !req.vision_images.is_empty();
-            let (matched_toks, radix_node, needs_l2_restore) = if !is_multimodal {
-                pools.radix.match_prefix_and_lock(&req.prompt_tokens)
-            } else {
-                (0, 0, false)
+            let (matched_toks, radix_node, needs_l2_restore) = {
+                let rkeys = req.radix_keys.as_deref().unwrap_or(&req.prompt_tokens);
+                if !is_multimodal || req.radix_keys.is_some() {
+                    pools.radix.match_prefix_and_lock(rkeys)
+                } else {
+                    (0, 0, false)
+                }
             };
 
             if needs_l2_restore && radix_node != 0 {
@@ -1365,13 +1376,35 @@ fn run_scheduler_loop(
                 continue;
             }
 
-            // Encode vision images (if multimodal)
+            // Encode only uncached vision images (using ViT LRU cache + skipping images fully inside matched Radix prefix!)
             let mut vis_embeds_all: Option<Vec<u16>> = None;
             let mut num_vis_toks = 0usize;
+            let mut initial_vis_consumed = 0usize;
             if is_multimodal {
+                let cached_vis_toks = req.prompt_tokens[..matched_toks]
+                    .iter()
+                    .filter(|&&t| t == 248056)
+                    .count();
                 let mut combined = Vec::new();
                 let mut ok = true;
+                let mut img_vis_cursor = 0usize;
+                let mut skipped_vis_toks = 0usize;
                 for img in &req.vision_images {
+                    let img_ntok = img.grid_t * (img.grid_h / 2) * (img.grid_w / 2);
+                    if img_vis_cursor + img_ntok <= cached_vis_toks {
+                        // Entire image is already in matched Radix KV prefix -> 0 ms ViT!
+                        img_vis_cursor += img_ntok;
+                        skipped_vis_toks += img_ntok;
+                        continue;
+                    }
+                    vit_cache_tick += 1;
+                    if let Some((last_t, ntok, emb)) = vit_cache.get_mut(&img.image_hash) {
+                        *last_t = vit_cache_tick;
+                        combined.extend_from_slice(emb);
+                        num_vis_toks += *ntok;
+                        img_vis_cursor += *ntok;
+                        continue;
+                    }
                     match engine.encode_vision(
                         &img.patches_bf16,
                         img.num_patches,
@@ -1380,8 +1413,17 @@ fn run_scheduler_loop(
                         img.grid_w,
                     ) {
                         Ok((emb, ntok)) => {
+                            if vit_cache.len() >= MAX_VIT_CACHE_ENTRIES {
+                                if let Some((&old_k, _)) =
+                                    vit_cache.iter().min_by_key(|(_, (t, _, _))| *t)
+                                {
+                                    vit_cache.remove(&old_k);
+                                }
+                            }
                             combined.extend_from_slice(&emb);
+                            vit_cache.insert(img.image_hash, (vit_cache_tick, ntok, emb));
                             num_vis_toks += ntok;
+                            img_vis_cursor += ntok;
                         }
                         Err(e) => {
                             let _ = tx.send(StreamEvent::Error(format!("Vision encode failed: {e}")));
@@ -1394,11 +1436,17 @@ fn run_scheduler_loop(
                     if kv_pages.len() > shared_cnt {
                         pools.free_pages.extend_from_slice(&kv_pages[shared_cnt..]);
                     }
+                    if radix_node != 0 {
+                        pools.radix.dec_ref(radix_node);
+                    }
                     pools.free_req_slots.push(req_slot);
                     pools.free_mamba_slots.push(mamba_slot);
                     continue;
                 }
-                vis_embeds_all = Some(combined);
+                initial_vis_consumed = cached_vis_toks.saturating_sub(skipped_vis_toks);
+                if !combined.is_empty() {
+                    vis_embeds_all = Some(combined);
+                }
             }
 
             metrics
@@ -1420,9 +1468,16 @@ fn run_scheduler_loop(
             let will_cold_prefill = matched_toks == 0
                 && !is_multimodal
                 && (prompt_len >= 256 || has_sibling_prefix);
-            let skip_radix_ckpt = matched_toks > 0
-                || is_multimodal
-                || (prompt_len < 129 && !has_sibling_prefix);
+            let unmatched_tail = prompt_len.saturating_sub(matched_toks);
+            let can_radix_key = !is_multimodal || req.radix_keys.is_some();
+            // Always extend Radix checkpoint on multi-turn growth (>=128 new tokens) and multimodal prompts,
+            // while still skipping tiny <=127-token concurrent tails (preserves bench_true_hh.py fast path!).
+            let skip_radix_ckpt = !can_radix_key
+                || if matched_toks > 0 {
+                    unmatched_tail < 128
+                } else {
+                    prompt_len < 129 && !has_sibling_prefix
+                };
 
             running.push(ActiveRequest {
                 req,
@@ -1441,7 +1496,7 @@ fn run_scheduler_loop(
                 prompt_i32,
                 vision_embeds_bf16: vis_embeds_all,
                 num_vision_tokens: num_vis_toks,
-                vis_consumed: 0,
+                vis_consumed: initial_vis_consumed,
                 radix_ckpt_saved: skip_radix_ckpt,
             });
 
@@ -1477,6 +1532,8 @@ fn run_scheduler_loop(
                         && ar.req.vision_images.is_empty()
                         && ar.req.positions_3d.is_none()
                         && (ar.req.prompt_tokens.len() - ar.prefill_pos) <= 512
+                        && (ar.radix_ckpt_saved
+                            || (ar.req.prompt_tokens.len() - ar.prefill_pos) <= 64)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -1628,7 +1685,7 @@ fn run_scheduler_loop(
                     let prompt_len = ar.req.prompt_tokens.len();
                     let aligned_ckpt = ((prompt_len - 1) / KV_PAGE_SIZE) * KV_PAGE_SIZE;
                     let can_ckpt = !ar.radix_ckpt_saved
-                        && ar.req.vision_images.is_empty()
+                        && (ar.req.vision_images.is_empty() || ar.req.radix_keys.is_some())
                         && aligned_ckpt >= 32
                         && ar.prefill_pos < aligned_ckpt;
 
@@ -1707,15 +1764,28 @@ fn run_scheduler_loop(
                                     if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
                                         let ckpt_pages = aligned_ckpt / KV_PAGE_SIZE;
                                         let old_node = ar.radix_node;
+                                        let rkeys = ar
+                                            .req
+                                            .radix_keys
+                                            .as_deref()
+                                            .unwrap_or(&ar.req.prompt_tokens);
                                         let (new_node, dup_pages, ret_ms, freed_l2_p, freed_l2_m) =
                                             pools.radix.insert_and_lock(
-                                                &ar.req.prompt_tokens[..aligned_ckpt],
+                                                &rkeys[..aligned_ckpt],
                                                 &ar.kv_pages[..ckpt_pages],
                                                 ckpt_ms,
                                                 ar.shared_page_count,
                                             );
                                         if old_node != 0 {
                                             pools.radix.dec_ref(old_node);
+                                        }
+                                        if !dup_pages.is_empty() {
+                                            let (canon_pages, _) =
+                                                pools.radix.collect_l1_prefix(new_node);
+                                            if canon_pages.len() == ckpt_pages {
+                                                ar.kv_pages[..ckpt_pages]
+                                                    .copy_from_slice(&canon_pages);
+                                            }
                                         }
                                         pools.free_pages.extend(dup_pages);
                                         if let Some(unused_ms) = ret_ms {

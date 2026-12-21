@@ -143,7 +143,7 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
   --host 0.0.0.0 --port 30000
 ```
 
-Supported endpoints: `/v1/chat/completions` (streaming SSE, tool calls, `reasoning_content`, `logprobs`/`top_logprobs`, multimodal base64/URL images), `/v1/completions`, `/v1/responses`, `/generate`, `/v1/models`, `/flush_cache`, `/health`, `/metrics`.
+Supported endpoints: `/v1/chat/completions` (streaming SSE, tool calls, `reasoning_content`, `logprobs`/`top_logprobs`, multimodal base64/URL images), `/v1/completions`, `/v1/responses` (full OpenAI Responses SSE lifecycle, `reasoning_summary`, `encrypted_content`, `function_call`/`custom_tool_call`), `/v1/messages` & `/v1/messages/count_tokens` (Anthropic Messages API with streaming SSE, `thinking`, `tool_use`/`tool_result`, base64/URL images, `stop_sequences`, `cache_read_input_tokens`), `/generate`, `/v1/models`, `/server_info`, `/v1/loads`, `/flush_cache`, `/health`, `/metrics`.
 
 > **Runtime & Memory Environment Toggles** (all enabled by default for optimal speed, `2.45M` L1 + `2.31M` L2 KV, and Original BF16 accuracy):
 > `MAGNON_VRAM_RESERVE_MB` (default `700`), `MAGNON_GRAPH_HEADROOM_MB` (default `180`), `MAGNON_HICACHE_HOST_GB` / `--hicache-host-gb` (default auto up to `16 GiB`, `0` disables L2 HiCache), `MAGNON_KEEP_BF16_DENSE=1`, `MAGNON_W8A16_DENSE=0|1|2` (default `2`, `M<=8`), `MAGNON_FP8_PREFILL=0|2|3|4` (default `4`, `FAST_ACCUM=0` FP32-acc), `MAGNON_NO_DF11=1`, `MAGNON_NO_W4_LMHEAD=1`, `MAGNON_NO_CUDA_GRAPH=1`, `MAGNON_NO_BUCKET_GRAPH=1`, `MAGNON_NO_WARMUP_GRAPHS=1`, `MAGNON_NO_TREE_VERIFY=1`, `MAGNON_NO_RAGGED_PREFILL=1`.
