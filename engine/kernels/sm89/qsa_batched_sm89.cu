@@ -395,13 +395,13 @@ __global__ void qsa_qk_norm_rope_gate_batched_k(
     int pos = rope_past_lens[bi] + t_off;
     float out_v = s_x[d];
     if (d < 32) {
-        float c = rope_cos[pos * 32 + d];
-        float s = rope_sin[pos * 32 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
         out_v = s_x[d] * c - s_x[d + 32] * s;
     } else if (d < 64) {
         int j = d - 32;
-        float c = rope_cos[pos * 32 + j];
-        float s = rope_sin[pos * 32 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
         out_v = s_x[j] * s + s_x[d] * c;
     }
 
@@ -537,10 +537,14 @@ __global__ void qsa_indexer_prep_q_k(
     }
     float ov = sx[d];
     if (d < 32) {
-        ov = sx[d] * rope_cos[pos * 32 + d] - sx[d + 32] * rope_sin[pos * 32 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
+        ov = sx[d] * c - sx[d + 32] * s;
     } else if (d < 64) {
         int j = d - 32;
-        ov = sx[j] * rope_sin[pos * 32 + j] + sx[d] * rope_cos[pos * 32 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
+        ov = sx[j] * s + sx[d] * c;
     }
     idx_q_ready[(static_cast<int64_t>(gt) * 4 + h) * 128 + d] = __float2bfloat16_rn(ov);
 }
@@ -590,10 +594,14 @@ __global__ void qsa_indexer_compress_prefill_parallel_k(
         __syncthreads();
         float ov = sk[d];
         if (d < 32) {
-            ov = sk[d] * rope_cos[pos0 * 32 + d] - sk[d + 32] * rope_sin[pos0 * 32 + d];
+            float s, c;
+            sincosf(static_cast<float>(pos0) * __ldg(rope_cos + d), &s, &c);
+            ov = sk[d] * c - sk[d + 32] * s;
         } else if (d < 64) {
             int j = d - 32;
-            ov = sk[j] * rope_sin[pos0 * 32 + j] + sk[d] * rope_cos[pos0 * 32 + j];
+            float s, c;
+            sincosf(static_cast<float>(pos0) * __ldg(rope_cos + j), &s, &c);
+            ov = sk[j] * s + sk[d] * c;
         }
         int phys_blk = page_to_phys(page_table_row, blk_id);
         if (comp_k_cache) {
@@ -711,10 +719,14 @@ __global__ void qsa_indexer_compress_batched_k(
             int block_pos = pos - 3;
             float ov = sk[d];
             if (d < 32) {
-                ov = sk[d] * rope_cos[block_pos * 32 + d] - sk[d + 32] * rope_sin[block_pos * 32 + d];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + d), &s, &c);
+                ov = sk[d] * c - sk[d + 32] * s;
             } else if (d < 64) {
                 int j = d - 32;
-                ov = sk[j] * rope_sin[block_pos * 32 + j] + sk[d] * rope_cos[block_pos * 32 + j];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + j), &s, &c);
+                ov = sk[j] * s + sk[d] * c;
             }
             int phys_blk = page_to_phys(pt_row, pos >> 2);
             if (comp_k_cache) {
@@ -1904,9 +1916,10 @@ qsa_decode_tc_sparse_1tok_k(
 // ============================================================================
 // 5D. SM89 Swap-AB FP8-MMA (mma.m16n8k32) Paged Decode QSA Indexer + Radix Top-512!
 //     Zero __syncthreads() in loop, reads persistent comp_k_fp8 directly!
-//     100% CUDA Graph safe for ALL lengths up to 262,144 tokens (65,536 blocks)!
+//     100% CUDA Graph safe for ALL lengths up to 1,048,576 tokens (262,144 blocks)!
+//     256 max rows * 262,144 blocks * 2B = 128 MiB = exact size of pf_ws->k_s8 (0 extra VRAM)!
 // ============================================================================
-static constexpr int DECODE_IDX_OUT_COLS = 65536;
+static constexpr int DECODE_IDX_OUT_COLS = 262144;
 
 __global__ void __launch_bounds__(128, 6)
 idx_quant_q_fp8_batched_k(

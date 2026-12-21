@@ -423,10 +423,14 @@ __global__ void tree_compact_qsa_kv_and_compress_k(
             int block_pos = pos - 3;
             float ov = sk[d];
             if (d < 32) {
-                ov = sk[d] * rope_cos[block_pos * 32 + d] - sk[d + 32] * rope_sin[block_pos * 32 + d];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + d), &s, &c);
+                ov = sk[d] * c - sk[d + 32] * s;
             } else if (d < 64) {
                 int j = d - 32;
-                ov = sk[j] * rope_sin[block_pos * 32 + j] + sk[d] * rope_cos[block_pos * 32 + j];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + j), &s, &c);
+                ov = sk[j] * s + sk[d] * c;
             }
             int phys_blk = tv_page_to_phys(pt_row, pos >> 2);
             if (comp_k) {

@@ -511,7 +511,7 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     dummy_mamba_slot     = user_max_mamba_slots;
     max_slots            = user_max_slots + 1;
     max_mamba_slots      = user_max_mamba_slots + 1;
-    max_rope_len         = 262144;
+    max_rope_len         = 1048576;
 
     const int64_t T  = max_chunk_tokens;
     const int64_t S  = max_slots;
@@ -650,8 +650,7 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     uint64_t scratch_bytes = 0;
     auto add_s = [&](uint64_t bytes) { scratch_bytes = hal::align_up(scratch_bytes, 256) + bytes; };
     // Persistent scratch buffers (never aliased across layers/steps)
-    add_s(static_cast<uint64_t>(max_rope_len) * 32 * sizeof(float)); // rope_cos
-    add_s(static_cast<uint64_t>(max_rope_len) * 32 * sizeof(float)); // rope_sin
+    add_s(64ULL * sizeof(float)); // rope_cos (stores inv_freq[0..31] for exact on-the-fly sincosf!)
     add_s(T * 8192 * sizeof(__nv_bfloat16)); // residual
     add_s(T * 8192 * sizeof(__nv_bfloat16)); // normed
     add_s(T * 2048 * sizeof(__nv_bfloat16)); // mixed
@@ -695,8 +694,8 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
         using ElemT = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
         ptr = reinterpret_cast<ElemT*>(scratch_arena.alloc(count * sizeof(ElemT), 256));
     };
-    salloc(rope_cos,      static_cast<uint64_t>(max_rope_len) * 32);
-    salloc(rope_sin,      static_cast<uint64_t>(max_rope_len) * 32);
+    salloc(rope_cos,      64);
+    rope_sin = nullptr;
     salloc(residual,      T * 8192);
     salloc(normed,        T * 8192);
     salloc(mixed,         T * 2048);

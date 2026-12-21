@@ -263,3 +263,15 @@
   - **Multi-Turn Text Radix Growth**: Turn 1 `0/554` -> Turn 2 `552/1101` -> Turn 3 `1100/1648` cached tokens.
   - **SSE Coalesced Throughput via Port `30000`**: `/v1/responses` `512t` in `124` deltas (`4.13 tok/ev`) -> **`546.9 tok/s`** client-observed; `/v1/messages` `512t` in `113` deltas (`4.53 tok/ev`) -> **`593.1 tok/s`** client-observed (zero gateway backlog).
   - **Anthropic `/v1/messages` + `/v1/messages/count_tokens`**: `count_tokens`, streaming `thinking_delta` + `text_delta`, exact `stop_sequences` (`stop_reason="stop_sequence"`), streaming `tool_use` + Turn 2 `tool_result` (`cache_read_input_tokens=156`), multimodal base64 PNG, and 400 Anthropic error envelope all PASS.
+
+
+## M7 True 1,048,576 (1M) Long-Context Fix — On-the-Fly Exact RoPE + 1M QSA Indexer (`tc`, 2026-12-21)
+- **Root Causes Fixed (Garbled Output on `398,491`-Token Context)**:
+  1. **RoPE Table 256K OOB (`max_rope_len = 262,144`)**: Both target (`qwen4_target.cpp`) and DFlash2 (`dflash2_draft.cpp`) read out-of-bounds past `pos >= 262,144` into adjacent scratch/residual memory. Replaced the `64 MB + 128 MB = 192 MB` precomputed cos/sin tables with `256 B` `inv_freq` + exact on-the-fly `sincosf(float(pos) * inv_freq[d])` across all 9 RoPE kernels (`qwen4_ops_sm89.cu`, `qsa_batched_sm89.cu`, `tree_verify_sm89.cu`, `dflash2_sm89.cu`) — supporting unlimited context (`1,048,576+`) with **zero OOB**, **zero SASS spills (`293/293`)**, and reclaiming **`201.3 MB` VRAM** (L1 GPU KV `2,445,888 -> 2,478,976` tokens, `+33,088`).
+  2. **Decode QSA FP8 Indexer 256K Truncation (`DECODE_IDX_OUT_COLS = 65536`)**: Decode clamped `effective_blks` at `65,536` blocks (`262,144` tokens), blinding attention to all tokens `>= 262K`. Expanded `DECODE_IDX_OUT_COLS` to **`262,144` blocks (`1,048,576` tokens)** — exact `128 MiB` fit inside existing `pf_ws->k_s8` for `M <= 256` with `0` extra VRAM.
+  3. **Prefill QSA FP8 TC Indexer 256K Fallback**: Expanded `qsa_indexer_topk512_fp8_tc_sm89` (`qsa_prefill_sm89.cu`) to **`MAX_IDX_BLKS = 262,144` (`1M` tokens)** with dynamic `q_chunk` sizing inside existing `128 MiB` `ws.k_s8` + `ws.v_fp8_t4` (`0` extra VRAM).
+- **Verified Exact `398,491`-Token Replay (`tc`, `PID 1906173`, `293/293` Zero Spills)**:
+  - **Output**: Coherent, accurate latest-turn recall (zero garbled repetition).
+  - **398K Cold Prefill**: **`~25.4 s`** (`~15.7K tok/s`) vs `43.37 s` before (**`1.7x` faster**).
+  - **398K Decode (DFlash2)**: **`accept len = 3.20–3.90` (`300.8–391.8 tok/s`)** vs `accept len = 1.00–1.05` (`108–112 tok/s`) before (**`3.5x` faster**).
+  - **398K Warm Radix Hit**: **`398,488 / 398,491` (`99.999%`) cached**, Turn 2 total **`0.56 s`**.

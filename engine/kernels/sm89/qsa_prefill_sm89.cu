@@ -1908,15 +1908,15 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
     const int total_kv        = past_len + T;
     const int max_full_blocks = total_kv >> 2;
     if (max_full_blocks <= 512) return false;
-    if (T > QsaPrefillWorkspace::MAX_G8 * 8 || max_full_blocks > QsaPrefillWorkspace::MAX_KV_BLKS) {
+    if (T > QsaPrefillWorkspace::MAX_G8 * 8 || max_full_blocks > QsaPrefillWorkspace::MAX_IDX_BLKS) {
         return false;
     }
 
-    // Alias temporary FP8 indexer buffers inside ws.v_fp8_t4 (134 MB) and ws.k_s8 (134 MB):
-    //   idx_q_fp8      : T * 512 B (<= 4.0 MB)
-    //   idx_k_fp8      : max_full_blocks * 128 B (<= 8.5 MB)
-    //   idx_k_s        : max_full_blocks * 4 B (<= 262 KB)
-    //   idx_logits_u16 : IDX_Q_CHUNK * out_cols * 2 B (<= 67.1 MB)
+    // Alias temporary FP8 indexer buffers inside ws.v_fp8_t4 (128 MiB) and ws.k_s8 (128 MiB):
+    //   idx_q_fp8      : T * 512 B (<= 4.0 MiB)
+    //   idx_k_fp8      : max_full_blocks * 128 B (<= 32.0 MiB @ 1M ctx)
+    //   idx_k_s        : max_full_blocks * 4 B (<= 1.0 MiB @ 1M ctx)
+    //   idx_logits_u16 : chunk_q * out_cols * 2 B (<= 128 MiB dynamically sized!)
     uint8_t* idx_q_fp8 = ws.v_fp8_t4;
     size_t   q_bytes   = (static_cast<size_t>(T) * 512 + 255ULL) & ~255ULL;
     uint8_t* idx_k_fp8 = idx_q_fp8 + q_bytes;
@@ -1935,9 +1935,17 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
         );
     }
 
-    constexpr int Q_CHUNK = QsaPrefillWorkspace::IDX_Q_CHUNK;
-    for (int q_start = 0; q_start < T; q_start += Q_CHUNK) {
-        int chunk_q     = std::min(Q_CHUNK, T - q_start);
+    constexpr size_t LOGITS_CAP_U16 =
+        (static_cast<size_t>(2) * QsaPrefillWorkspace::MAX_KV_TOKENS * 256) / sizeof(uint16_t);
+    constexpr int Q_CHUNK_MAX = QsaPrefillWorkspace::IDX_Q_CHUNK;
+    for (int q_start = 0; q_start < T; ) {
+        int rem_q     = T - q_start;
+        int est_b     = std::min(max_full_blocks, (past_len + q_start + std::min(Q_CHUNK_MAX, rem_q)) >> 2);
+        int est_cols  = std::max(8, (est_b + 7) & ~7);
+        int max_q_fit = static_cast<int>(LOGITS_CAP_U16 / static_cast<size_t>(est_cols));
+        max_q_fit     = std::max(32, (max_q_fit / 32) * 32);
+        int chunk_q   = std::min(rem_q, std::min(Q_CHUNK_MAX, max_q_fit));
+
         int max_b_chunk = (past_len + q_start + chunk_q) >> 2;
         if (max_b_chunk > max_full_blocks) max_b_chunk = max_full_blocks;
         int out_cols    = (max_b_chunk + 7) & ~7;
@@ -1962,6 +1970,7 @@ bool qsa_indexer_topk512_fp8_tc_sm89(
         idx_radix_topk512_u16_k<<<chunk_q, 256, 0, stream>>>(
             idx_logits_u16, out_topk, chunk_q, out_cols, q_start, past_len
         );
+        q_start += chunk_q;
     }
     return true;
 }

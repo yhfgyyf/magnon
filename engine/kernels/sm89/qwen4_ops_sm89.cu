@@ -74,16 +74,12 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_nib(float v) {
 }
 
 // ----------------------------------------------------------------------------
-// 1. RoPE Cos/Sin Table Init & Embed + 4-Stream HC Widen
+// 1. RoPE inv_freq Table Init (32 floats -> unlimited ctx!) & Embed + 4-Stream HC Widen
 // ----------------------------------------------------------------------------
-__global__ void init_rope_table_k(float* cos_tab, float* sin_tab, int max_len, int half_rot, float theta) {
-    int pos = blockIdx.x;
+__global__ void init_rope_table_k(float* inv_freq_tab, float* /*unused*/, int /*max_len*/, int half_rot, float theta) {
     int i = threadIdx.x;
-    if (pos < max_len && i < half_rot) {
-        float inv_freq = powf(theta, -float(2 * i) / float(2 * half_rot));
-        float angle = float(pos) * inv_freq;
-        cos_tab[pos * half_rot + i] = cosf(angle);
-        sin_tab[pos * half_rot + i] = sinf(angle);
+    if (i < half_rot) {
+        inv_freq_tab[i] = powf(theta, -float(2 * i) / float(2 * half_rot));
     }
 }
 
@@ -877,14 +873,14 @@ __global__ void qsa_qk_norm_rope_gate_k(
     float out_v = s_x[d];
     if (d < 32) {
         int pos = mrope_pos_for_lane(pos_3d, T, t, past_len, d);
-        float c = rope_cos[pos * 32 + d];
-        float s = rope_sin[pos * 32 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
         out_v = s_x[d] * c - s_x[d + 32] * s;
     } else if (d < 64) {
         int j = d - 32;
         int pos = mrope_pos_for_lane(pos_3d, T, t, past_len, j);
-        float c = rope_cos[pos * 32 + j];
-        float s = rope_sin[pos * 32 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
         out_v = s_x[j] * s + s_x[d] * c;
     }
 
@@ -1029,10 +1025,14 @@ __global__ void qsa_indexer_prep_and_compress_k(
     int pos = past_len + t;
     float ov = sx[d];
     if (d < 32) {
-        ov = sx[d] * rope_cos[pos * 32 + d] - sx[d + 32] * rope_sin[pos * 32 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
+        ov = sx[d] * c - sx[d + 32] * s;
     } else if (d < 64) {
         int j = d - 32;
-        ov = sx[j] * rope_sin[pos * 32 + j] + sx[d] * rope_cos[pos * 32 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
+        ov = sx[j] * s + sx[d] * c;
     }
     idx_q_ready[(static_cast<int64_t>(t) * 4 + h) * 128 + d] = __float2bfloat16_rn(ov);
 }
@@ -1092,10 +1092,14 @@ __global__ void qsa_indexer_compress_k_only(
             int block_pos = pos - 3;
             float ov = sk[d];
             if (d < 32) {
-                ov = sk[d] * rope_cos[block_pos * 32 + d] - sk[d + 32] * rope_sin[block_pos * 32 + d];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + d), &s, &c);
+                ov = sk[d] * c - sk[d + 32] * s;
             } else if (d < 64) {
                 int j = d - 32;
-                ov = sk[j] * rope_sin[block_pos * 32 + j] + sk[d] * rope_cos[block_pos * 32 + j];
+                float s, c;
+                sincosf(static_cast<float>(block_pos) * __ldg(rope_cos + j), &s, &c);
+                ov = sk[j] * s + sk[d] * c;
             }
             int blk_id = pos >> 2;
             comp_k_cache[static_cast<int64_t>(blk_id) * 128 + d] = __float2bfloat16_rn(ov);
@@ -1648,7 +1652,7 @@ __global__ void copy_dflash_aux_slice_k(
 // ================= Public Launchers =================
 
 void launch_init_rope_table(float* cos_tab, float* sin_tab, int max_len, int half_rot, float theta, cudaStream_t s) {
-    init_rope_table_k<<<max_len, half_rot, 0, s>>>(cos_tab, sin_tab, max_len, half_rot, theta);
+    init_rope_table_k<<<1, half_rot, 0, s>>>(cos_tab, sin_tab, max_len, half_rot, theta);
 }
 
 void launch_embed_widen_hc(

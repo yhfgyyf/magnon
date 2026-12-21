@@ -180,10 +180,10 @@ struct Qwen4Runtime {
     int dummy_mamba_slot = -1;
     int max_kv_tokens = 0;
     int max_kv_pages = 0;        // max_kv_tokens / 4
-    int max_pages_per_req = 0;   // min(max_kv_pages, 262144)
-    int max_rope_len = 262144;
+    int max_pages_per_req = 0;   // min(max_kv_pages, 262144) (1,048,576 tokens)
+    int max_rope_len = 1048576;
 
-    // Precomputed FP32 RoPE cos/sin [max_rope_len, 32]
+    // Precomputed FP32 RoPE inv_freq [32] stored in rope_cos (exact on-the-fly sincosf -> unlimited ctx, 0 OOB, -64MB VRAM!)
     float* rope_cos = nullptr;
     float* rope_sin = nullptr;
 
