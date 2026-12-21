@@ -687,6 +687,7 @@ qsa_sched_bq8_blocks_k(
     int32_t*  __restrict__ sh_blks,  uint32_t* __restrict__ sh_masks,  int32_t* __restrict__ n_sh_out,
     int32_t*  __restrict__ sub_blks, uint16_t* __restrict__ sub_masks, int32_t* __restrict__ n_sub_out,
     int32_t*  __restrict__ g_status, uint8_t*  __restrict__ g_work,
+    uint32_t* __restrict__ active_bitmap,    // optional [num_blks4 / 32] bitmask of referenced 4-tok blocks
     int T, int past_len
 ) {
     constexpr int HT_SIZE = 4096;
@@ -755,6 +756,7 @@ qsa_sched_bq8_blocks_k(
     }
 
     // Pass 1: count shared blocks into exact 16-bucket Gray-code pmask order + emit private blocks
+    //         + fuse active-block bitmask marking (already SMEM-deduplicated per BQ=8 group!)
     for (int i = tid; i < HT_SIZE; i += 256) {
         uint32_t blk = ht_key[i];
         if (blk == 0xFFFFFFFFu) continue;
@@ -762,6 +764,13 @@ qsa_sched_bq8_blocks_k(
         uint32_t qpres = (m32 | (m32 >> 8) | (m32 >> 16) | (m32 >> 24)) & 0xFFu;
         uint32_t pmask = ((qpres & 0x03u) ? 1u : 0u) | ((qpres & 0x0Cu) ? 2u : 0u)
                        | ((qpres & 0x30u) ? 4u : 0u) | ((qpres & 0xC0u) ? 8u : 0u);
+        if (active_bitmap != nullptr && pmask != 0u) {
+            uint32_t w   = blk >> 5;
+            uint32_t bit = 1u << (blk & 31u);
+            if ((__ldcg(active_bitmap + w) & bit) == 0u) {
+                atomicOr(&active_bitmap[w], bit);
+            }
+        }
         if (__popc(pmask) >= 2) {
             atomicAdd(&s_cnt[pf2_gray_inv4(pmask)], 1);
         } else if (pmask != 0u) {
@@ -865,6 +874,7 @@ qsa_sort_lpt64_v2_k(
 }
 
 // Paged KV -> Contiguous FWHT-INT8 K_s8 [2, total_kv4, 256] + Transposed-4 FP8 V_fp8_t4 [2, num_blks4, 256, 4]
+// With optional 32 KB active_bitmap: skips ALL unreferenced historical blocks (1 L2 read CTA fast-exit!)
 template <bool FP4_KV>
 __global__ void __launch_bounds__(256)
 qsa_dequant_kv_fp8_t4_paged_k(
@@ -872,77 +882,85 @@ qsa_dequant_kv_fp8_t4_paged_k(
     const uint8_t* __restrict__ k_fp4, const uint8_t* __restrict__ k_sf,
     const uint8_t* __restrict__ v_fp4, const uint8_t* __restrict__ v_sf,
     const int32_t* __restrict__ page_table_row,
+    const uint32_t* __restrict__ active_bitmap,
     uint8_t* __restrict__ K_s8, uint8_t* __restrict__ V_fp8_t4,
     float* __restrict__ K_s, float* __restrict__ V_s,
     int total_kv, int num_blks4
 ) {
+    // CTA-level fast exit when neither of the 2 4-token blocks handled by this CTA is active!
+    bool a0 = true, a1 = true;
+    if (active_bitmap != nullptr) {
+        const int b0 = blockIdx.x * 2;
+        const int b1 = b0 + 1;
+        a0 = (b0 < num_blks4) && (((__ldg(active_bitmap + (b0 >> 5)) >> (b0 & 31)) & 1u) != 0u);
+        a1 = (b1 < num_blks4) && (((__ldg(active_bitmap + (b1 >> 5)) >> (b1 & 31)) & 1u) != 0u);
+        if (!a0 && !a1) return;
+    }
+
     // 256 threads = 4 blocks-of-4-tokens x 4 tokens x 16 groups of 16 dims (256 dims)
     __shared__ alignas(16) uint8_t sV_blk[4][4][256]; // 4 KB
     const int tid     = threadIdx.x;
-    const int blk_loc = tid >> 6;       // 0..3
+    const int blk_loc = tid >> 6;       // 0..3 (0,1 -> b0 heads 0,1; 2,3 -> b1 heads 0,1; warp-uniform!)
     const int tok_o   = (tid >> 4) & 3; // 0..3
     const int g16     = tid & 15;       // 0..15
 
     const int blk_glob   = blockIdx.x * 4 + blk_loc;
     const int total_blks = num_blks4 * 2; // H_kv = 2
-    const bool valid_blk = (blk_glob < total_blks);
+    const bool valid_blk = (blk_glob < total_blks) && ((blk_loc < 2) ? a0 : a1);
     const int total_kv4  = num_blks4 * 4;
 
-    int kv_head = 0, blk_pos = 0, kv_pos = 0;
-    int64_t phys_tok = -1;
     if (valid_blk) {
-        kv_head = blk_glob & 1;
-        blk_pos = blk_glob >> 1;
-        kv_pos  = blk_pos * 4 + tok_o;
+        const int kv_head = blk_glob & 1;
+        const int blk_pos = blk_glob >> 1;
+        const int kv_pos  = blk_pos * 4 + tok_o;
+        int64_t phys_tok  = -1;
         if (kv_pos < total_kv) {
             phys_tok = (static_cast<int64_t>(page_to_phys(page_table_row, blk_pos)) << 2) | tok_o;
         }
-    }
 
-    // 1. K -> FWHT-256 + INT8 -> K_s8[2, total_kv4, 256] + K_s[2, total_kv4]
-    {
-        float kv16[16];
-        if (valid_blk && phys_tok >= 0) {
-            if constexpr (FP4_KV) {
-                int64_t c_base = (phys_tok * 2 + kv_head) * 128 + g16 * 8;
-                int64_t s_idx  = (phys_tok * 2 + kv_head) * 16 + g16;
-                uint4 o0, o1;
-                pf2_decode_16fp4_opt(__ldg(reinterpret_cast<const uint2*>(k_fp4 + c_base)), __ldg(k_sf + s_idx), o0, o1);
-                const __half2* h0 = reinterpret_cast<const __half2*>(&o0);
-                const __half2* h1 = reinterpret_cast<const __half2*>(&o1);
+        // 1. K -> FWHT-256 + INT8 -> K_s8[2, total_kv4, 256] + K_s[2, total_kv4]
+        {
+            float kv16[16];
+            if (phys_tok >= 0) {
+                if constexpr (FP4_KV) {
+                    int64_t c_base = (phys_tok * 2 + kv_head) * 128 + g16 * 8;
+                    int64_t s_idx  = (phys_tok * 2 + kv_head) * 16 + g16;
+                    uint4 o0, o1;
+                    pf2_decode_16fp4_opt(__ldg(reinterpret_cast<const uint2*>(k_fp4 + c_base)), __ldg(k_sf + s_idx), o0, o1);
+                    const __half2* h0 = reinterpret_cast<const __half2*>(&o0);
+                    const __half2* h1 = reinterpret_cast<const __half2*>(&o1);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 f0 = __half22float2(h0[i]);
-                    float2 f1 = __half22float2(h1[i]);
-                    kv16[i * 2]     = f0.x; kv16[i * 2 + 1] = f0.y;
-                    kv16[8 + i * 2] = f1.x; kv16[8 + i * 2 + 1] = f1.y;
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f0 = __half22float2(h0[i]);
+                        float2 f1 = __half22float2(h1[i]);
+                        kv16[i * 2]     = f0.x; kv16[i * 2 + 1] = f0.y;
+                        kv16[8 + i * 2] = f1.x; kv16[8 + i * 2 + 1] = f1.y;
+                    }
+                } else {
+                    const __nv_bfloat16* kp = k_bf16 + (phys_tok * 2 + kv_head) * 256 + g16 * 16;
+                    uint4 r0 = __ldg(reinterpret_cast<const uint4*>(kp));
+                    uint4 r1 = __ldg(reinterpret_cast<const uint4*>(kp + 8));
+                    const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+                    const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f0 = __bfloat1622float2(b0[i]);
+                        float2 f1 = __bfloat1622float2(b1[i]);
+                        kv16[i * 2]     = f0.x; kv16[i * 2 + 1] = f0.y;
+                        kv16[8 + i * 2] = f1.x; kv16[8 + i * 2 + 1] = f1.y;
+                    }
                 }
             } else {
-                const __nv_bfloat16* kp = k_bf16 + (phys_tok * 2 + kv_head) * 256 + g16 * 16;
-                uint4 r0 = __ldg(reinterpret_cast<const uint4*>(kp));
-                uint4 r1 = __ldg(reinterpret_cast<const uint4*>(kp + 8));
-                const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
-                const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 f0 = __bfloat1622float2(b0[i]);
-                    float2 f1 = __bfloat1622float2(b1[i]);
-                    kv16[i * 2]     = f0.x; kv16[i * 2 + 1] = f0.y;
-                    kv16[8 + i * 2] = f1.x; kv16[8 + i * 2 + 1] = f1.y;
-                }
+                for (int i = 0; i < 16; ++i) kv16[i] = 0.0f;
             }
-        } else {
+            pf2_fwht256_hw16(kv16, g16);
+            float amax = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) kv16[i] = 0.0f;
-        }
-        pf2_fwht256_hw16(kv16, g16);
-        float amax = 0.0f;
+            for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(kv16[i]));
 #pragma unroll
-        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(kv16[i]));
-#pragma unroll
-        for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
 
-        if (valid_blk) {
             int64_t o_base = (static_cast<int64_t>(kv_head) * total_kv4 + kv_pos) * 256 + g16 * 16;
             if (phys_tok < 0 || amax <= 0.0f) {
                 *reinterpret_cast<uint4*>(K_s8 + o_base) = make_uint4(0u, 0u, 0u, 0u);
@@ -958,49 +976,47 @@ qsa_dequant_kv_fp8_t4_paged_k(
                 if (g16 == 0) K_s[static_cast<int64_t>(kv_head) * total_kv4 + kv_pos] = sc;
             }
         }
-    }
 
-    // 2. V -> SMEM sV_blk[4][4][256] + V_s[2, total_kv4], then 4x4 byte transpose -> V_fp8_t4[2, num_blks4, 256, 4]
-    {
-        float2 f[8];
-        float amax = 0.0f;
-        if (valid_blk && phys_tok >= 0) {
-            if constexpr (FP4_KV) {
-                int64_t c_base = (phys_tok * 2 + kv_head) * 128 + g16 * 8;
-                int64_t s_idx  = (phys_tok * 2 + kv_head) * 16 + g16;
-                uint4 o0, o1;
-                pf2_decode_16fp4_opt(__ldg(reinterpret_cast<const uint2*>(v_fp4 + c_base)), __ldg(v_sf + s_idx), o0, o1);
-                const __half2* h0 = reinterpret_cast<const __half2*>(&o0);
-                const __half2* h1 = reinterpret_cast<const __half2*>(&o1);
+        // 2. V -> SMEM sV_blk[4][4][256] + V_s[2, total_kv4], then 4x4 byte transpose -> V_fp8_t4[2, num_blks4, 256, 4]
+        {
+            float2 f[8];
+            float amax = 0.0f;
+            if (phys_tok >= 0) {
+                if constexpr (FP4_KV) {
+                    int64_t c_base = (phys_tok * 2 + kv_head) * 128 + g16 * 8;
+                    int64_t s_idx  = (phys_tok * 2 + kv_head) * 16 + g16;
+                    uint4 o0, o1;
+                    pf2_decode_16fp4_opt(__ldg(reinterpret_cast<const uint2*>(v_fp4 + c_base)), __ldg(v_sf + s_idx), o0, o1);
+                    const __half2* h0 = reinterpret_cast<const __half2*>(&o0);
+                    const __half2* h1 = reinterpret_cast<const __half2*>(&o1);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    f[i]     = __half22float2(h0[i]);
-                    f[i + 4] = __half22float2(h1[i]);
-                    amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
-                    amax = fmaxf(amax, fmaxf(fabsf(f[i + 4].x), fabsf(f[i + 4].y)));
+                    for (int i = 0; i < 4; ++i) {
+                        f[i]     = __half22float2(h0[i]);
+                        f[i + 4] = __half22float2(h1[i]);
+                        amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+                        amax = fmaxf(amax, fmaxf(fabsf(f[i + 4].x), fabsf(f[i + 4].y)));
+                    }
+                } else {
+                    const __nv_bfloat16* vp = v_bf16 + (phys_tok * 2 + kv_head) * 256 + g16 * 16;
+                    uint4 r0 = __ldg(reinterpret_cast<const uint4*>(vp));
+                    uint4 r1 = __ldg(reinterpret_cast<const uint4*>(vp + 8));
+                    const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+                    const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        f[i]     = __bfloat1622float2(b0[i]);
+                        f[i + 4] = __bfloat1622float2(b1[i]);
+                        amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+                        amax = fmaxf(amax, fmaxf(fabsf(f[i + 4].x), fabsf(f[i + 4].y)));
+                    }
                 }
             } else {
-                const __nv_bfloat16* vp = v_bf16 + (phys_tok * 2 + kv_head) * 256 + g16 * 16;
-                uint4 r0 = __ldg(reinterpret_cast<const uint4*>(vp));
-                uint4 r1 = __ldg(reinterpret_cast<const uint4*>(vp + 8));
-                const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
-                const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    f[i]     = __bfloat1622float2(b0[i]);
-                    f[i + 4] = __bfloat1622float2(b1[i]);
-                    amax = fmaxf(amax, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
-                    amax = fmaxf(amax, fmaxf(fabsf(f[i + 4].x), fabsf(f[i + 4].y)));
-                }
+                for (int i = 0; i < 8; ++i) f[i] = make_float2(0.0f, 0.0f);
             }
-        } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) f[i] = make_float2(0.0f, 0.0f);
-        }
-#pragma unroll
-        for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
 
-        if (valid_blk) {
             if (phys_tok < 0 || amax <= 0.0f) {
                 *reinterpret_cast<uint4*>(&sV_blk[blk_loc][tok_o][g16 * 16]) = make_uint4(0u, 0u, 0u, 0u);
                 if (g16 == 0) V_s[static_cast<int64_t>(kv_head) * total_kv4 + kv_pos] = 0.0f;
@@ -1019,6 +1035,8 @@ qsa_dequant_kv_fp8_t4_paged_k(
     __syncthreads();
 
     if (valid_blk) {
+        const int kv_head = blk_glob & 1;
+        const int blk_pos = blk_glob >> 1;
         const int d4 = tid & 63; // 0..63 -> dims d4*4 .. d4*4+3
         const int d0 = d4 * 4;
         uint32_t r0 = *reinterpret_cast<const uint32_t*>(&sV_blk[blk_loc][0][d0]);
@@ -2009,27 +2027,35 @@ bool qsa_attn_prefill_v24_paged_sm89(
         g_cfg_done = true;
     }
 
-    // 1. Block-native BQ=8 scheduler + LPT 64-bucket load balance sort
+    // 1. Block-native BQ=8 scheduler + fused 32 KB active-block bitmask + LPT 64-bucket load balance sort
+    static const bool no_active_mask =
+        (std::getenv("MAGNON_NO_V24_ACTIVE_MASK") != nullptr && std::atoi(std::getenv("MAGNON_NO_V24_ACTIVE_MASK")) != 0);
+    uint32_t* active_bm = (!no_active_mask && ws.active_bitmap != nullptr) ? ws.active_bitmap : nullptr;
+    if (active_bm != nullptr) {
+        const int bm_words = (num_blks4 + 31) >> 5;
+        cudaMemsetAsync(active_bm, 0, static_cast<size_t>(bm_words) * sizeof(uint32_t), stream);
+    }
     qsa_sched_bq8_blocks_k<<<num_g8, 256, 4096 * 8, stream>>>(
         topk_blocks,
         ws.sh_blks, ws.sh_masks, ws.n_sh,
         ws.sub_blks, ws.sub_masks, ws.n_sub,
         ws.g_status, ws.g_work,
+        active_bm,
         T, past_len
     );
     qsa_sort_lpt64_v2_k<<<1, 256, 0, stream>>>(ws.g_work, ws.g_order, num_g8);
 
-    // 2. Gather paged KV -> Contiguous FWHT-INT8 K + Pre-transposed-4 FP8 V
+    // 2. Gather paged KV -> Contiguous FWHT-INT8 K + Pre-transposed-4 FP8 V (active blocks ONLY when active_bm != nullptr!)
     const int total_blks = num_blks4 * 2;
     if (is_bf16_kv) {
         qsa_dequant_kv_fp8_t4_paged_k<false><<<(total_blks + 3) >> 2, 256, 0, stream>>>(
             k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr,
-            page_table_row, ws.k_s8, ws.v_fp8_t4, ws.k_s, ws.v_s, total_kv, num_blks4
+            page_table_row, active_bm, ws.k_s8, ws.v_fp8_t4, ws.k_s, ws.v_s, total_kv, num_blks4
         );
     } else {
         qsa_dequant_kv_fp8_t4_paged_k<true><<<(total_blks + 3) >> 2, 256, 0, stream>>>(
             nullptr, nullptr, k_fp4, k_sf, v_fp4, v_sf,
-            page_table_row, ws.k_s8, ws.v_fp8_t4, ws.k_s, ws.v_s, total_kv, num_blks4
+            page_table_row, active_bm, ws.k_s8, ws.v_fp8_t4, ws.k_s, ws.v_s, total_kv, num_blks4
         );
     }
 

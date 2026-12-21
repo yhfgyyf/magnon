@@ -290,3 +290,25 @@
   - **Warm `465K` TTFT (`30ba0820`, `delta = 1,279`)**: **`974.5 ms -> 115.4 ms`** (**`8.4x` faster**; `13.6 ms` CPU + `101.8 ms` GPU vs `694 ms + 249 ms`); near-full cache hit (`delta = 3`): **`22.0 ms`** TTFT, **`346.7 tok/s`** e2e (`841` tokens).
   - **Warm `448K` Turn (`70725234`)**: `e2e_tps` **`129.0 -> 240.2 tok/s`** even with `6.2x` larger delta (`2,980` vs `480`), and **`385.4 tok/s`** e2e (`408.1 tok/s` decode, `24.2 ms` TTFT) on warm cache.
   - **`465K` Decode Step Latency (`magnon.log`)**: **`10.00 ms/step -> 8.25–8.38 ms/step`** (**`+20%` faster**; `accept len = 3.35–3.80 -> 406–457 tok/s`, peak **`704.0 tok/s`** @ 465K ctx).
+
+
+## M9 Scheme A+: Full 1M `v24` BQ=8 QSA Prefill + Fused 32 KB Active-Block Bitmask Skip (`tc`, 2026-12-21)
+- **Root Cause & Design**:
+  - Previously `QsaPrefillWorkspace::MAX_KV_TOKENS` capped `v24` (BQ=8 group-shared FWHT-INT8/FP8 TC prefill) at `262,144` (`256K`), causing `>256K` prefills to drop to 1-token-per-CTA BF16 TC (`~4x` slower QSA attention) and fall behind SGLang's dynamic-alloc `v24` by `6%–13%` at `450K–620K`.
+  - **Scheme A+**: Expanded `QsaPrefillWorkspace::MAX_KV_TOKENS` to **`1,048,576` (`1M`)** (`+780 MiB` static scratch -> `L1 KV = 2,344,632` tokens [`>2.2×` 1M ctx] + `2,305,736` L2 HiCache, preserving exact **`free_vram = 706.9 MiB`**) AND fused a **32 KB active-block bitmask** (`ws.active_bitmap`, `[262144/32]` u32) directly into `qsa_sched_bq8_blocks_k` Pass 1 (already SMEM-deduplicated!) + CTA-level fast-exit in `qsa_dequant_kv_fp8_t4_paged_k` (`MAGNON_NO_V24_ACTIVE_MASK=1` toggle). `sm89_qsa_prefill_v24_bq8_fp8_kernel` (`255 regs`) untouched -> **`300/300` kernels `0` spills (`LDL=0, STL=0`)**. Also expands 1M FP8 Indexer `ws.k_s8` logits buffer to `512 MiB` (full `chunk_q=512` up to `1M`).
+- **Unit Parity & Microbenchmark (`tc`, poisoned `0x5A` workspace, 10 QSA layers)**:
+  - **`950K (T=8,192)` Bit-Exact Parity**: `67,108,864` bytes, **`0` byte diffs** (`100% BIT-EXACT` vs full-KV dequant!).
+  - `past=460K, T=480`: `6.7 ms` (1-tok TC) / `9.6 ms` (full-KV `v24`) -> **`3.2 ms`** (**`3.0x` vs full-KV `v24`, `2.1x` vs 1-tok TC**).
+  - `past=460K, T=1,279`: `14.1 ms` / `11.9 ms` -> **`7.7 ms`**; `T=4,515`: `51.5 ms` / `17.5 ms` -> **`15.7 ms`** (**`3.3x`**).
+  - `past=620K, T=8,192`: `~95 ms` / `25.6 ms` -> **`22.2 ms`** (**`4.3x`**); `past=950K, T=8,192`: `31.5 ms` -> **`22.5 ms`** (flat from 620K to 950K!).
+- **Full End-to-End Multi-Length Prefill & Regression Verification (`tc`, live `:30001`)**:
+  - **Multi-Length Cold Prefill + Decode (`temp=0`)**:
+    - `18.9K`: **`29,299 tok/s`** (`dec 352.5`) | `82.4K`: **`29,136 tok/s`** (`dec 363.1`) | `165.8K`: **`28,233 tok/s`** (`dec 326.1`)
+    - `357.3K`: **`25,703 tok/s`** (`dec 335.8`, vs SGLang `335K=23,434` / `364K=21,427`)
+    - `526.7K`: **`22,827 tok/s`** (`dec 328.1`, vs SGLang `473K=22,416` / `568K=22,013`)
+    - `618.2K`: **`20,806 tok/s`** (`29.71 s` even with partial live concurrency, vs pre-A+ `19,772 tok/s`)
+    - `738.2K`: **`20,151 tok/s`** (`36.63 s`, `dec 297.6 tok/s`, matches SGLang `742K=20,319`)
+  - **`465K` Real Multi-Turn Warm Replay**: `70725234` (`delta=2,980`) TTFT **`192.9 ms`** (was `211.6 ms`), `30ba0820` (`delta=1,279`) TTFT **`108.7 ms`** (`12.5 ms` CPU + `96.2 ms` GPU, was `115.4 ms` / orig `974.5 ms`).
+  - **Zero-Regression Suites**:
+    - `bench_true_hh.py` (`al=8.000`): `B=1: 1,162.2` (`6.88ms`), `B=10: 6,996.0` (`11.44ms`), `B=24: 12,983.5` (`14.79ms`), `B=32: 14,873.3 tok/s` (`17.21ms`).
+    - `eval_realworld.py` (`0` parity mismatches): `EDIT t0/t1: 1,031.4 / 1,022.7`, `daily_t0: 428.9` (SGLang `322.9`, `+32.8%`), `daily_t1: 353.7` (SGLang `244.1`, `+44.9%`), `Warmed Daily B=8: 1,025.9` (SGLang `791.0`, `+29.7%`), `pf_94825: 28,289.3`, `pf_110200: 27,984.7 tok/s`.
