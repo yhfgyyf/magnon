@@ -3,45 +3,101 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Stack: Rust + C++20 + CUDA/PTX](https://img.shields.io/badge/Stack-Rust%20%2B%20C%2B%2B20%20%2F%20CUDA%20%2F%20PTX-red.svg)](#architecture--repository-layout)
 [![Zero Python / PyTorch](https://img.shields.io/badge/Runtime-Zero%20Python%20%2F%20PyTorch-brightgreen.svg)](#architecture--repository-layout)
-[![SM89 Kernels: 293/293 Zero Spill](https://img.shields.io/badge/SM89%20Kernels-293%2F293%20Zero%20Spill-success.svg)](#5-verification-accuracy-audits--benchmarks)
-[![ModelScope NVFP4](https://img.shields.io/badge/ModelScope-Qwen4--35B--A3B--NVFP4-indigo.svg)](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4)
-[![HuggingFace DFlash2-FP8](https://img.shields.io/badge/HuggingFace-DFlash2--FP8-yellow.svg)](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)
+[![SM120 Kernels: 97/97 Zero Spill](https://img.shields.io/badge/SM120%20Kernels-97%2F97%20Zero%20Spill-success.svg)](#muse-glimmer-15-30b-nvfp4-on-blackwell-rtx-pro-6000-sm_120)
+[![SM89 Kernels: 300/300 Zero Spill](https://img.shields.io/badge/SM89%20Kernels-300%2F300%20Zero%20Spill-success.svg)](#qwen4-35b-a3b-nvfp4-on-unlocked-rtx-4090-48gb-sm_89)
 
 **English** | **[中文](README_zh.md)**
 
-**Magnon** is a pure **native C++20 / CUDA / Inline PTX + Rust** LLM inference engine built from the ground up with **zero Python, PyTorch (`libtorch`), `transformers`, Triton, or SGLang runtime overhead**. Currently purpose-built for serving **`Qwen4-35B-A3B-NVFP4` + `DFlash2-FP8`** (text + native 27L BF16 multimodal vision, tool calling, reasoning/thinking parser, OpenAI & SGLang HTTP/SSE APIs) on a **single unlocked RTX 4090 48GB (`sm_89`)**, with a clean **`HAL` + `Model IR` + `KernelRegistry`** architecture designed to expand cleanly to future GPU architectures (`sm_120`, etc.) and models.
-
-- **Zero Python / PyTorch Overhead (`ldd`-Verified)**: Compiles to one native binary (`magnon`) and one CUDA shared library (`libmagnon_engine.so`), linking strictly to `libc`/`libstdc++`, `libcudart.so.13`, and `libcublasLt.so.13`. Eliminates Python GIL stalls, PyTorch allocator fragmentation, and Triton JIT startup overhead via deterministic single-allocation static GPU/pinned arenas.
-- **Zero-Cache Direct Streaming `.safetensors` Loading + GPU Scatter (`0` Extra Disk, `14.06 GB/s` Warm GPU Stream)**: Streams HuggingFace `.safetensors` shards directly with **zero pre-packing and zero extra disk cache** (`-43 GiB` saved): parallel header-only indexing parses all 124,267 tensors in **`14.8 ms`** (skipping pure-MTP Shard 11 with `0` bytes read), 64 MB pinned double-buffered sequential reads feed the zero-spill `weight_scatter_spans_k` GPU scatter kernel (`~900 GB/s` HBM scatter, **`25.23 GB` GPU weights in `1.79 s` / `14.06 GB/s`** when cached), and `MemFree`-aware hybrid Page-Cache + `O_DIRECT` PLE streaming (`POSIX_FADV_RANDOM` avoiding Linux 7.0 large-folio `kswapd` eviction) overlaps SATA/NVMe DMA with GPU scatter — **`2.0–2.3×` faster** than legacy `.magnon` under RAM pressure and **`6–9×` faster** than SGLang `v2.7.0` (`111.43 s` weights / `179.0 s` ready). *(Optional `--pack-path` `.magnon` cache remains supported.)*
-- **2.45M Pure-VRAM GPU KV + 2.31M L2 Host RAM HiCache (`4.75M` Total KV Capacity, `707 MiB` Margin)**:
-  - Reclaims **`+4.27 GB` static VRAM** + **`-640 B/tok`** indexer overhead by freeing 160 redundant raw BF16 dense projections after GPU packing (`+2.82 GB`), phase-overlay aliasing static `scratch_arena` (`2,556 → 1,109 MB`, `+1.45 GB`), and switching QSA indexer K cache to FP8-only (`idx_gather_k_fp8_direct_k`).
-  - Packs **`2,445,880` pure-VRAM FP4 KV tokens** (`14.09 GB`, **`+26.7%`** larger pure-VRAM KV than SGLang `v2.7.0`'s `1.93M`) while holding **`707 MiB` steady-state free VRAM**, paired with a zero-VRAM-overhead **L2 Host RAM HiCache** (`16.0 GiB` auto lazy `mmap` + `MADV_HUGEPAGE`, **`2,305,736` KV tokens + `70` Mamba/DFlash2 checkpoints**) for **`4,751,616` combined KV tokens** (`2.90×` faster L2→L1 TTFT restore with `|dlp0| = 0.0000000` bit-exact parity).
-- **Up to `+52.7%` Faster High-Hit Throughput & `+48.7% ~ +58.3%` Faster Code/Doc Edit vs SGLang `v2.7.0` (`19/19` Real-World Workloads Faster)**:
-  - **Multi-Regime Dense SM89 Tensor Core Dispatch (Exploiting Unlocked FP32-Acc RTX 4090)**:
-    - `M <= 8` (`B=1` decode): **Exact-Act `W8A16` FP8-E4M3 SM89 TC GEMM** (exact BF16 activations × 512-byte MMA tiles, `-33%` HBM vs DF11, zero-launch self-resetting in-kernel Split-K) lifts `B=1` `edit_t0/t1` to **`1,042.6 / 1,028.2 tok/s` (`+48.7% / +58.3%`)**, `b1_prose` to **`351.2 tok/s` (`+36.5%`)**, and `daily_t0` to **`434.8 tok/s` (`+34.7%`)**.
-    - `M = 9..127` (`B=2..15` decode): **DF11-EXPREL** lossless-fidelity exponent-relative compressed BF16 GEMM (`3.61 GB → 2.71 GB`, 0 escapes) + fused Hyper-Connections (pushing `HH B=10` to **`6,983.3 tok/s` (`+52.7%`)** and `coding_b10` to **`1,731.2 tok/s` (`+5.5%`)**).
-    - `M >= 128` (`B=16..32` & Prefill): **Full FP32-Acc FP8-PC Tensor Core GEMM (`FAST_ACCUM=0`)** unlocks full `~660 TFLOPS` FP32-accumulated FP8 compute without reduced-precision drift, pushing `95K / 110K` cold prefill to **`28.41K / 28.20K tok/s` (`+2.5% / +2.9%`)**.
-  - **293 / 293 Zero-Spill SM89 CUDA / Inline PTX Kernels (`LDL=0, STL=0`)**:
-    - In-place `W_mma/Ws_mma` repacked **NVFP4 MoE** (`PRMT+HMUL2` exact W4A16 BF16 TC decode `M<=64` + unlocked W4A8 `QMMA.16832` paired-SiLU `M>64`).
-    - Unified **W4 Group-512 LM Head** (`256 MB` shared index) serving Target Greedy (`K=1`), Target Exact-BF16 Stochastic (`K=32`), and DFlash2 Draft (`K=16`) via DP4A + 3-stage IMMA + exact BF16 Top-64 rerank.
-    - **CUDA 13.2 Hardware Conditional Graph** (`cudaGraphCondTypeIf`) autonomous speculative loop skipping 5L DFlash2 + Draft LM Head in hardware on GPU Suffix Mode 1A hits, paired with **`B=1 W=8` Bayes-Optimal Tree Verify**, **Bucket-Padded Startup-Pre-Captured CUDA Graphs**, **Static `W=1` Auto-Bypass**, **Warp-K4 4-Token-Tiled Ragged GDN Prefill**, **1-Launch Async `reset_mamba_slot_k`**, **Zero-Spill `uint4` L1↔L2 HiCache Page Gather/Scatter**, and **Fast 2-Pass `uint4` SMEM Sampling**.
-- **Strict Accuracy Alignment to Original BF16 Reference**: Audited directly against the **Original BF16 Qwen4-35B-A3B checkpoint** (`golden_bf16_ref.json`, not quantized SGLang outputs): **`98.55%` Top-1 (`272/276`), `100.00%` Top-5 (`276/276`)** (BF16 KV + FP32 SSM), **`98.19%` Top-1 / `100.00%` Top-5, `Mean |d_logprob| = 0.02999`** (Direct `.safetensors` Serve FP4 KV + BF16 ReplaySSM), **`100%` bit-exact Rust tokenizer**, **Vision exact match**, **`0` HiCache L2→L1 logit drift**, and **`4/6` exact DFlash2 golden matches**.
+**Magnon** is a pure **native C++20 / CUDA / Inline PTX + Rust** LLM & VLM inference engine built from the ground up with **zero Python, PyTorch (`libtorch`), `transformers`, Triton, or SGLang runtime overhead**. Powered by a clean **`HAL` + `Model IR` + `IModelRuntime` + `KernelRegistry`** modular architecture, Magnon delivers roofline-level performance across **Blackwell (`sm_120`)** and **Ada Lovelace (`sm_89`)** GPUs with full text, multimodal vision, speculative decoding (`DFlash2`), tool calling, reasoning/thinking separation, two-tier L1/L2 Radix HiCache, and OpenAI / Anthropic / SGLang HTTP & SSE APIs.
 
 ---
 
-## Measured Head-to-Head Comparison vs [`sglang-Qwen4-35B-A3B-4090`](https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090) (`v2.7.0`)
+## Supported Models & Hardware Platforms
 
-> **Test Environment**: Single unlocked **RTX 4090 48GB (`sm_89`, unlocked FP32-acc Tensor Cores)**, Intel i7-13700KF (24T), 62.5 GiB RAM, SATA SSD (`~540 MB/s`), CUDA `13.2`, Driver `595.104.02`, quiet GPU (`0 MiB` before launch), isolated port `30099`.
-> **Apples-to-Apples Protocol**: Both engines serve **`Qwen4-35B-A3B-NVFP4` + `DFlash2-FP8`** (`FP4` KV, `BF16` ReplaySSM, `B=32`, Suffix Mode 1A + `B=1 W=8` Tree Verify + `W=1` Auto-Bypass) with **100% out-of-the-box defaults** on the **exact same prompts and benchmark scripts** (`bench_true_hh.py` & `eval_realworld.py`).
+| Model Family | Target GPU | Quantization & Speculative Stack | Zero-Spill Kernels | Peak Highlights |
+|---|---|---|---:|---|
+| **[Muse-Glimmer-1.5-30B-NVFP4](#muse-glimmer-15-30b-nvfp4-on-blackwell-rtx-pro-6000-sm_120)** *(52L Dense GQA-16 + 50L ViT-G/14 Vision + Official DFlash2 `W=16`)* | **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB GDDR7)** | NVFP4 W4A4 (`1,716 TF`) / W4A16 + Dynamic **MXFP8** (`966 TF`) + **FP8-E4M3 TC** Warp-Specialized Attention (`569 TF`) + QAT NVFP4 Global KV / FP8 SWA-2048 + `4.76M` L1+L2 KV | **97 / 97** (`LDL=0, STL=0`) | **`1.38 s`** NVMe load (`14.1 GB/s`), **`610 tok/s`** `B=1` edit, **`4,455 tok/s`** peak / **`3,182 tok/s`** E2E at `B=64`, **`6/6` 427.5K Needle** (`6,135 tok/s` pf, `320 tok/s` dec @ 280K), **`265/265 (100%)`** greedy parity |
+| **[Qwen4-35B-A3B-NVFP4](#qwen4-35b-a3b-nvfp4-on-unlocked-rtx-4090-48gb-sm_89)** *(MoE + GDN + QSA 1M + 27L BF16 ViT + DFlash2-FP8 `W=8`)* | **Unlocked RTX 4090 48GB (`sm_89`, full FP32-acc TC)** | NVFP4 MoE (`W4A16`/`W4A8`) + Exact-Act `W8A16` / `DF11-EXPREL` / FP32-Acc `FP8-PC` + W4 Group-512 LM Head + CUDA 13.2 Conditional Graphs + `4.75M` L1+L2 KV | **300 / 300** (`LDL=0, STL=0`) | **`+52.7%`** high-hit throughput (`14,920 tok/s` `HH B=32`), **`+48.7% ~ +58.3%`** `B=1` edit (`1,043 tok/s`), **`19/19`** real-world workloads faster than SGLang `v2.7.0`, **`98.55%`** Top-1 vs Original BF16 |
+
+### Core Engineering Principles
+- **Zero Python / PyTorch Overhead (`ldd`-Verified)**: Compiles to one native binary (`magnon`) and one CUDA shared library (`libmagnon_engine.so`), linking strictly to `libc`/`libstdc++`, `libcudart.so.13`, and `libcublasLt.so.13`. Deterministic static GPU/pinned arenas eliminate Python GIL stalls, allocator fragmentation, and Triton JIT startup.
+- **Zero-Cache Direct Streaming `.safetensors` Loading (`~14.1–14.4 GB/s`)**: Streams HuggingFace `.safetensors` shards directly to GPU with **zero offline pre-packing and zero extra disk cache** via parallel header-only indexing, double-buffered pinned DMA, and zero-spill GPU scatter kernels (`1.38 s` for `19.27 GB` Muse-Glimmer + DFlash2 + 50L ViT; `1.79 s` warm GPU stream for `25.23 GB` Qwen4).
+- **Modular Multi-Architecture Runtime**: Cleanly separated `IModelRuntime` (`muse_glimmer_runtime.cpp`, `qwen4_runtime_adapter.cpp`), `HAL` (`backend_sm120.cu`, `backend_sm89.cu`), `Model IR`, pure-Rust multi-dialect tokenizers (`Qwen4` + `Muse` BPE/ATEM), pure-Rust vision preprocessors, and two-tier L1/L2 Radix HiCache scheduler.
+- **Strict Zero-Spill & `ncu`/`nsys` Roofline Discipline**: Every custom SM120 (`97/97`) and SM89 (`300/300`) kernel is verified for `LDL=0, STL=0` SASS zero register spills via `scripts/check_zero_spill.sh`.
+
+---
+
+## Muse-Glimmer-1.5-30B-NVFP4 on Blackwell RTX PRO 6000 (`sm_120`)
+
+> **Hardware**: Single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 96 GB GDDR7, `1,639.5 GB/s` STREAM, `483 TF` BF16 / `966 TF` FP8 / `1,716 TF` NVFP4 TC, 128 MB L2, 100 KiB SMEM/SM), CUDA `13.2`.
+> **Full Stack**: 52L Dense GQA-16 (`32Q/2KV`, 39 SWA-2048 FP8 + 13 Global QAT NVFP4) + Official 5L **DFlash2** (`W=16` non-causal grouped-conv + CandidateSelector + Leviathan lossless stochastic/greedy verify) + **50L ViT-G/14** MXFP8/NVFP4 Vision + **2.10M L1 GPU + 2.66M L2 Host RAM HiCache (`4.76M` total KV)** + Static-Shape Bucketed CUDA Graphs.
+
+### 1. SM120 Custom Kernel Roofline Highlights (`ncu` 35-Metric + Unthrottled Wall Timings)
+
+| Kernel / Workload (`sm_120a`) | Baseline Wall | **Optimized Wall (Default)** | BF16 Fallback | Speedup | Hardware Utilization (`ncu`) |
+|---|---:|---:|---:|---:|---|
+| **Global Prefill Attn `256K`** (`muse_attn_prefill_ws_k`, `BQ=12`, 4P+12C) | `103.555 ms` | **`32.325 ms`** (`532 TF`) | `54.559 ms` | **`3.20×`** (`1.90×` BF16) | `56.6%` FP8 TC sustained, L2 `69.2→25.4 GB` (`2.72×↓`), **0 SMEM st bank conflicts** |
+| **Global Prefill Attn `64K`** (`muse_attn_prefill_ws_k`) | `25.801 ms` | **`7.540 ms`** (`569 TF`) | `13.506 ms` | **`3.42×`** (`1.91×` BF16) | `56.4%` FP8 TC sustained, L2 `17.3→6.4 GB` (`2.70×↓`), **0 SMEM st bank conflicts** |
+| **Global / SWA Prefill Attn `4K`** (`muse_attn_prefill_ws_k`) | `0.993 / 0.825 ms` | **`0.265 / 0.294 ms`** | `0.437 / 0.470 ms` | **`3.75× / 2.81×`** | `48.2% / 51.1%` FP8 TC, **0 SMEM st bank conflicts** |
+| **Shared-KV Decode Verify `256K` (`B=1, W=16`)** | `1.043 ms` | **`0.159 ms`** | `0.225 ms` | **`6.56×`** (`4.64×` BF16) | L2 `1,206→154 MB` (**`7.84×↓`** — 16 warps share 1 KV tile), **0/0 bank conflicts** |
+| **Shared-KV Decode Verify `128K` (`B=1, W=16`)** | `0.535 ms` | **`0.092 ms`** | `0.125 ms` | **`5.82×`** (`4.28×` BF16) | L2 `620→117 MB` (`5.29×↓`), **0/0 bank conflicts** |
+| **Decode Attention `128K` (`B=1, W=1`)** (`muse_attn_decode_w1_k`) | `0.085 ms` | **`0.036 ms`** | `0.036 ms` | **`2.36×`** | DRAM `20.4%→42.8%`, `1,049 GB/s` incl. combine |
+| **Draft Non-Causal SWA-2048 (`B=1 / B=8`)** (16-way Split-KV) | `0.129 / 0.129 ms` | **`0.013 / 0.072 ms`** | Same | **`9.92× / 1.79×`** | 128 CTAs across 188 SMs, XOR-Swizzle `ldmatrix` |
+| **Fused On-The-Fly W4A16 `qkvg` / `o` (`M=64`)** (`nvfp4_w4a16_mma_tiled_k`) | `0.135 / 0.045 ms` | **`0.033 / 0.017 ms`** | Same | **`4.09× / 2.65×`** | DRAM RD `158→45 MB` (`3.55×↓`), 0 HBM dequant write, **0 SMEM st conflicts** |
+| **Fused On-The-Fly W4A16 `qkvg` / `o` (`M=32`)** | `0.039 / 0.022 ms` | **`0.021 / 0.013 ms`** | Same | **`1.86× / 1.69×`** | `955 GB/s` effective, DRAM `35.7%→63.0%` |
+| **Fused On-The-Fly W4A16 `lm_head` (`M=64, 202K vocab`)** | `3.375 ms` | **`0.807 ms`** (`935 GB/s`) | Same | **`4.18×`** | `LDG.E.128` `W_q` + 32B-coalesced `uint2` `W_sf` (`BK=512`), **0 spills** |
+| **Dynamic MXFP8 `qkvg` / `o` (`M=4096`, `VEC32_UE8M0`)** | `1.103 / 0.517 ms` | **`0.669 / 0.307 ms`** | `1.103 / 0.517 ms` | **`1.65× / 1.68×`** | **`709 / 727 TF`** effective incl. quant+dequant+swizzle (`78.4%` MXFP8 TC) |
+
+### 2. Full-Engine End-to-End Performance (`nsys --cuda-graph-trace=node` & HTTP Production Server)
+
+#### A. Cold Prefill Scaling & Long-Context Needle Recall (`4.6K → 427.5K`, Needle @ 15% Depth, Vision + DFlash2 ON)
+
+| Context Length | Passcode | Baseline Prefill (TTFT) | **Optimized Prefill (TTFT)** | Prefill Speedup | Decode (`W=16`) B→A | Recall |
+|---:|---|---:|---:|---:|---:|:-:|
+| **`4,568 tok`** | `ORION-4821` | `11,813 tok/s` (`0.39 s`) | **`15,053 tok/s`** (`0.30 s`) | **`1.27×`** | `165.3 → 162.9 tok/s` | **PASS** |
+| **`35,166 tok`** | `TITAN-9374` | `10,501 tok/s` (`3.35 s`) | **`14,452 tok/s`** (`2.43 s`) | **`1.38×`** | `209.3 → 236.4 tok/s` | **PASS** |
+| **`70,169 tok`** | `VEGA-6159` | `8,616 tok/s` (`8.14 s`) | **`13,025 tok/s`** (`5.39 s`) | **`1.51×`** | `220.6 → 228.5 tok/s` | **PASS** |
+| **`140,184 tok`** | `LYRA-2846` | `6,231 tok/s` (`22.50 s`) | **`10,795 tok/s`** (`12.99 s`) | **`1.73×`** | `166.8 → 197.0 tok/s` | **PASS** |
+| **`280,186 tok`** | `DRACO-7503` | `3,963 tok/s` (`70.70 s`) | **`7,953 tok/s`** (`35.23 s`) | **`2.01×`** | `164.7 → 320.1 tok/s` (**`1.94×`**) | **PASS** |
+| **`427,460 tok`** | `NOVA-8612` | `2,859 tok/s` (`149.52 s`) | **`6,135 tok/s`** (`69.68 s`) | **`2.15×`** | `91.6 → 166.9 tok/s` (**`1.82×`**) | **PASS** |
+
+#### B. Concurrent Throughput & `nsys` Whole-Engine Ledger (`B = 1 .. 64`)
+
+| Scenario | GPU Kernel Time (`nsys`) | Launches (`nsys`) | End-to-End Throughput | Peak Steady Decode |
+|---|---:|---:|---:|---:|
+| **`B=1` Real-World HTTP** (`edit_verbatim / math`) | — | — | **`610.0 / 382.7 tok/s`** | `770.4 tok/s` (`AL=11.2`) |
+| **`B=8` DFlash2 `W=16`** (`nsys_batch_b8`, 96 tok) | `3,382 → 2,270 ms` (**`1.49×`**) | `112K → 80K` (`1.40×↓`) | `449.1 → 686.0 tok/s` (`85.8/req`, **`1.53×`**) | **`1,194.6 tok/s`** |
+| **`B=32` Auto-Bypass `W=1`** (`nsys_batch_b32`, 96 tok) | `4,995 → 3,334 ms` (**`1.50×`**) | `215K → 136K` (`1.58×↓`) | `1,219.3 → 1,829.3 tok/s` (`57.2/req`, **`1.50×`**) | **`2,444.8 tok/s`** |
+| **`B=64` Auto-Bypass `W=1`** (`nsys_batch_b64`, 96 tok) | `11,101 → 5,182 ms` (**`2.14×`**) | `453K → 187K` (`2.42×↓`) | `1,091.8 → 2,787.7 tok/s` (`43.6/req`, **`2.55×`**) | **`4,455.4 tok/s`** (**`2.03×`**) |
+| **`B=64` Stress (200 max_tokens/req)** (`m5_part1`) | — | — | `1,210.7 → 3,182.3 tok/s` (`3.74s` vs `9.86s`, **`2.63×`**) | `49.7 tok/s` per req, **0 leaks** |
+
+### 3. Muse-Glimmer Accuracy & Functional Verification
+
+| Audit Gate | Result | Measured Metrics |
+|---|---:|---|
+| **3-Ref Golden Greedy (`audit-bf16`, `W4A16+BF16KV`, `FP8 Attn + MXFP8 QKVG/O`)** | **PASS** | **Top-1 `265/265 (100.00%)`**, **Top-5 `265/265 (100.00%)`**, **Mean `\|d_logprob\| = 0.00426`** |
+| **QAT Teacher-Forced (`W4A16 + NVFP4 Global + FP8 SWA`, `FP8 Attn + MXFP8 QKVG/O`)** | **PASS** | **Top-1 `262/264 (99.24%)`**, **Top-5 `264/264 (100.00%)`**, **Mean `\|d_logprob\| = 0.01839`** |
+| **Long-Context Needle Recall (`4.6K → 427.5K`, Needle @ 15%)** | **PASS** | **`6/6 (100%)`** exact secret passcode recall, **0 KV/Mamba/L2 leaks** |
+| **Pure-Rust Muse Tokenizer & Chat Dialect (`verify-tokenizer`)** | **PASS** | **`12/12` raw + `7/7` chat = `100% BIT-EXACT`** (`235 ms` load) |
+| **Full 10-Endpoint HTTP/SSE Suite (50L ViT-G/14 Vision, ATEM Tools, Anthropic `/v1/messages`)** | **PASS** | **`10/10` PASS** (`"Red and blue"` exact ViT, `get_weather` ATEM tool call, Leviathan verify) |
+| **L2 Host RAM HiCache (`tests/test_hicache.py --max-tokens 160`)** | **PASS** | **`\|dlp0\| = 0.0000000`** bit-exact L2→L1 restore (`224.6 ms` vs `496.1 ms` cold), `B=4`/`B=8` churn 100% PASS, 0 leaks |
+| **SASS Zero-Spill Gate & C++/Rust Unit Tests** | **PASS** | **`97/97` SM120 kernels `0` spills**; `ctest` **3/3 PASS**; `cargo test --release --workspace` **5/5 PASS** |
+
+---
+
+## Qwen4-35B-A3B-NVFP4 on Unlocked RTX 4090 48GB (`sm_89`)
+
+> **Test Environment**: Single unlocked **RTX 4090 48GB (`sm_89`, unlocked FP32-acc Tensor Cores)**, Intel i7-13700KF (24T), 62.5 GiB RAM, SATA SSD (`~540 MB/s`), CUDA `13.2`, quiet GPU (`0 MiB` before launch).
+> **Apples-to-Apples Protocol**: Head-to-head vs [`sglang-Qwen4-35B-A3B-4090`](https://github.com/yhfgyyf/sglang-Qwen4-35B-A3B-4090) (`v2.7.0`) serving **`Qwen4-35B-A3B-NVFP4` + `DFlash2-FP8`** (`FP4` KV, `BF16` ReplaySSM, `B=32`, Suffix Mode 1A + `B=1 W=8` Tree Verify + `W=1` Auto-Bypass) on identical prompts and benchmark scripts (`bench_true_hh.py` & `eval_realworld.py`). **All 300/300 SM89 kernels verified 0 register spills with zero regression.**
 
 ### 1. Model Loading, Startup & KV Cache Capacity
 
 | Metric | SGLang `v2.7.0` | **Magnon (Native C++/Rust)** | Advantage |
 |---|---:|---:|---:|
-| **Direct `.safetensors` Weight Load (`0` Extra Disk)** | `111.43 s` | **`1.79 s` warm GPU (`14.06 GB/s`, `14.8 ms` index)** / **`~15–20 s` full clean warm** *(hybrid Page-Cache + `O_DIRECT` PLE)* | **`6–9×` faster, `0` extra disk** 🏆 |
-| **HTTP `/health` Ready (`serve` warm)** | `179.0 s` | **`~16–20 s` clean 64 GB RAM** *(incl. 17 pre-captured CUDA Graphs in `548 ms`; `2.0–2.3×` faster than `.magnon` under tight RAM)* | **`~9×` faster** 🏆 |
+| **Direct `.safetensors` Weight Load (`0` Extra Disk)** | `111.43 s` | **`1.79 s` warm GPU (`14.06 GB/s`, `14.8 ms` index)** / **`~15–20 s` full clean warm** | **`6–9×` faster, `0` extra disk** 🏆 |
+| **HTTP `/health` Ready (`serve` warm)** | `179.0 s` | **`~16–20 s` clean 64 GB RAM** *(incl. 17 pre-captured CUDA Graphs in `548 ms`)* | **`~9×` faster** 🏆 |
 | **L1 Pure-VRAM GPU KV Cache (`B=32`, FP4)** | `1,930,000 tok` | **`2,445,880 tok`** *(`14.09 GB`, `707 MiB` VRAM safety margin)* | **`+26.7%` pure GPU KV** 🏆 |
-| **L2 Host RAM HiCache (Two-Tier Radix)** | `~2,895,000 tok` *(ratio `1.5×`)* | **`2,305,736 tok` + `70` Mamba slots** *(`16 GiB` lazy mmap, `0` GPU VRAM)* | **`4.75M` combined L1+L2** 🏆 |
+| **L2 Host RAM HiCache (Two-Tier Radix)** | `~2,895,000 tok` | **`2,305,736 tok` + `70` Mamba slots** *(`16 GiB` lazy mmap, `0` GPU VRAM)* | **`4.75M` combined L1+L2** 🏆 |
 
 ### 2. High-Hit Speculative Scaling (`bench_true_hh.py --bs 1 10 24 32 --max-tokens 512`)
 
@@ -52,76 +108,60 @@
 | **`HH B=24`** | `8,760.0` | **`12,937.7`** | `14.84 ms` | **`+47.7%`** 🏆 |
 | **`HH B=32`** | `9,771.6` | **`14,919.9`** | `17.16 ms` | **`+52.7%`** 🏆 |
 
-### 3. Real-World Production Suite (`eval_realworld.py`, 100% Out-of-the-Box Default)
+### 3. Real-World Production Suite (`eval_realworld.py`, 19/19 Faster vs SGLang `v2.7.0`)
 
 | Workload (`Qwen4-35B-A3B-NVFP4 + DFlash2-FP8`) | SGLang `v2.7.0` (`tok/s`) | **Magnon (`tok/s`)** | Delta vs SGLang |
 |---|---:|---:|---:|
-| **Code/JSON/Config/Doc Edit `B=1` (`edit_t0`, `temp=0`)** | `701.3` | **`1,042.6`** | **`+48.7%`** 🏆 |
-| **Code/JSON/Config/Doc Edit `B=1` (`edit_t1`, `temp=1`)** | `649.5` | **`1,028.2`** | **`+58.3%`** 🏆 |
-| **`B=1` Technical Prose (`b1_prose`, `temp=0`)** | `257.3` | **`351.2`** | **`+36.5%`** 🏆 |
-| **`B=1` Chinese Creative (`b1_creative_cn`, `temp=0`)** | `199.8` | **`258.9`** | **`+29.6%`** 🏆 |
-| **`B=1` Thinking Math (`b1_math`, `temp=0`)** | `557.1` | **`680.4`** *(peak `712.3`)* | **`+22.1%`** *(pk `+27.9%`)* 🏆 |
-| **`B=1` CN+Code (`b1_cn_code`, `temp=0`)** | `542.0` | **`575.5`** *(peak `786.9`)* | **`+6.2%`** *(pk `+45.2%`)* 🏆 |
-| **Daily Production 11 Prompts (`daily_t0`, `temp=0`)** | `322.9` | **`434.8`** | **`+34.7%`** 🏆 |
-| **Daily Production 11 Prompts (`daily_t1`, `temp=1`)** | `244.1` | **`322.2`** | **`+32.0%`** 🏆 |
+| **Code/JSON/Config/Doc Edit `B=1` (`edit_t0 / edit_t1`)** | `701.3 / 649.5` | **`1,042.6 / 1,028.2`** | **`+48.7% / +58.3%`** 🏆 |
+| **`B=1` Technical Prose / CN Creative (`b1_prose / b1_creative_cn`)** | `257.3 / 199.8` | **`351.2 / 258.9`** | **`+36.5% / +29.6%`** 🏆 |
+| **`B=1` Thinking Math / CN+Code (`b1_math / b1_cn_code`)** | `557.1 / 542.0` | **`680.4 / 575.5`** *(pk `712 / 787`)* | **`+22.1% / +6.2%`** 🏆 |
+| **Daily Production 11 Prompts (`daily_t0 / daily_t1`)** | `322.9 / 244.1` | **`434.8 / 322.2`** | **`+34.7% / +32.0%`** 🏆 |
 | **Daily Concurrent Warmed `B=8` (`daily_b8_warmed`, `temp=1`)** | `791.0` | **`865.2`** | **`+9.4%`** 🏆 |
-| **Unshared Coding `B=10` (`coding_b10`)** | `1,640.4` | **`1,731.2`** | **`+5.5%`** 🏆 |
-| **Unshared Coding `B=24` (`coding_b24`)** | `2,679.7` | **`2,981.6`** | **`+11.3%`** 🏆 |
-| **Unshared Coding `B=32` (`coding_b32`)** | `3,071.2` | **`3,242.2`** | **`+5.6%`** 🏆 |
-| **Low-Accept Prose `B=10` (`prose_b10`, `W=1` Bypass)** | `881.8` | **`1,133.2`** | **`+28.5%`** 🏆 |
-| **Low-Accept Prose `B=32` (`prose_b32`, `W=1` Bypass)** | `1,793.8` | **`2,553.4`** | **`+42.3%`** 🏆 |
+| **Unshared Coding `B=10 / B=24 / B=32`** | `1,640.4 / 2,679.7 / 3,071.2` | **`1,731.2 / 2,981.6 / 3,242.2`** | **`+5.5% / +11.3% / +5.6%`** 🏆 |
+| **Low-Accept Prose `B=10 / B=32` (`W=1` Bypass)** | `881.8 / 1,793.8` | **`1,133.2 / 2,553.4`** | **`+28.5% / +42.3%`** 🏆 |
 | **Eval Unshared High-Hit `B=1 / B=10 / B=32`** | `714.4 / 4,286.6 / 9,839.5` | **`839.0 / 5,549.3 / 11,412.5`** | **`+17.4% / +29.5% / +16.0%`** 🏆 |
-| **Cold Long Prefill `95K` / `110K` (`pf_94825 / pf_110200`)** | `27,703.4 / 27,405.1` | **`28,407.6 / 28,204.1`** | **`+2.5% / +2.9%`** 🏆 |
+| **Cold Long Prefill `95K / 110K`** | `27,703.4 / 27,405.1` | **`28,407.6 / 28,204.1`** | **`+2.5% / +2.9%`** 🏆 |
 
-### 4. Accuracy & Functional Parity Audit (vs Original BF16 Checkpoint Reference)
-
-> Unlike self-consistency checks against a quantized engine, Magnon's logit audit compares directly against the **Original BF16 `Qwen4-35B-A3B` golden reference** (`golden_bf16_ref.json`, 6 diverse prompts covering short chat, math, Chinese code, thinking math, verbatim repetition, and 4K needle-in-a-haystack, 276 teacher-forced steps total).
-
-| Audit Gate (100% Out-of-the-Box Defaults) | Result | Measured Metrics |
-|---|---:|---|
-| **Pure-Rust Tokenizer (`verify-tokenizer`)** | **PASS** | **`15/15` raw + `5/5` chat = `100% BIT-EXACT`** (`30.3 ms` load) |
-| **Teacher-Forced Logits vs Original BF16 (`BF16 KV + FP32 SSM`)** | **PASS** | **Top-1 `272/276 (98.55%)`**, **Top-5 `276/276 (100.00%)`**, **Mean `\|d_logprob\| = 0.02900`** (`short_hi 11/11`, `hh_verbatim 64/64`, `long_4k_needle 9/9`) |
-| **Teacher-Forced Logits vs Original BF16 (`Serve: FP4 KV + BF16 SSM`)** | **PASS** | **Top-1 `271/276 (98.19%)`**, **Top-5 `276/276 (100.00%)`**, **Mean `\|d_logprob\| = 0.02999`** (Direct `.safetensors`: `short_hi 11/11`, `long_4k_needle 9/9`) |
-| **DFlash2-FP8 Speculative Parity (`audit-dflash2 --fp4-kv --bf16-ssm`)** | **PASS** | **`4/6` exact golden matches** (`thinking_math 891.4 tok/s`, `long_4k_needle 898.3 tok/s`) |
-| **Multimodal 27L BF16 ViT Vision (`audit-vision`, `DET_C2`)** | **PASS** | **EXACT MATCH (`" Red and blue."`)**, `ViT = 79.2 ms`, `step 4 <|im_end|> \|dlp\| = 0.00004` |
-| **L2 Host HiCache Parity & Concurrency (`tests/test_hicache.py`)** | **PASS** | **`B=1` restore `68.1 ms` vs `197.2 ms` (`2.90×` faster)**, **`\|dlp0\| = 0.0000000`**, **`B=4` (`4/4`) & `B=8` (`8/8`) exact**, **`0` leaked pages after `/flush_cache`** |
-| **SASS Zero-Spill Gate (`check_zero_spill.sh`)** | **PASS** | **`293 / 293` kernels `0` spills (`LDL = 0, STL = 0`)** |
-| **OpenAI & SGLang HTTP/SSE Endpoints (`tests/test_server_m2.sh`)** | **PASS** | **`10/10` PASS** (`/v1/models`, `/v1/chat/completions` [greedy+logprobs, thinking, stochastic, tool_calls, vision, SSE], `/v1/completions`, `/v1/responses`, `/generate`, `/metrics`) |
+### 4. Qwen4 Accuracy Audit (vs Original BF16 Reference)
+- **Tokenizer**: `15/15` raw + `5/5` chat = **`100% BIT-EXACT`** (`30.3 ms` load).
+- **Logits vs Original BF16**: **`98.55%` Top-1 (`272/276`) / `100.00%` Top-5** (`BF16 KV + FP32 SSM`); **`98.19%` Top-1 / `100.00%` Top-5, `Mean |d_logprob| = 0.02999`** (Serve `FP4 KV + BF16 SSM`).
+- **DFlash2-FP8 / Vision / HiCache / SASS**: `4/6` exact golden DFlash2 (`898 tok/s`), Vision exact match (`" Red and blue."`), HiCache `|dlp0| = 0.0000000` (`2.90×` restore), **`300/300` SM89 kernels `0` spills**.
 
 ---
 
-## 1. Unlock RTX 4090 FP32-Acc Tensor Core Throughput (Required)
+## 1. Weights & Prerequisites
 
-Stock consumer RTX 4090 GPUs cap FP32-accumulated Tensor Core throughput at half rate. Unlock full-rate `sm_89` FP32-acc compute (`~660 TFLOPS` FP8 / `~330 TFLOPS` BF16) with [**JustAResearcher/gpu-unlock-ada**](https://github.com/JustAResearcher/gpu-unlock-ada), then perform a cold power cycle.
-
----
-
-## 2. Weights (ModelScope & HuggingFace)
-
-| Model | ModelScope | HuggingFace | Notes |
-|---|---|---|---|
-| **Qwen4-35B-A3B-NVFP4** (Target) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | `25.2 GB` GPU weights (`+2.82 GB` dense BF16 freed post-pack) + `20.5 GB` UVA PLE, **`2.45M` L1 GPU + `2.31M` L2 Host HiCache FP4 KV (`4.75M` total, `B=32`)** |
-| **Qwen4-35B-A3B-Dflash2-FP8** (Draft) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | `534 MB` 5L SWA-2048 FP8 drafter |
+| Model | Source / Notes |
+|---|---|
+| **Muse-Glimmer-1.5-30B-NVFP4** + **Muse-Glimmer-1.5-30B-NVFP4-assistant** (DFlash2 `W=16`) | Blackwell **RTX PRO 6000 (`sm_120`, 96 GB)**: `17.4 GB` target + `1.87 GB` DFlash2 + 50L ViT-G/14, `2.10M` L1 + `2.66M` L2 HiCache (`4.76M` total KV). |
+| **Qwen4-35B-A3B-NVFP4** ([ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) / [HF](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)) + **DFlash2-FP8** ([ModelScope](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) / [HF](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8)) | Unlocked **RTX 4090 48GB (`sm_89`)** *(unlock full FP32-acc TC via [gpu-unlock-ada](https://github.com/JustAResearcher/gpu-unlock-ada))*: `25.2 GB` GPU + `20.5 GB` UVA PLE, `2.45M` L1 + `2.31M` L2 HiCache (`4.75M` total KV). |
 
 ---
 
-## 3. Build from Source (Pure C++20/CUDA + Rust, Zero Python)
+## 2. Build from Source (Pure C++20/CUDA + Rust, Zero Python)
 
-Requirements: Linux x86_64, unlocked **RTX 4090 48GB** (`sm_89`), **60+ GB Host RAM** (for UVA-pinned PLE table), CUDA Toolkit **13.0+** (`nvcc` + `libcublasLt`), `cmake` + `ninja` + `g++ 13`, and Rust toolchain (`cargo` with Rust 2024 edition). **No Python, Conda, PyTorch, or Triton required.**
+Requirements: Linux x86_64, CUDA Toolkit **13.0+** (`nvcc` + `libcublasLt`), `cmake` + `ninja` + `g++ 13`, Rust toolchain (`cargo`, Rust 2024 edition). **No Python, Conda, PyTorch, or Triton required.**
 
 ```bash
 git clone https://github.com/yhfgyyf/magnon.git
 cd magnon
 
 # 1. Build C++20 / CUDA / Inline PTX native engine (libmagnon_engine.so)
+#    Use -DMAGNON_CUDA_ARCHS=120a for Blackwell RTX PRO 6000 (sm_120),
+#    or  -DMAGNON_CUDA_ARCHS=89   for RTX 4090 (sm_89).
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DMAGNON_CUDA_ARCHS=89 \
+  -DMAGNON_CUDA_ARCHS=120a \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 cmake --build build -j$(nproc)
 
-# 2. Verify strict zero register spills across all 293 SM89 kernels
-bash scripts/check_zero_spill.sh build/libmagnon_engine.so
+# 2. Verify strict zero register spills (LDL=0, STL=0)
+#    SM120 (97/97 kernels):
+for f in build/CMakeFiles/magnon_engine.dir/engine/kernels/sm120/*.cu.o; do
+  bash scripts/check_zero_spill.sh "$f"
+done
+#    SM89 (300/300 kernels, when built with -DMAGNON_CUDA_ARCHS=89):
+#    bash scripts/check_zero_spill.sh build/libmagnon_engine.so
 
 # 3. Build pure-Rust CLI, loader, tokenizer, scheduler & HTTP/SSE server
 MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
@@ -129,13 +169,20 @@ MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 
 ---
 
-## 4. Launch Server (Zero-Cache Direct `.safetensors`)
-
-Magnon streams HuggingFace `.safetensors` shards directly to GPU via its zero-spill scatter kernel — **no offline pre-packing or extra disk cache required** (sibling `Qwen4-35B-A3B-Dflash2-FP8` is auto-discovered if `--draft-dir` is omitted; optional `--pack-path` `.magnon` cache remains supported):
+## 3. Launch Server (Zero-Cache Direct `.safetensors`)
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# Option A: Muse-Glimmer-1.5-30B-NVFP4 + Official DFlash2 (W=16) + 50L ViT on Blackwell RTX PRO 6000 (sm_120)
+./target/release/magnon serve \
+  --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --draft-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --served-model-name Muse-Glimmer-1.5-30B-NVFP4 \
+  --max-running-requests 64 \
+  --host 0.0.0.0 --port 30000
+
+# Option B: Qwen4-35B-A3B-NVFP4 + DFlash2-FP8 (W=8) on RTX 4090 48GB (sm_89)
 ./target/release/magnon serve \
   --model-dir ./models/Qwen4-35B-A3B-NVFP4 \
   --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 \
@@ -143,10 +190,11 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
   --host 0.0.0.0 --port 30000
 ```
 
-Supported endpoints: `/v1/chat/completions` (streaming SSE, tool calls, `reasoning_content`, `logprobs`/`top_logprobs`, multimodal base64/URL images), `/v1/completions`, `/v1/responses` (full OpenAI Responses SSE lifecycle, `reasoning_summary`, `encrypted_content`, `function_call`/`custom_tool_call`), `/v1/messages` & `/v1/messages/count_tokens` (Anthropic Messages API with streaming SSE, `thinking`, `tool_use`/`tool_result`, base64/URL images, `stop_sequences`, `cache_read_input_tokens`), `/generate`, `/v1/models`, `/server_info`, `/v1/loads`, `/flush_cache`, `/health`, `/metrics`.
+Supported endpoints: `/v1/chat/completions` (streaming SSE, OpenAI & ATEM tool calls, `reasoning_content`, `logprobs`/`top_logprobs`, multimodal base64/URL images), `/v1/completions`, `/v1/responses` (full OpenAI Responses SSE lifecycle), `/v1/messages` & `/v1/messages/count_tokens` (full Anthropic Messages API + SSE + `thinking` + `tool_use` + images), `/generate`, `/v1/models`, `/server_info`, `/v1/loads`, `/flush_cache`, `/health`, `/metrics`.
 
-> **Runtime & Memory Environment Toggles** (all enabled by default for optimal speed, `2.45M` L1 + `2.31M` L2 KV, and Original BF16 accuracy):
-> `MAGNON_VRAM_RESERVE_MB` (default `700`), `MAGNON_GRAPH_HEADROOM_MB` (default `180`), `MAGNON_HICACHE_HOST_GB` / `--hicache-host-gb` (default auto up to `16 GiB`, `0` disables L2 HiCache), `MAGNON_KEEP_BF16_DENSE=1`, `MAGNON_W8A16_DENSE=0|1|2` (default `2`, `M<=8`), `MAGNON_FP8_PREFILL=0|2|3|4` (default `4`, `FAST_ACCUM=0` FP32-acc), `MAGNON_NO_DF11=1`, `MAGNON_NO_W4_LMHEAD=1`, `MAGNON_NO_CUDA_GRAPH=1`, `MAGNON_NO_BUCKET_GRAPH=1`, `MAGNON_NO_WARMUP_GRAPHS=1`, `MAGNON_NO_TREE_VERIFY=1`, `MAGNON_NO_RAGGED_PREFILL=1`.
+> **Runtime Toggles** (optimal defaults enabled out-of-the-box):
+> - **SM120 (Muse-Glimmer)**: `MAGNON_ATTN_FP8=0|1` (default auto: FP8 TC on quantized KV, lossless BF16 TC on `--kv-dtype bf16`), `MAGNON_QKVG_FP8=0|1` (default `1`, hardware MXFP8 `VEC32_UE8M0` for `M>256`), `MAGNON_W4A16_MAX_M` (default `256`, fused on-the-fly W4A16 cutoff), `MAGNON_RAGGED_PREFILL=0|1` (default `1`), `MAGNON_MLP_TILE_M` (default `4096`), `--kv-dtype nvfp4_swa_fp8|bf16`, `--hicache-host-gb`.
+> - **SM89 (Qwen4)**: `MAGNON_VRAM_RESERVE_MB` (`700`), `MAGNON_HICACHE_HOST_GB` (auto up to `16 GiB`), `MAGNON_W8A16_DENSE=0|1|2` (`2`), `MAGNON_FP8_PREFILL=0|2|3|4` (`4`, `FAST_ACCUM=0`), `MAGNON_NO_DF11=1`, `MAGNON_NO_W4_LMHEAD=1`, `MAGNON_NO_CUDA_GRAPH=1`, `MAGNON_NO_TREE_VERIFY=1`.
 
 ---
 
@@ -156,46 +204,46 @@ Supported endpoints: `/v1/chat/completions` (streaming SSE, tool calls, `reasoni
 magnon/
 ├── crates/
 │   ├── magnon-cli/        # Unified CLI: pack | bench-load | serve | verify-tokenizer | audit-bf16 | audit-dflash2 | audit-vision
-│   ├── magnon-server/     # axum HTTP/SSE OpenAI + SGLang API server + Prometheus /metrics
-│   ├── magnon-scheduler/  # Continuous batching + Two-Tier L1/L2 Radix HiCache + burst coalesce
-│   ├── magnon-tokenizer/  # Pure-Rust Qwen4 BPE, chat template, thinking & tool-call parsers
-│   ├── magnon-vision/     # Pure-Rust Qwen4 image resize/patchify/MRoPE preprocessing
-│   ├── magnon-loader/     # Direct streaming .safetensors + GPU scatter + hybrid Page-Cache/O_DIRECT PLE loader (plus optional .magnon pack)
+│   ├── magnon-server/     # axum HTTP/SSE OpenAI + Anthropic + SGLang API server + Prometheus /metrics
+│   ├── magnon-scheduler/  # Continuous batching + Ragged Short Prefill (incl. prefix-to-ckpt) + Two-Tier L1/L2 Radix HiCache
+│   ├── magnon-tokenizer/  # Pure-Rust multi-model BPE & chat dialects (Qwen4 + Muse-Glimmer/ATEM), thinking & tool parsers
+│   ├── magnon-vision/     # Pure-Rust multimodal image resize/patchify/RoPE preprocessing (Qwen4 27L ViT + Muse 50L ViT-G/14)
+│   ├── magnon-loader/     # Direct streaming .safetensors + GPU scatter + hybrid Page-Cache/O_DIRECT loader
 │   └── magnon-ffi/        # Safe Rust bindings over Magnon C ABI
 ├── engine/
-│   ├── include/magnon/    # C ABI (c_api.h), HAL (arena/device/kernel_registry), Model IR, SM89 kernel headers
-│   ├── src/core/          # Static arenas, CUDA 13.2 Conditional Graphs, L2 Host HiCache pool, C ABI entrypoints
-│   ├── src/models/        # Qwen4-35B-A3B target (phase-overlay scratch), DFlash2-FP8 draft, 27L BF16 Vision tower
-│   └── kernels/           # 293 zero-spill SM89 CUDA/PTX kernels (NVFP4 MoE, W8A16/DF11, W4 LM Head, QSA, GDN, DFlash2, HiCache, Scatter, Tree, Suffix, ViT)
+│   ├── include/magnon/    # C ABI (c_api.h), HAL, Model IR, IModelRuntime interface, SM89 & SM120 kernel headers
+│   ├── src/core/          # Static arenas, thin model-agnostic C ABI dispatch, L2 Host HiCache
+│   ├── src/models/
+│   │   ├── muse_glimmer/  # Muse-Glimmer-1.5-30B-NVFP4 runtime + Official DFlash2 (W=16) + 50L ViT-G/14 + 4-bucket Graphs
+│   │   └── qwen4_nvfp4/   # Qwen4-35B-A3B-NVFP4 runtime adapter + DFlash2-FP8 (W=8) + CUDA 13.2 Conditional Graphs + 27L ViT
+│   └── kernels/
+│       ├── sm120/         # 97 zero-spill Blackwell kernels (WS FP8/BF16 Prefill, Shared-KV Decode, Fused W4A16, MXFP8, W4A4, DFlash2, 50L ViT)
+│       └── sm89/          # 300 zero-spill Ada kernels (NVFP4 MoE, W8A16/DF11, W4 LM Head, QSA 1M, GDN, DFlash2, HiCache, Tree, ViT)
 ├── scripts/               # check_zero_spill.sh (SASS LDL/STL audit), sync_and_build_tc.sh
-├── tests/                 # HTTP/SSE suite (test_server_m2.sh), L2 HiCache suite (test_hicache.py) & C++ kernel parity tests
-└── NOTES.md               # Append-only engineering & benchmark log across all optimization waves
+├── tests/                 # HTTP/SSE & L2 HiCache tests, Golden fixtures & C++ kernel parity tests (test_sm120_nvfp4_parity, test_df11_parity, test_moe_parity)
+├── NOTES_MUSE_SM120.md    # Full Blackwell SM120 porting, nsys/ncu roofline & optimization log
+└── NOTES.md               # Full Qwen4 SM89 engineering & benchmark log
 ```
 
 ---
 
-## 5. Verification, Accuracy Audits & Benchmarks
+## 4. Verification, Accuracy Audits & Unit Tests
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# 1. SASS zero-spill verification (293/293 kernels LDL=0, STL=0)
-bash scripts/check_zero_spill.sh build/libmagnon_engine.so
+# 1. C++ CUDA unit parity tests & Rust workspace tests
+ctest --test-dir build --output-on-failure
+MUSE_MODEL_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4 cargo test --release --workspace
 
-# 2. C++ kernel unit parity tests (DF11-EXPREL & NVFP4 MoE)
-./build/test_df11_parity
-./build/test_moe_parity
+# 2. Muse-Glimmer-1.5-30B-NVFP4 (SM120) load, tokenizer, 3-ref accuracy & DFlash2 audits
+./target/release/magnon bench-load --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --draft-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+./target/release/magnon verify-tokenizer --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --golden tests/golden_muse_tokenizer.json
+./target/release/magnon audit-bf16 --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --golden tests/golden_muse_ref.json --kv-dtype bf16 --mlp-quant bf16 --ref-key cases_w4a16_bf16kv
+./target/release/magnon audit-dflash2 --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --draft-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant --golden tests/golden_muse_ref.json --kv-dtype nvfp4_swa_fp8 --ref-key cases_qat_nvfp4glob_bf16swa
 
-# 3. Direct .safetensors loading benchmark (zero cache)
-./target/release/magnon bench-load --model-dir ./models/Qwen4-35B-A3B-NVFP4 --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
-
-# 4. Pure-Rust tokenizer & Original BF16 accuracy / DFlash2 / Vision audits
-./target/release/magnon verify-tokenizer --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_tokenizer.json
+# 3. Qwen4-35B-A3B-NVFP4 (SM89) audits & 10-endpoint HTTP/SSE test
 ./target/release/magnon audit-bf16 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_bf16_ref.json --fp4-kv --bf16-ssm --teacher-force
-./target/release/magnon audit-dflash2 --model-dir ./models/Qwen4-35B-A3B-NVFP4 --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 --golden ./golden_bf16_ref.json --fp4-kv --bf16-ssm
-./target/release/magnon audit-vision --model-dir ./models/Qwen4-35B-A3B-NVFP4 --golden ./golden_bf16_ref.json
-
-# 5. Full 10-endpoint HTTP/SSE + High-Hit server test
 bash tests/test_server_m2.sh
 ```
 

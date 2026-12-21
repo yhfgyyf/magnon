@@ -16,9 +16,56 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 pub const KV_PAGE_SIZE: usize = 4;
+pub const MAX_KV_PAGE_SIZE: usize = 16;
 pub const MAX_MODEL_LEN: usize = 1_048_576;
 pub const QWEN4_EOS_IM_END: u32 = 248044;
 pub const QWEN4_EOS_ENDOFTEXT: u32 = 248046;
+pub const MUSE_EOS_END_OF_TEXT: u32 = 200001;
+pub const MUSE_EOS_EOT: u32 = 200008;
+
+/// Model-agnostic runtime specification queried from the loaded C++ `IModelRuntime`.
+#[derive(Debug, Clone)]
+pub struct ModelRuntimeSpec {
+    pub kv_page_size: usize,
+    pub max_spec_tokens: usize,
+    pub eos_token_ids: Vec<u32>,
+    pub image_pad_id: u32,
+    pub vision_hidden_size: usize,
+}
+
+impl Default for ModelRuntimeSpec {
+    fn default() -> Self {
+        Self {
+            kv_page_size: KV_PAGE_SIZE,
+            max_spec_tokens: 8,
+            eos_token_ids: vec![QWEN4_EOS_IM_END, QWEN4_EOS_ENDOFTEXT],
+            image_pad_id: 248056,
+            vision_hidden_size: 2048,
+        }
+    }
+}
+
+impl ModelRuntimeSpec {
+    pub fn from_c_spec(c: magnon_ffi::MagnonModelSpec) -> Self {
+        if c.model_arch == magnon_ffi::MagnonModelArch::MuseGlimmer30B as i32 {
+            Self {
+                kv_page_size: (c.kv_page_size.clamp(4, MAX_KV_PAGE_SIZE as i32)) as usize,
+                max_spec_tokens: (c.max_spec_tokens.clamp(1, magnon_ffi::MAGNON_MAX_SPEC_TOKENS as i32)) as usize,
+                eos_token_ids: vec![MUSE_EOS_END_OF_TEXT, MUSE_EOS_EOT],
+                image_pad_id: 200_092,
+                vision_hidden_size: c.vision_hidden_size.max(1) as usize,
+            }
+        } else {
+            Self {
+                kv_page_size: (c.kv_page_size.clamp(4, MAX_KV_PAGE_SIZE as i32)) as usize,
+                max_spec_tokens: (c.max_spec_tokens.clamp(1, magnon_ffi::MAGNON_MAX_SPEC_TOKENS as i32)) as usize,
+                eos_token_ids: vec![QWEN4_EOS_IM_END, QWEN4_EOS_ENDOFTEXT],
+                image_pad_id: 248_056,
+                vision_hidden_size: c.vision_hidden_size.max(1) as usize,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
@@ -112,6 +159,8 @@ pub struct SchedulerMetrics {
     pub hicache_restores_total: AtomicU64,
     pub hicache_offloaded_pages_total: AtomicU64,
     pub hicache_restored_pages_total: AtomicU64,
+    pub kv_page_size: AtomicI64,
+    pub max_spec_tokens: AtomicI64,
 }
 
 impl SchedulerMetrics {
@@ -128,7 +177,8 @@ impl SchedulerMetrics {
 
     pub fn spec_accept_rate(&self) -> f64 {
         let al = self.spec_accept_length();
-        if al > 1.0 { ((al - 1.0) / 7.0).clamp(0.0, 1.0) } else { 0.0 }
+        let denom = (self.max_spec_tokens.load(Ordering::Relaxed).max(2) - 1) as f64;
+        if al > 1.0 { ((al - 1.0) / denom).clamp(0.0, 1.0) } else { 0.0 }
     }
 
     pub fn format_prometheus(&self) -> String {
@@ -147,12 +197,13 @@ impl SchedulerMetrics {
         let hit_rate = if pt > 0 { ct as f64 / pt as f64 } else { 0.0 };
         let suf_skips = self.total_suffix_skips.load(Ordering::Relaxed);
         let byp = self.total_bypass_steps.load(Ordering::Relaxed);
-        let l1_tok_cap = tot_p * KV_PAGE_SIZE as i64;
-        let l1_tok_used = used_p * KV_PAGE_SIZE as i64;
+        let ps = self.kv_page_size.load(Ordering::Relaxed).max(1);
+        let l1_tok_cap = tot_p * ps;
+        let l1_tok_used = used_p * ps;
         let l2_p_tot = self.l2_kv_pages_total.load(Ordering::Relaxed);
         let l2_p_used = self.l2_kv_pages_used.load(Ordering::Relaxed);
-        let l2_tok_cap = l2_p_tot * KV_PAGE_SIZE as i64;
-        let l2_tok_used = l2_p_used * KV_PAGE_SIZE as i64;
+        let l2_tok_cap = l2_p_tot * ps;
+        let l2_tok_used = l2_p_used * ps;
         let l2_m_tot = self.l2_mamba_slots_total.load(Ordering::Relaxed);
         let l2_m_used = self.l2_mamba_slots_used.load(Ordering::Relaxed);
         let hc_off = self.hicache_offloads_total.load(Ordering::Relaxed);
@@ -208,13 +259,15 @@ impl SchedulerMetrics {
 /// Every node edge holds `k` full 4-token pages either in L1 GPU (`kv_pages`) or L2 Host (`host_pages`).
 /// Invariant: if a node's KV is in L1 (`!kv_pages.is_empty()`), all of its ancestors are also in L1.
 /// Only checkpoints with `mamba_slot.is_some() || host_mamba_slot.is_some()` are returned as match targets.
+type PageKey = [u32; MAX_KV_PAGE_SIZE];
+
 struct RadixNode {
-    page_keys: Vec<[u32; 4]>,
+    page_keys: Vec<PageKey>,
     kv_pages: Vec<i32>,
     host_pages: Vec<i32>,
     mamba_slot: Option<i32>,
     host_mamba_slot: Option<i32>,
-    children: FxHashMap<[u32; 4], usize>,
+    children: FxHashMap<PageKey, usize>,
     parent: Option<usize>,
     ref_count: u32,
     last_access: u64,
@@ -231,6 +284,7 @@ impl RadixNode {
 pub struct RadixPrefixTree {
     nodes: Vec<RadixNode>,
     clock: u64,
+    page_size: usize,
 }
 
 impl Default for RadixPrefixTree {
@@ -241,6 +295,10 @@ impl Default for RadixPrefixTree {
 
 impl RadixPrefixTree {
     pub fn new() -> Self {
+        Self::with_page_size(KV_PAGE_SIZE)
+    }
+
+    pub fn with_page_size(page_size: usize) -> Self {
         Self {
             nodes: vec![RadixNode {
                 page_keys: Vec::new(),
@@ -255,15 +313,19 @@ impl RadixPrefixTree {
                 alive: true,
             }],
             clock: 1,
+            page_size: page_size.clamp(1, MAX_KV_PAGE_SIZE),
         }
     }
 
-    fn to_page_keys(tokens: &[u32]) -> Vec<[u32; 4]> {
-        let n_pages = tokens.len() / KV_PAGE_SIZE;
+    fn to_page_keys(&self, tokens: &[u32]) -> Vec<PageKey> {
+        let ps = self.page_size;
+        let n_pages = tokens.len() / ps;
         let mut out = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
-            let b = p * 4;
-            out.push([tokens[b], tokens[b + 1], tokens[b + 2], tokens[b + 3]]);
+            let mut key = [0u32; MAX_KV_PAGE_SIZE];
+            let b = p * ps;
+            key[..ps].copy_from_slice(&tokens[b..b + ps]);
+            out.push(key);
         }
         out
     }
@@ -290,11 +352,12 @@ impl RadixPrefixTree {
     /// Pins `best_node` and all ancestors (`ref_count += 1`).
     /// Returns `(matched_tokens, best_node, needs_l2_restore)`.
     pub fn match_prefix_and_lock(&mut self, query: &[u32]) -> (usize, usize, bool) {
-        if query.len() < KV_PAGE_SIZE + 1 {
+        let ps = self.page_size;
+        if query.len() < ps + 1 {
             return (0, 0, false);
         }
-        let max_pages = (query.len() - 1) / KV_PAGE_SIZE;
-        let keys = Self::to_page_keys(&query[..max_pages * KV_PAGE_SIZE]);
+        let max_pages = (query.len() - 1) / ps;
+        let keys = self.to_page_keys(&query[..max_pages * ps]);
 
         self.clock += 1;
         let now = self.clock;
@@ -338,7 +401,7 @@ impl RadixPrefixTree {
         }
 
         self.inc_ref(best_node);
-        (best_pages_len * KV_PAGE_SIZE, best_node, best_needs_restore)
+        (best_pages_len * ps, best_node, best_needs_restore)
     }
 
     /// Collect L1 GPU pages and L1 GPU mamba_slot along `root..node_id` (requires all nodes on path to be in L1).
@@ -383,7 +446,7 @@ impl RadixPrefixTree {
         mamba_slot: i32,
         already_shared_pages: usize,
     ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
-        let keys = Self::to_page_keys(tokens);
+        let keys = self.to_page_keys(tokens);
         debug_assert_eq!(keys.len(), kv_pages.len());
         if keys.is_empty() {
             return (0, Vec::new(), Some(mamba_slot), Vec::new(), Vec::new());
@@ -715,6 +778,8 @@ pub struct SchedulerHandle {
     pub metrics: Arc<SchedulerMetrics>,
     pub max_kv_tokens: i64,
     pub max_running_requests: usize,
+    pub kv_page_size: usize,
+    pub max_spec_tokens: usize,
 }
 
 impl SchedulerHandle {
@@ -725,9 +790,14 @@ impl SchedulerHandle {
 
     pub fn spawn(mut engine: EngineHandle, cfg: MagnonEngineConfig) -> Result<Self> {
         let stats = engine.get_stats()?;
+        let spec = engine
+            .get_model_spec()
+            .map(ModelRuntimeSpec::from_c_spec)
+            .unwrap_or_default();
+        let page_size = spec.kv_page_size;
         let max_kv_tokens = stats.max_kv_tokens;
-        let max_kv_pages = (max_kv_tokens / KV_PAGE_SIZE as i64).max(1024) as usize;
-        let max_running = cfg.max_running_requests.clamp(1, 32) as usize;
+        let max_kv_pages = (max_kv_tokens / page_size as i64).max((4096 / page_size as i64).max(64)) as usize;
+        let max_running = cfg.max_running_requests.clamp(1, 64) as usize;
         let ssm_fp32 = cfg.ssm_dtype == 1;
         let req_mamba = if cfg.max_mamba_cache_size > 0 {
             cfg.max_mamba_cache_size as usize
@@ -754,12 +824,15 @@ impl SchedulerHandle {
         };
 
         let metrics = Arc::new(SchedulerMetrics::default());
+        metrics.kv_page_size.store(page_size as i64, Ordering::Relaxed);
+        metrics.max_spec_tokens.store(spec.max_spec_tokens as i64, Ordering::Relaxed);
         metrics.total_kv_pages.store(max_kv_pages as i64, Ordering::Relaxed);
         metrics.l2_kv_pages_total.store(l2_kv_pages as i64, Ordering::Relaxed);
         metrics.l2_mamba_slots_total.store(l2_mamba_slots as i64, Ordering::Relaxed);
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let m_clone = Arc::clone(&metrics);
+        let spec_clone = spec.clone();
 
         std::thread::Builder::new()
             .name("magnon-gpu-scheduler".to_owned())
@@ -768,6 +841,7 @@ impl SchedulerHandle {
                     &mut engine,
                     cmd_rx,
                     m_clone,
+                    spec_clone,
                     max_running,
                     max_mamba,
                     max_kv_pages,
@@ -778,9 +852,10 @@ impl SchedulerHandle {
             })?;
 
         info!(
-            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}",
-            max_kv_pages * KV_PAGE_SIZE,
-            l2_kv_pages * KV_PAGE_SIZE,
+            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}",
+            spec.max_spec_tokens,
+            max_kv_pages * page_size,
+            l2_kv_pages * page_size,
         );
 
         Ok(Self {
@@ -788,6 +863,8 @@ impl SchedulerHandle {
             metrics,
             max_kv_tokens,
             max_running_requests: max_running,
+            kv_page_size: page_size,
+            max_spec_tokens: spec.max_spec_tokens,
         })
     }
 
@@ -828,6 +905,7 @@ impl PoolAllocator {
         max_kv_pages: usize,
         l2_kv_pages: usize,
         l2_mamba_slots: usize,
+        page_size: usize,
     ) -> Self {
         Self {
             free_pages: (0..max_kv_pages as i32).rev().collect(),
@@ -838,7 +916,7 @@ impl PoolAllocator {
             free_l2_mamba: (0..l2_mamba_slots as i32).rev().collect(),
             total_l2_pages: l2_kv_pages,
             total_l2_mamba: l2_mamba_slots,
-            radix: RadixPrefixTree::new(),
+            radix: RadixPrefixTree::with_page_size(page_size),
         }
     }
 
@@ -1137,13 +1215,11 @@ impl PoolAllocator {
     }
 }
 
-fn is_stop_token(tok: u32, req: &GenerationRequest) -> bool {
+fn is_stop_token(tok: u32, req: &GenerationRequest, eos_ids: &[u32]) -> bool {
     if req.sampling.ignore_eos != 0 {
         return false;
     }
-    tok == QWEN4_EOS_IM_END
-        || tok == QWEN4_EOS_ENDOFTEXT
-        || req.stop_token_ids.contains(&tok)
+    eos_ids.contains(&tok) || req.stop_token_ids.contains(&tok)
 }
 
 fn emit_token_event(
@@ -1152,9 +1228,10 @@ fn emit_token_event(
     lp: f32,
     top_ids: &[i32; 16],
     top_lps: &[f32; 16],
+    eos_ids: &[u32],
 ) -> Option<FinishReason> {
     let tid = tok as u32;
-    if is_stop_token(tid, &ar.req) {
+    if is_stop_token(tid, &ar.req, eos_ids) {
         return Some(FinishReason::Stop);
     }
     let top_vec = if ar.req.sampling.return_logprobs != 0 {
@@ -1210,10 +1287,12 @@ fn finish_request(
         .store(pools.used_pages() as i64, Ordering::Relaxed);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_scheduler_loop(
     engine: &mut EngineHandle,
     mut cmd_rx: mpsc::UnboundedReceiver<SchedulerCmd>,
     metrics: Arc<SchedulerMetrics>,
+    spec: ModelRuntimeSpec,
     max_running: usize,
     max_mamba: usize,
     max_kv_pages: usize,
@@ -1221,9 +1300,11 @@ fn run_scheduler_loop(
     l2_mamba_slots: usize,
     chunk_size: usize,
 ) {
-    let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots);
+    let page_size = spec.kv_page_size;
+    let max_spec = spec.max_spec_tokens;
+    let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots, page_size);
     // Hard per-request context cap matching GPU page table capacity (<= 1,048,576 tokens)
-    let max_model_len: usize = (max_kv_pages * KV_PAGE_SIZE).min(MAX_MODEL_LEN);
+    let max_model_len: usize = (max_kv_pages * page_size).min(MAX_MODEL_LEN);
     // In-scheduler ViT embedding LRU cache: image_hash -> (last_use_tick, num_merged_tokens, embeds_bf16)
     let mut vit_cache: FxHashMap<u64, (u64, usize, Vec<u16>)> = FxHashMap::default();
     let mut vit_cache_tick: u64 = 0;
@@ -1379,7 +1460,7 @@ fn run_scheduler_loop(
                 (Vec::new(), None)
             };
 
-            let total_prompt_pages = (req.prompt_tokens.len() + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            let total_prompt_pages = (req.prompt_tokens.len() + page_size - 1) / page_size;
             let shared_cnt = shared_pages.len();
             let need_priv_pages = total_prompt_pages.saturating_sub(shared_cnt) + 2; // +2 decode headroom
             let Some(priv_pages) = pools.alloc_pages(need_priv_pages, engine, &metrics) else {
@@ -1435,7 +1516,7 @@ fn run_scheduler_loop(
             if is_multimodal {
                 let cached_vis_toks = req.prompt_tokens[..matched_toks]
                     .iter()
-                    .filter(|&&t| t == 248056)
+                    .filter(|&&t| t == spec.image_pad_id)
                     .count();
                 let mut combined = Vec::new();
                 let mut ok = true;
@@ -1517,9 +1598,13 @@ fn run_scheduler_loop(
                         && w.prompt_tokens.len() >= 32
                         && w.prompt_tokens[..32] == req.prompt_tokens[..32]
                 });
-            let will_cold_prefill = matched_toks == 0
+            // Only serialize admission on the very first cold long prompt (>=256 tokens) so a shared
+            // long system prefix populates the Radix tree once; never serialize short concurrent prompts
+            // (<=255 tokens) that belong in Ragged Batched Short Prefill!
+            let will_cold_prefill = running.is_empty()
+                && matched_toks == 0
                 && !is_multimodal
-                && (prompt_len >= 256 || has_sibling_prefix);
+                && prompt_len >= 256;
             let unmatched_tail = prompt_len.saturating_sub(matched_toks);
             let can_radix_key = !is_multimodal || req.radix_keys.is_some();
             // Always extend Radix checkpoint on multi-turn growth (>=128 new tokens) and multimodal prompts,
@@ -1574,7 +1659,7 @@ fn run_scheduler_loop(
 
         // 4. Execute Prefill (Single-Pass Ragged Short Prefill, Fixed-W Batched Tail, OR Single Chunked Prefill!)
         if let Some(pf_idx) = running.iter().position(|r| r.phase == ReqPhase::Prefill) {
-            // Collect all text-only prefill requests eligible for batched execution
+            // Collect all text-only short prefill requests eligible for batched execution
             let short_pf_indices: Vec<usize> = running
                 .iter()
                 .enumerate()
@@ -1584,40 +1669,73 @@ fn run_scheduler_loop(
                         && ar.req.vision_images.is_empty()
                         && ar.req.positions_3d.is_none()
                         && (ar.req.prompt_tokens.len() - ar.prefill_pos) <= 512
-                        && (ar.radix_ckpt_saved
-                            || (ar.req.prompt_tokens.len() - ar.prefill_pos) <= 64)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
 
-            // Plan: Vec<(running_idx, step_w)> + is_final_step
-            let mut batch_plan: Option<(Vec<(usize, usize)>, bool)> = None;
+            // Plan: Vec<(running_idx, step_w)> + is_final_step + save_radix_ckpt
+            let mut batch_plan: Option<(Vec<(usize, usize)>, bool, bool)> = None;
             if short_pf_indices.len() >= 2 {
                 // Case 0: Single-Pass Ragged Batched Short Prefill (variable L_b<=512, sum<=2048, prompt_len<=2048!)
-                // Runs ALL concurrent short prompts in ONE GPU forward pass (~25ms vs ~180ms binary-chunked!)
+                // Runs ALL concurrent short prompts (that don't need a mid-prompt radix ckpt) in ONE GPU pass!
                 let mut ragged_items: Vec<(usize, usize)> = Vec::new();
                 let mut ragged_sum = 0usize;
                 for &i in &short_pf_indices {
                     let ar = &running[i];
                     let plen = ar.req.prompt_tokens.len();
                     let rem = plen - ar.prefill_pos;
-                    let aligned_ckpt = ((plen.saturating_sub(1)) / KV_PAGE_SIZE) * KV_PAGE_SIZE;
-                    let needs_ckpt = !ar.radix_ckpt_saved && aligned_ckpt >= 128 && ar.prefill_pos < aligned_ckpt;
+                    let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
+                    let needs_ckpt = !ar.radix_ckpt_saved && aligned_ckpt >= 32 && ar.prefill_pos < aligned_ckpt;
                     if !needs_ckpt && plen <= 2048 && rem >= 1 && rem <= 512 && ragged_sum + rem <= 2048 {
                         ragged_items.push((i, rem));
                         ragged_sum += rem;
                     }
                 }
                 if ragged_items.len() >= 2 {
-                    batch_plan = Some((ragged_items, true));
+                    batch_plan = Some((ragged_items, true, false));
                 }
 
-                // Case A: identical final tail 1..8 (e.g., long-context Radix prefix hits >2048!)
+                // Case 0b: Ragged Batched Prefix-to-Checkpoint Prefill!
+                // Packs concurrent short prompts needing Radix checkpoint up to their `aligned_ckpt`
+                // in ONE GPU pass (is_final=false), snapshots Radix checkpoints, then Case 0 finishes all tails in 1 pass!
                 if batch_plan.is_none() {
-                    let r0 = running[short_pf_indices[0]].req.prompt_tokens.len()
-                        - running[short_pf_indices[0]].prefill_pos;
+                    let mut ckpt_items: Vec<(usize, usize)> = Vec::new();
+                    let mut ckpt_sum = 0usize;
+                    for &i in &short_pf_indices {
+                        let ar = &running[i];
+                        let plen = ar.req.prompt_tokens.len();
+                        let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
+                        let needs_ckpt = !ar.radix_ckpt_saved && aligned_ckpt >= 32 && ar.prefill_pos < aligned_ckpt;
+                        if needs_ckpt && plen <= 2048 {
+                            let step_w = aligned_ckpt - ar.prefill_pos;
+                            if step_w >= 1 && step_w <= 512 && ckpt_sum + step_w <= 2048 {
+                                ckpt_items.push((i, step_w));
+                                ckpt_sum += step_w;
+                            }
+                        }
+                    }
+                    if ckpt_items.len() >= 2 {
+                        batch_plan = Some((ckpt_items, false, true));
+                    }
+                }
+
+                // Only non-ckpt-pending requests fall into legacy Case A / Case B
+                let no_ckpt_indices: Vec<usize> = short_pf_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let ar = &running[i];
+                        let rem = ar.req.prompt_tokens.len() - ar.prefill_pos;
+                        ar.radix_ckpt_saved || rem <= 64
+                    })
+                    .collect();
+
+                // Case A: identical final tail 1..8 (e.g., long-context Radix prefix hits >2048!)
+                if batch_plan.is_none() && no_ckpt_indices.len() >= 2 {
+                    let r0 = running[no_ckpt_indices[0]].req.prompt_tokens.len()
+                        - running[no_ckpt_indices[0]].prefill_pos;
                     if r0 >= 1 && r0 <= 8 {
-                        let same_fin: Vec<(usize, usize)> = short_pf_indices
+                        let same_fin: Vec<(usize, usize)> = no_ckpt_indices
                             .iter()
                             .copied()
                             .filter(|&i| {
@@ -1626,14 +1744,14 @@ fn run_scheduler_loop(
                             .map(|i| (i, r0))
                             .collect();
                         if same_fin.len() >= 2 {
-                            batch_plan = Some((same_fin, true));
+                            batch_plan = Some((same_fin, true, false));
                         }
                     }
                 }
                 // Case B: binary-chunked batched short prefill (fallback for >2048 ctx tails)
-                if batch_plan.is_none() {
+                if batch_plan.is_none() && no_ckpt_indices.len() >= 2 {
                     for &w_step in &[8usize, 4, 2, 1] {
-                        let gt_w: Vec<(usize, usize)> = short_pf_indices
+                        let gt_w: Vec<(usize, usize)> = no_ckpt_indices
                             .iter()
                             .copied()
                             .filter(|&i| {
@@ -1642,13 +1760,13 @@ fn run_scheduler_loop(
                             .map(|i| (i, w_step))
                             .collect();
                         if gt_w.len() >= 2 {
-                            batch_plan = Some((gt_w, false));
+                            batch_plan = Some((gt_w, false, false));
                             break;
                         }
                     }
                 }
-                if batch_plan.is_none() {
-                    let eq1: Vec<(usize, usize)> = short_pf_indices
+                if batch_plan.is_none() && no_ckpt_indices.len() >= 2 {
+                    let eq1: Vec<(usize, usize)> = no_ckpt_indices
                         .iter()
                         .copied()
                         .filter(|&i| {
@@ -1657,12 +1775,12 @@ fn run_scheduler_loop(
                         .map(|i| (i, 1))
                         .collect();
                     if eq1.len() >= 2 {
-                        batch_plan = Some((eq1, true));
+                        batch_plan = Some((eq1, true, false));
                     }
                 }
             }
 
-            if let Some((batch_items, is_final_step)) = batch_plan {
+            if let Some((batch_items, is_final_step, save_radix_ckpt)) = batch_plan {
                 let prefill_reqs: Vec<MagnonPrefillReq> = batch_items
                     .iter()
                     .map(|&(idx, step_w)| {
@@ -1690,6 +1808,53 @@ fn run_scheduler_loop(
                             let ar = &mut running[idx];
                             ar.prefill_pos += step_w;
                             ar.seq_len = ar.prefill_pos;
+                            if save_radix_ckpt && !ar.radix_ckpt_saved {
+                                let plen = ar.req.prompt_tokens.len();
+                                let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
+                                if ar.prefill_pos == aligned_ckpt && aligned_ckpt >= 32 {
+                                    ar.radix_ckpt_saved = true;
+                                    if let Some(ckpt_ms) = pools.alloc_mamba_slot(engine, &metrics) {
+                                        if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
+                                            let ckpt_pages = aligned_ckpt / page_size;
+                                            let old_node = ar.radix_node;
+                                            let rkeys = ar
+                                                .req
+                                                .radix_keys
+                                                .as_deref()
+                                                .unwrap_or(&ar.req.prompt_tokens);
+                                            let (new_node, dup_pages, ret_ms, freed_l2_p, freed_l2_m) =
+                                                pools.radix.insert_and_lock(
+                                                    &rkeys[..aligned_ckpt],
+                                                    &ar.kv_pages[..ckpt_pages],
+                                                    ckpt_ms,
+                                                    ar.shared_page_count,
+                                                );
+                                            if old_node != 0 {
+                                                pools.radix.dec_ref(old_node);
+                                            }
+                                            if !dup_pages.is_empty() {
+                                                let (canon_pages, _) =
+                                                    pools.radix.collect_l1_prefix(new_node);
+                                                if canon_pages.len() == ckpt_pages {
+                                                    ar.kv_pages[..ckpt_pages]
+                                                        .copy_from_slice(&canon_pages);
+                                                }
+                                            }
+                                            pools.free_pages.extend(dup_pages);
+                                            if let Some(unused_ms) = ret_ms {
+                                                pools.free_mamba_slots.push(unused_ms);
+                                            }
+                                            pools.free_l2_pages.extend(freed_l2_p);
+                                            pools.free_l2_mamba.extend(freed_l2_m);
+                                            pools.sync_l2_metrics(&metrics);
+                                            ar.radix_node = new_node;
+                                            ar.shared_page_count = ckpt_pages;
+                                        } else {
+                                            pools.free_mamba_slots.push(ckpt_ms);
+                                        }
+                                    }
+                                }
+                            }
                             if is_final_step {
                                 let tok0 = res.accepted_tokens[0];
                                 ar.last_token_id = tok0;
@@ -1702,6 +1867,7 @@ fn run_scheduler_loop(
                                     res.accepted_logprobs[0],
                                     &res.top_ids[0],
                                     &res.top_logprobs[0],
+                                    &spec.eos_token_ids,
                                 ) {
                                     done_list.push((idx, fr));
                                 } else {
@@ -1735,7 +1901,7 @@ fn run_scheduler_loop(
                     finished_reason = Some(FinishReason::Aborted);
                 } else {
                     let prompt_len = ar.req.prompt_tokens.len();
-                    let aligned_ckpt = ((prompt_len - 1) / KV_PAGE_SIZE) * KV_PAGE_SIZE;
+                    let aligned_ckpt = ((prompt_len - 1) / page_size) * page_size;
                     let can_ckpt = !ar.radix_ckpt_saved
                         && (ar.req.vision_images.is_empty() || ar.req.radix_keys.is_some())
                         && aligned_ckpt >= 32
@@ -1774,11 +1940,11 @@ fn run_scheduler_loop(
                         if ar.num_vision_tokens > ar.vis_consumed {
                             let cnt = ar.req.prompt_tokens[ar.prefill_pos..target_end]
                                 .iter()
-                                .filter(|&&t| t == 248056)
+                                .filter(|&&t| t == spec.image_pad_id)
                                 .count();
                             if cnt > 0 {
                                 chunk_vis = cnt.min(ar.num_vision_tokens - ar.vis_consumed);
-                                unsafe { ve.as_ptr().add(ar.vis_consumed * 2048) }
+                                unsafe { ve.as_ptr().add(ar.vis_consumed * spec.vision_hidden_size) }
                             } else {
                                 ptr::null()
                             }
@@ -1814,7 +1980,7 @@ fn run_scheduler_loop(
                                 ar.radix_ckpt_saved = true;
                                 if let Some(ckpt_ms) = pools.alloc_mamba_slot(engine, &metrics) {
                                     if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
-                                        let ckpt_pages = aligned_ckpt / KV_PAGE_SIZE;
+                                        let ckpt_pages = aligned_ckpt / page_size;
                                         let old_node = ar.radix_node;
                                         let rkeys = ar
                                             .req
@@ -1867,6 +2033,7 @@ fn run_scheduler_loop(
                                     res.accepted_logprobs[0],
                                     &res.top_ids[0],
                                     &res.top_logprobs[0],
+                                    &spec.eos_token_ids,
                                 ) {
                                     finished_reason = Some(fr);
                                 } else {
@@ -1897,7 +2064,7 @@ fn run_scheduler_loop(
                 aborted_indices.push((idx, FinishReason::Aborted));
                 continue;
             }
-            if ar.seq_len + 8 > max_model_len {
+            if ar.seq_len + max_spec > max_model_len {
                 warn!(
                     "Request {} reached max_model_len ({}), finishing cleanly",
                     ar.req.req_id, max_model_len
@@ -1905,9 +2072,9 @@ fn run_scheduler_loop(
                 aborted_indices.push((idx, FinishReason::Length));
                 continue;
             }
-            let need_pages = (ar.seq_len + 8 + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            let need_pages = (ar.seq_len + max_spec + page_size - 1) / page_size;
             if ar.kv_pages.len() < need_pages {
-                let max_req_pages = max_model_len / KV_PAGE_SIZE;
+                let max_req_pages = max_model_len / page_size;
                 let extra = (need_pages - ar.kv_pages.len() + 4)
                     .min(max_req_pages.saturating_sub(ar.kv_pages.len()));
                 if extra > 0 {
@@ -1955,7 +2122,7 @@ fn run_scheduler_loop(
                 let mut any_bypass = false;
 
                 for (idx, (ar, res)) in running.iter_mut().zip(results.iter()).enumerate() {
-                    let n_acc = (res.num_accepted.clamp(1, 8)) as usize;
+                    let n_acc = (res.num_accepted.clamp(1, max_spec as i32)) as usize;
                     ar.seq_len += n_acc;
                     if res.used_suffix != 0 {
                         any_suffix_skip = true;
@@ -1978,6 +2145,7 @@ fn run_scheduler_loop(
                             res.accepted_logprobs[k],
                             &res.top_ids[k],
                             &res.top_logprobs[k],
+                            &spec.eos_token_ids,
                         ) {
                             req_done = Some(fr);
                             break;
@@ -2028,7 +2196,7 @@ fn run_scheduler_loop(
                         1.0
                     };
                     let ar = if win_spec_reqs > 0 {
-                        (al - 1.0).max(0.0) / 7.0
+                        (al - 1.0).max(0.0) / (max_spec.saturating_sub(1).max(1) as f64)
                     } else {
                         0.0
                     };

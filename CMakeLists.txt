@@ -7,9 +7,14 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Default to SM89 (RTX 4090 tc server); override via -DMAGNON_CUDA_ARCHS="89;120a"
-set(MAGNON_CUDA_ARCHS "89" CACHE STRING "Target CUDA architectures (e.g. 89 or 89;120a)")
+# Default to SM89 (RTX 4090 tc server); override via -DMAGNON_CUDA_ARCHS="120a" or "89;120a"
+set(MAGNON_CUDA_ARCHS "89" CACHE STRING "Target CUDA architectures (e.g. 89, 120a, or 89;120a)")
 set(CMAKE_CUDA_ARCHITECTURES ${MAGNON_CUDA_ARCHS})
+
+set(MAGNON_BUILD_SM120 OFF)
+if("${MAGNON_CUDA_ARCHS}" MATCHES "120")
+    set(MAGNON_BUILD_SM120 ON)
+endif()
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -43,11 +48,21 @@ file(GLOB_RECURSE MAGNON_CUDA_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/lm_head/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm89/*.cu"
 )
+if(MAGNON_BUILD_SM120)
+    file(GLOB_RECURSE MAGNON_SM120_CUDA_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/*.cu"
+    )
+    list(APPEND MAGNON_CUDA_SOURCES ${MAGNON_SM120_CUDA_SOURCES})
+endif()
 
 add_library(magnon_engine SHARED
     ${MAGNON_CPP_SOURCES}
     ${MAGNON_CUDA_SOURCES}
 )
+
+if(MAGNON_BUILD_SM120)
+    target_compile_definitions(magnon_engine PUBLIC MAGNON_HAS_SM120=1)
+endif()
 
 target_include_directories(magnon_engine PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
