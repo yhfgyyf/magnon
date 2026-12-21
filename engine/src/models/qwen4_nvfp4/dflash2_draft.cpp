@@ -93,7 +93,7 @@ void DFlash2Runtime::allocate_pools(int max_running_reqs, int max_mamba_cache, i
     max_slots = std::max(1, std::min(max_running_reqs, 32));
     max_mamba_slots = std::max(max_slots, std::min(max_mamba_cache > 0 ? max_mamba_cache : max_slots, 128));
     max_ctx_tokens = std::max(512, std::min(max_chunk_toks, DFlash2Config::SWA_WINDOW));
-    max_rope_len = 262144;
+    max_rope_len = 1048576;
 
     const int64_t S = max_slots;
     const int64_t MS = max_mamba_slots;
@@ -112,8 +112,7 @@ void DFlash2Runtime::allocate_pools(int max_running_reqs, int max_mamba_cache, i
     // 2. Scratch Arena
     uint64_t sb = 0;
     auto add_s = [&](uint64_t b) { sb = hal::align_up(sb, 256) + b; };
-    add_s(static_cast<uint64_t>(max_rope_len) * 64 * sizeof(float)); // rope_cos
-    add_s(static_cast<uint64_t>(max_rope_len) * 64 * sizeof(float)); // rope_sin
+    add_s(64ULL * sizeof(float)); // rope_cos (stores inv_freq[0..63] for exact on-the-fly sincosf!)
     add_s(T * 2048 * sizeof(__nv_bfloat16)); // ctx_hidden
     add_s(T * 256  * sizeof(__nv_bfloat16)); // ctx_k
     add_s(T * 256  * sizeof(__nv_bfloat16)); // ctx_v
@@ -155,8 +154,8 @@ void DFlash2Runtime::allocate_pools(int max_running_reqs, int max_mamba_cache, i
         using ElemT = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
         ptr = reinterpret_cast<ElemT*>(scratch_arena.alloc(cnt * sizeof(ElemT), 256));
     };
-    salloc(rope_cos,      static_cast<uint64_t>(max_rope_len) * 64);
-    salloc(rope_sin,      static_cast<uint64_t>(max_rope_len) * 64);
+    salloc(rope_cos,      64);
+    rope_sin = nullptr;
     salloc(ctx_hidden,    T * 2048);
     salloc(ctx_k,         T * 256);
     salloc(ctx_v,         T * 256);

@@ -28,16 +28,12 @@ __device__ __forceinline__ float silu_f32(float x) {
 }
 
 // ----------------------------------------------------------------------------
-// 1. Full NeoX RoPE Cos/Sin Table (rotary_dim = 128, half_rot = 64)
+// 1. Full NeoX RoPE inv_freq Table (rotary_dim = 128, half_rot = 64 -> unlimited ctx!)
 // ----------------------------------------------------------------------------
-__global__ void dflash_init_rope_k(float* cos_tab, float* sin_tab, int max_len, int half_rot, float theta) {
-    int pos = blockIdx.x;
+__global__ void dflash_init_rope_k(float* inv_freq_tab, float* /*unused*/, int /*max_len*/, int half_rot, float theta) {
     int i = threadIdx.x;
-    if (pos < max_len && i < half_rot) {
-        float inv_freq = powf(theta, -float(2 * i) / float(2 * half_rot));
-        float angle = float(pos) * inv_freq;
-        cos_tab[pos * half_rot + i] = cosf(angle);
-        sin_tab[pos * half_rot + i] = sinf(angle);
+    if (i < half_rot) {
+        inv_freq_tab[i] = powf(theta, -float(2 * i) / float(2 * half_rot));
     }
 }
 
@@ -490,10 +486,14 @@ __global__ void dflash_ctx_k_norm_rope_store_k(
 
     float ov;
     if (d < 64) {
-        ov = sk[d] * rope_cos[pos * 64 + d] - sk[d + 64] * rope_sin[pos * 64 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
+        ov = sk[d] * c - sk[d + 64] * s;
     } else {
         int j = d - 64;
-        ov = sk[j] * rope_sin[pos * 64 + j] + sk[d] * rope_cos[pos * 64 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
+        ov = sk[j] * s + sk[d] * c;
     }
     kv_k_layer[dst_idx] = __float2bfloat16_rn(ov);
 }
@@ -544,10 +544,14 @@ __global__ void dflash_ctx_k_norm_rope_store_batched_k(
 
     float ov;
     if (d < 64) {
-        ov = sk[d] * rope_cos[pos * 64 + d] - sk[d + 64] * rope_sin[pos * 64 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
+        ov = sk[d] * c - sk[d + 64] * s;
     } else {
         int j = d - 64;
-        ov = sk[j] * rope_sin[pos * 64 + j] + sk[d] * rope_cos[pos * 64 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
+        ov = sk[j] * s + sk[d] * c;
     }
     kv_k_layer[dst_idx] = __float2bfloat16_rn(ov);
 }
@@ -608,10 +612,14 @@ __global__ void dflash_block_qk_norm_rope_k(
 
     float ov;
     if (d < 64) {
-        ov = sx[d] * rope_cos[pos * 64 + d] - sx[d + 64] * rope_sin[pos * 64 + d];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + d), &s, &c);
+        ov = sx[d] * c - sx[d + 64] * s;
     } else {
         int j = d - 64;
-        ov = sx[j] * rope_sin[pos * 64 + j] + sx[d] * rope_cos[pos * 64 + j];
+        float s, c;
+        sincosf(static_cast<float>(pos) * __ldg(rope_cos + j), &s, &c);
+        ov = sx[j] * s + sx[d] * c;
     }
     ptr[d] = __float2bfloat16_rn(ov);
 }
@@ -1338,7 +1346,7 @@ __global__ void dflash_selector_walk_k(
 // ================= Public Launchers =================
 
 void launch_dflash_init_rope(float* cos_tab, float* sin_tab, int max_len, int half_rot, float theta, cudaStream_t s) {
-    dflash_init_rope_k<<<max_len, half_rot, 0, s>>>(cos_tab, sin_tab, max_len, half_rot, theta);
+    dflash_init_rope_k<<<1, half_rot, 0, s>>>(cos_tab, sin_tab, max_len, half_rot, theta);
 }
 
 void launch_fp8_pc_linear_sm89(

@@ -10,8 +10,9 @@
 namespace magnon::sm89 {
 
 struct QsaPrefillWorkspace {
-    static constexpr int MAX_KV_TOKENS = 262144; // Full 256K context (covers 32K..233K ultra-long prefill!)
+    static constexpr int MAX_KV_TOKENS = 262144; // V24 contiguous staging cap (256K); >256K uses paged fallback
     static constexpr int MAX_KV_BLKS   = MAX_KV_TOKENS / 4; // 65,536 4-token blocks
+    static constexpr int MAX_IDX_BLKS  = 262144; // Full 1,048,576 (1M) context for SM89 FP8 TC Indexer!
     static constexpr int MAX_G8        = 1024;   // max_chunk_tokens / 8 (up to 8192 tokens/chunk)
     static constexpr int PF2_MAX_SH_8  = 2048;
     static constexpr int PF2_MAX_SUB_8 = 1024;

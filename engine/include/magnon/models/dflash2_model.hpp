@@ -82,9 +82,9 @@ struct DFlash2Runtime {
     int max_slots = 32;
     int max_mamba_slots = 32;
     int max_ctx_tokens = 8192;
-    int max_rope_len = 262144;
+    int max_rope_len = 1048576;
 
-    // Precomputed FP32 Full RoPE cos/sin [max_rope_len, 64] (rotary_dim = 128)
+    // Precomputed FP32 Full RoPE inv_freq [64] stored in rope_cos (exact on-the-fly sincosf -> unlimited ctx, 0 OOB, -128MB VRAM!)
     float* rope_cos = nullptr;
     float* rope_sin = nullptr;
 
