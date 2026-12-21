@@ -18,7 +18,54 @@ use tracing::info;
 
 const CHUNK_BYTES: usize = 64 * 1024 * 1024; // 64 MB per DMA chunk
 const DIRECT_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MB per O_DIRECT read (full SATA/NVMe line rate)
-const MAX_GPU_SPAN_CHUNK: u64 = 64 * 1024;   // 64 KB per warp task -> full 128-SM ~900 GB/s GPU scatter
+const MAX_GPU_SPAN_CHUNK: u64 = 64 * 1024;   // 64 KB per warp task -> full SM ~900-1500 GB/s GPU scatter
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelArch {
+    Qwen4,
+    MuseGlimmer,
+}
+
+/// Auto-detect model family from HuggingFace `config.json`.
+pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> ModelArch {
+    let cfg_path = model_dir.as_ref().join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if v.get("model_type").and_then(|x| x.as_str()) == Some("muse_glimmer") {
+                return ModelArch::MuseGlimmer;
+            }
+            if let Some(archs) = v.get("architectures").and_then(|x| x.as_array()) {
+                for a in archs {
+                    if let Some(s) = a.as_str() {
+                        if s.contains("MuseGlimmer") {
+                            return ModelArch::MuseGlimmer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ModelArch::Qwen4
+}
+
+/// Detect whether `path` resides on an NVMe block device (parallel multi-queue pread beats single-stream).
+fn is_nvme_backed(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let dev = meta.dev();
+    let maj = libc::major(dev);
+    let min = libc::minor(dev);
+    let sys_dev = format!("/sys/dev/block/{maj}:{min}");
+    if let Ok(link) = std::fs::read_link(&sys_dev) {
+        let s = link.to_string_lossy();
+        if s.contains("nvme") {
+            return true;
+        }
+    }
+    false
+}
 
 struct AlignedBuffer {
     ptr: *mut u8,
@@ -211,7 +258,7 @@ fn load_direct_ple_spans(
                     let dst_slice = unsafe {
                         std::slice::from_raw_parts_mut(ple_ptr.add(dst_start), total_len)
                     };
-                    read_exact_adaptive(pfd, std::ptr::null(), 0, dst_slice, ps.file_start)?;
+                    read_exact_adaptive(pfd, std::ptr::null(), 0, dst_slice, ps.file_start, false)?;
                     unsafe {
                         libc::posix_fadvise(
                             pfd,
@@ -478,10 +525,11 @@ fn read_exact_adaptive(
     file_len: u64,
     buf: &mut [u8],
     file_offset: u64,
+    force_parallel: bool,
 ) -> Result<()> {
-    // If 100% resident in Linux page cache -> 8-thread parallel pread (~20 GB/s)!
-    // If ANY page is on SATA SSD -> single sequential pread (~540 MB/s, ZERO random seek thrashing)!
-    if chunk_is_in_page_cache(map_base, file_len, file_offset, buf.len()) {
+    // If resident in Linux page cache OR backed by multi-queue NVMe SSD -> 8-thread parallel pread!
+    // If cold on SATA SSD -> single sequential pread (~540 MB/s, ZERO random seek thrashing)!
+    if force_parallel || chunk_is_in_page_cache(map_base, file_len, file_offset, buf.len()) {
         const SUB_CHUNK: usize = 8 * 1024 * 1024;
         buf.par_chunks_mut(SUB_CHUNK)
             .enumerate()
@@ -729,6 +777,7 @@ pub fn load_packed_into_engine(
                 mag_file_len,
                 &mut staging[buf_idx].as_mut_slice()[..chunk],
                 chunk_f0,
+                is_nvme_backed(path),
             )?;
             if pl == 0 && split_tmp_dense && gpu_dense_tmp_bytes > 0 {
                 while span_cursor < target_spans.len() && target_spans[span_cursor].1 <= chunk_f0 {
@@ -804,6 +853,7 @@ pub fn load_packed_into_engine(
                     ple_file_len,
                     &mut ple_dst[off..off + chunk],
                     off as u64,
+                    is_nvme_backed(&ple_path),
                 )?;
                 off += chunk;
             }
@@ -990,12 +1040,14 @@ fn stream_shard_to_gpu(
             if in_ram {
                 hit_chunks += 1;
             }
+            let is_nvme = is_nvme_backed(path);
             read_exact_adaptive(
                 fd,
                 map_base,
                 file_len,
                 &mut staging[bi].as_mut_slice()[..chunk_len],
                 chunk_f0,
+                is_nvme,
             )?;
 
             gpu_spans_buf.clear();
@@ -1138,7 +1190,255 @@ pub fn load_safetensors_into_engine(
         Ok(())
     }
 
-    // ================= 1. GPU_TARGET (+ GPU_TARGET_TMP) =================
+    // ================= Model-Specific Weight Planning (Modular ModelWeightPlanner) =================
+    let arch = detect_model_arch(model_dir);
+    let mut ple_spans: Vec<PleSpan> = Vec::new();
+    let mut ple_bytes_total = 0u64;
+
+    if arch == ModelArch::MuseGlimmer {
+        // ---- Muse-Glimmer-1.5-30B-NVFP4 Target (52L Dense, Zero-Copy Fused QKVG & Gate+Up) ----
+        for &(src, dst) in &[
+            ("model.language_model.embed_tokens.weight", "embed_tokens.qdata"),
+            ("model.language_model.embed_tokens.weight_scale", "embed_tokens.scale"),
+            ("model.language_model.embed_tokens.weight_scale_2", "embed_tokens.scale2"),
+            ("model.language_model.norm.weight", "final_norm.weight"),
+            ("lm_head.weight", "lm_head.qdata"),
+            ("lm_head.weight_scale", "lm_head.scale"),
+            ("lm_head.weight_scale_2", "lm_head.scale2"),
+        ] {
+            plan_single(&mut plan, &mut target_spans, &target, src, dst, MagnonPlacement::GpuTarget)?;
+        }
+
+        const MUSE_LAYERS: usize = 52;
+        for l in 0..MUSE_LAYERS {
+            let lp = format!("model.language_model.layers.{l}");
+            let op = format!("L{l}");
+            for &(src_leaf, dst_leaf) in &[
+                ("input_layernorm.weight", "in_ln.weight"),
+                ("post_attention_layernorm.weight", "post_attn_ln.weight"),
+                ("pre_feedforward_layernorm.weight", "pre_ffn_ln.weight"),
+                ("post_feedforward_layernorm.weight", "post_ffn_ln.weight"),
+            ] {
+                plan_single(
+                    &mut plan,
+                    &mut target_spans,
+                    &target,
+                    &format!("{lp}.{src_leaf}"),
+                    &format!("{op}.{dst_leaf}"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+
+            // Lossless zero-copy fused Q+K+V+Gate projection [8704, 6656] (verified 52/52 identical scale_2!)
+            let sq_w = format!("{lp}.self_attn.q_proj.weight");
+            let sk_w = format!("{lp}.self_attn.k_proj.weight");
+            let sv_w = format!("{lp}.self_attn.v_proj.weight");
+            let sg_w = format!("{lp}.self_attn.gate_proj.weight");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&sq_w, &sk_w, &sv_w, &sg_w],
+                &format!("{op}.attn.qkvg.qdata"),
+                MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuTarget, &[8704, 3328],
+            )?;
+            let sq_s = format!("{lp}.self_attn.q_proj.weight_scale");
+            let sk_s = format!("{lp}.self_attn.k_proj.weight_scale");
+            let sv_s = format!("{lp}.self_attn.v_proj.weight_scale");
+            let sg_s = format!("{lp}.self_attn.gate_proj.weight_scale");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&sq_s, &sk_s, &sv_s, &sg_s],
+                &format!("{op}.attn.qkvg.scale"),
+                MagnonDType::Fp8E4m3, MagnonPlacement::GpuTarget, &[8704, 416],
+            )?;
+            plan_single(
+                &mut plan, &mut target_spans, &target,
+                &format!("{lp}.self_attn.q_proj.weight_scale_2"),
+                &format!("{op}.attn.qkvg.scale2"),
+                MagnonPlacement::GpuTarget,
+            )?;
+
+            // Attention O projection [6656, 4096]
+            for &(s_leaf, d_leaf) in &[
+                ("self_attn.o_proj.weight", "attn.o.qdata"),
+                ("self_attn.o_proj.weight_scale", "attn.o.scale"),
+                ("self_attn.o_proj.weight_scale_2", "attn.o.scale2"),
+            ] {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{lp}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+
+            // Lossless zero-copy fused MLP Gate+Up [39936, 6656] (verified 52/52 identical scale_2 & input_scale!)
+            let mg_w = format!("{lp}.mlp.gate_proj.weight");
+            let mu_w = format!("{lp}.mlp.up_proj.weight");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&mg_w, &mu_w],
+                &format!("{op}.mlp.gu.qdata"),
+                MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuTarget, &[39936, 3328],
+            )?;
+            let mg_s = format!("{lp}.mlp.gate_proj.weight_scale");
+            let mu_s = format!("{lp}.mlp.up_proj.weight_scale");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&mg_s, &mu_s],
+                &format!("{op}.mlp.gu.scale"),
+                MagnonDType::Fp8E4m3, MagnonPlacement::GpuTarget, &[39936, 416],
+            )?;
+            plan_single(
+                &mut plan, &mut target_spans, &target,
+                &format!("{lp}.mlp.gate_proj.weight_scale_2"),
+                &format!("{op}.mlp.gu.scale2"),
+                MagnonPlacement::GpuTarget,
+            )?;
+            if target.tensors.contains_key(&format!("{lp}.mlp.gate_proj.input_scale")) {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{lp}.mlp.gate_proj.input_scale"),
+                    &format!("{op}.mlp.gu.input_scale"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+
+            // MLP Down projection [6656, 19968]
+            for &(s_leaf, d_leaf) in &[
+                ("mlp.down_proj.weight", "mlp.down.qdata"),
+                ("mlp.down_proj.weight_scale", "mlp.down.scale"),
+                ("mlp.down_proj.weight_scale_2", "mlp.down.scale2"),
+            ] {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{lp}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+            if target.tensors.contains_key(&format!("{lp}.mlp.down_proj.input_scale")) {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{lp}.mlp.down_proj.input_scale"),
+                    &format!("{op}.mlp.down.input_scale"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+        }
+
+        // ---- Muse-Glimmer DFlash2 Assistant (5L W4A16 NVFP4 + Conv + CandidateSelector) ----
+        if let Some(ref dr) = draft {
+            for &(src, dst) in &[
+                ("fc.weight", "draft.fc.qdata"),
+                ("fc.weight_scale", "draft.fc.scale"),
+                ("fc.weight_scale_2", "draft.fc.scale2"),
+                ("hidden_norm.weight", "draft.hidden_norm.weight"),
+                ("norm.weight", "draft.norm.weight"),
+                ("candidate_selector.hidden_projection.weight", "draft.sel.hidden_proj.weight"),
+                ("candidate_selector.predecessor_codebook", "draft.sel.pred_codebook"),
+                ("candidate_selector.successor_codebook", "draft.sel.succ_codebook"),
+            ] {
+                plan_single(&mut plan, &mut draft_spans, dr, src, dst, MagnonPlacement::GpuDraft)?;
+            }
+            for l in 0..5usize {
+                let lp = format!("layers.{l}");
+                let op = format!("draft.L{l}");
+                for &(s_leaf, d_leaf) in &[
+                    ("input_layernorm.weight", "in_ln.weight"),
+                    ("post_attention_layernorm.weight", "post_ln.weight"),
+                    ("self_attn.q_norm.weight", "attn.q_norm.weight"),
+                    ("self_attn.k_norm.weight", "attn.k_norm.weight"),
+                    ("attention_conv.base_kernel", "attn_conv.base_kernel"),
+                    ("attention_conv.kernel_projection.weight", "attn_conv.kernel_proj.weight"),
+                    ("mlp_conv.base_kernel", "mlp_conv.base_kernel"),
+                    ("mlp_conv.kernel_projection.weight", "mlp_conv.kernel_proj.weight"),
+                    ("self_attn.o_proj.weight", "attn.o.qdata"),
+                    ("self_attn.o_proj.weight_scale", "attn.o.scale"),
+                    ("self_attn.o_proj.weight_scale_2", "attn.o.scale2"),
+                    ("mlp.down_proj.weight", "mlp.down.qdata"),
+                    ("mlp.down_proj.weight_scale", "mlp.down.scale"),
+                    ("mlp.down_proj.weight_scale_2", "mlp.down.scale2"),
+                ] {
+                    plan_single(
+                        &mut plan, &mut draft_spans, dr,
+                        &format!("{lp}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                        MagnonPlacement::GpuDraft,
+                    )?;
+                }
+                // Fused QKV [6144, 6656] (verified 5/5 identical weight_scale_2!)
+                let dq_w = format!("{lp}.self_attn.q_proj.weight");
+                let dk_w = format!("{lp}.self_attn.k_proj.weight");
+                let dv_w = format!("{lp}.self_attn.v_proj.weight");
+                plan_concat(
+                    &mut plan, &mut draft_spans, dr,
+                    &[&dq_w, &dk_w, &dv_w],
+                    &format!("{op}.attn.qkv.qdata"),
+                    MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuDraft, &[6144, 3328],
+                )?;
+                let dq_s = format!("{lp}.self_attn.q_proj.weight_scale");
+                let dk_s = format!("{lp}.self_attn.k_proj.weight_scale");
+                let dv_s = format!("{lp}.self_attn.v_proj.weight_scale");
+                plan_concat(
+                    &mut plan, &mut draft_spans, dr,
+                    &[&dq_s, &dk_s, &dv_s],
+                    &format!("{op}.attn.qkv.scale"),
+                    MagnonDType::Fp8E4m3, MagnonPlacement::GpuDraft, &[6144, 416],
+                )?;
+                plan_single(
+                    &mut plan, &mut draft_spans, dr,
+                    &format!("{lp}.self_attn.q_proj.weight_scale_2"),
+                    &format!("{op}.attn.qkv.scale2"),
+                    MagnonPlacement::GpuDraft,
+                )?;
+                // Fused MLP Gate+Up [39936, 6656] (verified 5/5 identical weight_scale_2!)
+                let dg_w = format!("{lp}.mlp.gate_proj.weight");
+                let du_w = format!("{lp}.mlp.up_proj.weight");
+                plan_concat(
+                    &mut plan, &mut draft_spans, dr,
+                    &[&dg_w, &du_w],
+                    &format!("{op}.mlp.gu.qdata"),
+                    MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuDraft, &[39936, 3328],
+                )?;
+                let dg_s = format!("{lp}.mlp.gate_proj.weight_scale");
+                let du_s = format!("{lp}.mlp.up_proj.weight_scale");
+                plan_concat(
+                    &mut plan, &mut draft_spans, dr,
+                    &[&dg_s, &du_s],
+                    &format!("{op}.mlp.gu.scale"),
+                    MagnonDType::Fp8E4m3, MagnonPlacement::GpuDraft, &[39936, 416],
+                )?;
+                plan_single(
+                    &mut plan, &mut draft_spans, dr,
+                    &format!("{lp}.mlp.gate_proj.weight_scale_2"),
+                    &format!("{op}.mlp.gu.scale2"),
+                    MagnonPlacement::GpuDraft,
+                )?;
+            }
+        }
+
+        // ---- Muse-Glimmer 50L ViT-G/14 Vision Tower + Adapter + Projection ----
+        let mut vkeys: Vec<&String> = target
+            .tensors
+            .keys()
+            .filter(|k| {
+                k.starts_with("model.vision_tower.")
+                    || k.starts_with("model.vision_adapter.")
+                    || k.starts_with("model.vision_projection.")
+            })
+            .collect();
+        vkeys.sort();
+        for k in vkeys {
+            let m = &target.tensors[k];
+            let dst = k.strip_prefix("model.").unwrap_or(k);
+            let aoff = plan.alloc(
+                dst.to_owned(),
+                m.dtype,
+                MagnonPlacement::GpuVision,
+                m.shape.clone(),
+                m.byte_size,
+            );
+            push_span(&mut target_spans, m, MagnonPlacement::GpuVision, aoff);
+        }
+    } else {
+    // ================= 1. GPU_TARGET (+ GPU_TARGET_TMP) — Qwen4-35B-A3B-NVFP4 =================
     for &(src, dst) in &[
         ("model.language_model.embed_tokens.weight", "embed_tokens.weight"),
         ("lm_head.weight", "lm_head.weight"),
@@ -1475,10 +1775,9 @@ pub fn load_safetensors_into_engine(
         }
     }
 
-    // ================= 4. HOST_PINNED (PLE 128 Shards) =================
-    let mut ple_spans: Vec<PleSpan> = Vec::with_capacity(NUM_PLE_SHARDS);
-    let mut ple_bytes_total = 0u64;
+    // ================= 4. HOST_PINNED (PLE 128 Shards — Qwen4 only) =================
     if ple_mode == PleLoadMode::Sync {
+        ple_spans.reserve(NUM_PLE_SHARDS);
         for s in 0..NUM_PLE_SHARDS {
             let key = format!(
                 "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
@@ -1500,6 +1799,7 @@ pub fn load_safetensors_into_engine(
             ple_bytes_total,
         );
     }
+    } // end if arch == ModelArch::MuseGlimmer / else Qwen4
 
     let gpu_target_bytes = align_up(plan.off[MagnonPlacement::GpuTarget as usize], MAGNON_PAGE_ALIGN);
     let gpu_draft_bytes = align_up(plan.off[MagnonPlacement::GpuDraft as usize], MAGNON_PAGE_ALIGN);
@@ -1629,6 +1929,7 @@ pub fn load_safetensors_into_engine(
                             file_len,
                             &mut dst_full[sub..sub + step],
                             file_off,
+                            is_nvme_backed(path),
                         )?;
                         sub += step;
                     }

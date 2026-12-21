@@ -21,6 +21,16 @@ pub enum MagnonStatus {
     Internal = -6,
 }
 
+pub const MAGNON_MAX_SPEC_TOKENS: usize = 16;
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MagnonModelArch {
+    Auto = 0,
+    Qwen435BNvfp4 = 1,
+    MuseGlimmer30B = 2,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MagnonEngineConfig {
@@ -47,6 +57,22 @@ pub struct MagnonEngineConfig {
     pub ple_on_gpu: i32,
     pub enable_vision: i32,
     pub host_hicache_bytes: u64,
+    pub model_arch: i32,
+    pub kv_page_size: i32,
+    pub mlp_act_quant: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MagnonModelSpec {
+    pub model_arch: i32,
+    pub vocab_size: i32,
+    pub hidden_size: i32,
+    pub kv_page_size: i32,
+    pub max_spec_tokens: i32,
+    pub has_recurrent_state: i32,
+    pub vision_hidden_size: i32,
+    pub swa_window_size: i32,
 }
 
 impl Default for MagnonEngineConfig {
@@ -75,6 +101,9 @@ impl Default for MagnonEngineConfig {
             ple_on_gpu: 0,
             enable_vision: 1,
             host_hicache_bytes: 0,
+            model_arch: 0,
+            kv_page_size: 0,
+            mlp_act_quant: 0,
         }
     }
 }
@@ -189,10 +218,10 @@ pub struct MagnonScatterSpan {
 pub struct MagnonStepResult {
     pub req_slot: i32,
     pub num_accepted: i32,
-    pub accepted_tokens: [i32; 8],
-    pub accepted_logprobs: [f32; 8],
-    pub top_ids: [[i32; 16]; 8],
-    pub top_logprobs: [[f32; 16]; 8],
+    pub accepted_tokens: [i32; MAGNON_MAX_SPEC_TOKENS],
+    pub accepted_logprobs: [f32; MAGNON_MAX_SPEC_TOKENS],
+    pub top_ids: [[i32; 16]; MAGNON_MAX_SPEC_TOKENS],
+    pub top_logprobs: [[f32; 16]; MAGNON_MAX_SPEC_TOKENS],
     pub used_suffix: i32,
     pub used_tree: i32,
     pub used_bypass: i32,
@@ -203,10 +232,10 @@ impl Default for MagnonStepResult {
         Self {
             req_slot: 0,
             num_accepted: 0,
-            accepted_tokens: [0; 8],
-            accepted_logprobs: [0.0; 8],
-            top_ids: [[0; 16]; 8],
-            top_logprobs: [[0.0; 16]; 8],
+            accepted_tokens: [0; MAGNON_MAX_SPEC_TOKENS],
+            accepted_logprobs: [0.0; MAGNON_MAX_SPEC_TOKENS],
+            top_ids: [[0; 16]; MAGNON_MAX_SPEC_TOKENS],
+            top_logprobs: [[0.0; 16]; MAGNON_MAX_SPEC_TOKENS],
             used_suffix: 0,
             used_tree: 0,
             used_bypass: 0,
@@ -350,6 +379,10 @@ unsafe extern "C" {
     pub fn magnon_engine_get_stats(
         engine: *mut MagnonEngineOpaque,
         out_stats: *mut MagnonEngineStats,
+    ) -> i32;
+    pub fn magnon_engine_get_model_spec(
+        engine: *mut MagnonEngineOpaque,
+        out_spec: *mut MagnonModelSpec,
     ) -> i32;
 
     pub fn magnon_engine_hicache_init(
@@ -621,6 +654,15 @@ impl EngineHandle {
         Ok(st)
     }
 
+    pub fn get_model_spec(&self) -> Result<MagnonModelSpec> {
+        let mut sp = MagnonModelSpec::default();
+        check(
+            unsafe { magnon_engine_get_model_spec(self.ptr, &mut sp) },
+            "magnon_engine_get_model_spec",
+        )?;
+        Ok(sp)
+    }
+
     pub fn eval_last_logits(&mut self, token_ids: &[i32], vocab_size: usize) -> Result<Vec<f32>> {
         let mut logits = vec![0.0f32; vocab_size];
         check(
@@ -693,8 +735,12 @@ impl EngineHandle {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<(Vec<u16>, usize)> {
+        let hidden = self
+            .get_model_spec()
+            .map(|s| s.vision_hidden_size.max(1) as usize)
+            .unwrap_or(2048);
         let num_merged = num_patches / 4;
-        let mut out = vec![0u16; num_merged * 2048];
+        let mut out = vec![0u16; num_merged * hidden];
         let mut out_n: i32 = 0;
         check(
             unsafe {

@@ -267,6 +267,166 @@ fn preprocess_rgb_image(rgb: &image::RgbImage) -> Result<PreprocessedImage> {
     })
 }
 
+// ============================================================================
+// Muse-Glimmer-1.5-30B-NVFP4 Image Preprocessor (patch=14, temporal=2, merge=2, max_tokens=4096)
+// Exact match to `MuseGlimmerImageProcessor`: row-major [grid_h, grid_w] + [T=2, C=3, 14, 14] = 1176!
+// ============================================================================
+
+pub const MUSE_PATCH_SIZE: usize = 14;
+pub const MUSE_TEMPORAL_PATCH: usize = 2;
+pub const MUSE_MERGE_SIZE: usize = 2;
+pub const MUSE_MAX_IMAGE_TOKENS: usize = 4096;
+
+pub fn muse_smart_resize(height: usize, width: usize) -> (usize, usize) {
+    let unit = (MUSE_PATCH_SIZE * MUSE_MERGE_SIZE) as f64; // 28
+    let max_t = MUSE_MAX_IMAGE_TOKENS as f64;
+    let mut ideal_h = height as f64 / unit;
+    let mut ideal_w = width as f64 / unit;
+    let ratio = if ideal_h > 0.0 { ideal_w / ideal_h } else { 1.0 };
+    if ideal_h * ideal_w > max_t {
+        ideal_h = (max_t / ratio).sqrt();
+        ideal_w = ideal_h * ratio;
+    }
+    let hs = [ideal_h.floor() as usize, ideal_h.ceil() as usize];
+    let ws = [ideal_w.floor() as usize, ideal_w.ceil() as usize];
+    let orig_ar = height as f64 / (width.max(1) as f64);
+
+    let mut best: Option<(usize, usize, f64)> = None;
+    for &ph in &hs {
+        for &pw in &ws {
+            if ph >= 1 && pw >= 1 && ph * pw <= MUSE_MAX_IMAGE_TOKENS {
+                let err = ((ph as f64 / pw as f64) - orig_ar).abs();
+                if best.map_or(true, |b| err < b.2) {
+                    best = Some((ph, pw, err));
+                }
+            }
+        }
+    }
+    let (ph, pw) = match best {
+        Some((h, w, _)) => (h, w),
+        None => ((ideal_h.round() as usize).max(1), (ideal_w.round() as usize).max(1)),
+    };
+    (ph * MUSE_PATCH_SIZE * MUSE_MERGE_SIZE, pw * MUSE_PATCH_SIZE * MUSE_MERGE_SIZE)
+}
+
+fn preprocess_muse_rgb_image(rgb: &image::RgbImage) -> Result<PreprocessedImage> {
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (rh, rw) = muse_smart_resize(h, w);
+    let resized = if rh != h || rw != w {
+        image::imageops::resize(rgb, rw as u32, rh as u32, FilterType::CatmullRom)
+    } else {
+        rgb.clone()
+    };
+
+    let grid_t = 1usize;
+    let grid_h = rh / MUSE_PATCH_SIZE;
+    let grid_w = rw / MUSE_PATCH_SIZE;
+    let num_patches = grid_t * grid_h * grid_w;
+    let num_merged_tokens = grid_t * (grid_h / MUSE_MERGE_SIZE) * (grid_w / MUSE_MERGE_SIZE);
+    let patch_dim = MUSE_TEMPORAL_PATCH * 3 * MUSE_PATCH_SIZE * MUSE_PATCH_SIZE; // 1176
+    let mut patches_bf16 = vec![0u16; num_patches * patch_dim];
+    let lut = bf16_norm_lut();
+    let raw_rgb = resized.as_raw();
+    let row_stride = rw * 3;
+
+    // Exact MuseGlimmerImageProcessor layout: row-major (grid_h, grid_w) x [T=2, C=3, ph=14, pw=14]
+    patches_bf16
+        .par_chunks_mut(grid_w * patch_dim)
+        .enumerate()
+        .for_each(|(ph, row_buf)| {
+            for pw in 0..grid_w {
+                let dst = &mut row_buf[pw * patch_dim..(pw + 1) * patch_dim];
+                let mut out_i = 0usize;
+                for _tp in 0..MUSE_TEMPORAL_PATCH {
+                    for c in 0..3usize {
+                        for dy in 0..MUSE_PATCH_SIZE {
+                            let y_off = (ph * MUSE_PATCH_SIZE + dy) * row_stride + pw * MUSE_PATCH_SIZE * 3 + c;
+                            for dx in 0..MUSE_PATCH_SIZE {
+                                let px = raw_rgb[y_off + dx * 3] as usize;
+                                dst[out_i] = lut[px];
+                                out_i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    let image_hash = hash_bytes_64(raw_rgb);
+    Ok(PreprocessedImage {
+        image_hash,
+        grid_t,
+        grid_h,
+        grid_w,
+        num_patches,
+        num_merged_tokens,
+        patches_bf16: Arc::new(patches_bf16),
+    })
+}
+
+pub fn preprocess_muse_image_bytes(bytes: &[u8]) -> Result<PreprocessedImage> {
+    let img = image::load_from_memory(bytes).context("failed decoding image")?;
+    preprocess_muse_rgb_image(&img.to_rgb8())
+}
+
+pub fn preprocess_muse_image_url(url: &str) -> Result<PreprocessedImage> {
+    let raw_bytes = if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once("base64,")
+            .ok_or_else(|| anyhow::anyhow!("unsupported data URL (missing base64,)"))?;
+        B64.decode(b64.trim()).context("failed decoding base64 image")?
+    } else if let Some(path) = url.strip_prefix("file://") {
+        std::fs::read(path).with_context(|| format!("failed reading image {path}"))?
+    } else {
+        bail!("unsupported image URL scheme (expected data:image/...;base64, or file://)");
+    };
+    preprocess_muse_image_bytes(&raw_bytes)
+}
+
+fn muse_preprocess_cache() -> &'static Mutex<VecDeque<(u64, PreprocessedImage)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(u64, PreprocessedImage)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(32)))
+}
+
+pub fn preprocess_muse_image_url_cached(url: &str) -> Result<PreprocessedImage> {
+    let key = hash_bytes_64(url.as_bytes());
+    {
+        let mut guard = muse_preprocess_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            if let Some(entry) = guard.remove(pos) {
+                let cloned = entry.1.clone();
+                guard.push_back(entry);
+                return Ok(cloned);
+            }
+        }
+    }
+    let mut prep = preprocess_muse_image_url(url)?;
+    prep.image_hash = key;
+    {
+        let mut guard = muse_preprocess_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard.remove(pos);
+        } else if guard.len() >= 32 {
+            guard.pop_front();
+        }
+        guard.push_back((key, prep.clone()));
+    }
+    Ok(prep)
+}
+
+pub fn preprocess_muse_image_urls_cached(urls: &[String]) -> Result<Vec<PreprocessedImage>> {
+    if urls.len() <= 1 {
+        return urls.iter().map(|u| preprocess_muse_image_url_cached(u)).collect();
+    }
+    urls.par_iter()
+        .map(|u| preprocess_muse_image_url_cached(u))
+        .collect()
+}
+
 /// Build 3D MRoPE positions [3 * seq_len] (t, h, w planes) for expanded token sequence.
 pub fn build_mrope_positions(
     token_ids: &[u32],

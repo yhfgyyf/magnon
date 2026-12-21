@@ -523,7 +523,16 @@ public:
 
 } // namespace
 
+#ifdef MAGNON_HAS_SM120
+KernelBackend* create_sm120_kernel_backend();
+#endif
+
 KernelBackend* create_kernel_backend(const DeviceCaps& caps) {
+#ifdef MAGNON_HAS_SM120
+    if (caps.arch == ArchId::CUDA_SM120) {
+        return create_sm120_kernel_backend();
+    }
+#endif
     (void)caps;
     return new Sm89Backend();
 }
