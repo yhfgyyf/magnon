@@ -585,9 +585,10 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
         pa.alloc_n(qsa_pf_ws.sub_blks,  static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
         pa.alloc_n(qsa_pf_ws.sub_masks, static_cast<uint64_t>(pf_g8) * 4 * sm89::QsaPrefillWorkspace::PF2_MAX_SUB_8);
         pa.alloc_n(qsa_pf_ws.n_sub,     static_cast<uint64_t>(pf_g8) * 4);
-        pa.alloc_n(qsa_pf_ws.g_status,  static_cast<uint64_t>(pf_g8));
-        pa.alloc_n(qsa_pf_ws.g_work,    static_cast<uint64_t>(pf_g8));
-        pa.alloc_n(qsa_pf_ws.g_order,   static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.g_status,      static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.g_work,        static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.g_order,       static_cast<uint64_t>(pf_g8));
+        pa.alloc_n(qsa_pf_ws.active_bitmap, static_cast<uint64_t>(sm89::QsaPrefillWorkspace::MAX_KV_BLKS / 32));
         const uint64_t after_qsa_ws = std::max(pa.mark(), after_pf_fp8);
 
         pa.reset(0);

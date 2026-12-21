@@ -10,30 +10,31 @@
 namespace magnon::sm89 {
 
 struct QsaPrefillWorkspace {
-    static constexpr int MAX_KV_TOKENS = 262144; // V24 contiguous staging cap (256K); >256K uses paged fallback
-    static constexpr int MAX_KV_BLKS   = MAX_KV_TOKENS / 4; // 65,536 4-token blocks
+    static constexpr int MAX_KV_TOKENS = 1048576; // Full 1M context for V24 BQ=8 FWHT-INT8/FP8 Prefill (+ Active-Bitmask Skip!)
+    static constexpr int MAX_KV_BLKS   = MAX_KV_TOKENS / 4; // 262,144 4-token blocks
     static constexpr int MAX_IDX_BLKS  = 262144; // Full 1,048,576 (1M) context for SM89 FP8 TC Indexer!
     static constexpr int MAX_G8        = 1024;   // max_chunk_tokens / 8 (up to 8192 tokens/chunk)
     static constexpr int PF2_MAX_SH_8  = 2048;
     static constexpr int PF2_MAX_SUB_8 = 1024;
     static constexpr int IDX_Q_CHUNK   = 512;
 
-    // 68 MB: K_s8 [2, MAX_KV_TOKENS, 256] (also aliased for idx_logits_u16 [512, MAX_KV_BLKS] = 35.6 MB during indexer!)
+    // 512 MiB: K_s8 [2, MAX_KV_TOKENS, 256] (also aliased for idx_logits_u16 [512, MAX_KV_BLKS] = 256 MiB during indexer!)
     uint8_t*  k_s8      = nullptr;
-    // 68 MB: V_fp8_t4 [2, MAX_KV_BLKS, 256, 4] (also aliased for idx_q_fp8 + idx_k_fp8 + idx_k_s = 8.4 MB during indexer!)
+    // 512 MiB: V_fp8_t4 [2, MAX_KV_BLKS, 256, 4] (also aliased for idx_q_fp8 + idx_k_fp8 + idx_k_s <= 37 MiB during indexer!)
     uint8_t*  v_fp8_t4  = nullptr;
-    float*    k_s       = nullptr; // [2, MAX_KV_TOKENS]
-    float*    v_s       = nullptr; // [2, MAX_KV_TOKENS]
+    float*    k_s       = nullptr; // [2, MAX_KV_TOKENS] (8 MiB)
+    float*    v_s       = nullptr; // [2, MAX_KV_TOKENS] (8 MiB)
 
-    int32_t*  sh_blks   = nullptr; // [MAX_G8, PF2_MAX_SH_8]
-    uint32_t* sh_masks  = nullptr; // [MAX_G8, PF2_MAX_SH_8]
-    int32_t*  n_sh      = nullptr; // [MAX_G8]
-    int32_t*  sub_blks  = nullptr; // [MAX_G8, 4, PF2_MAX_SUB_8]
-    uint16_t* sub_masks = nullptr; // [MAX_G8, 4, PF2_MAX_SUB_8]
-    int32_t*  n_sub     = nullptr; // [MAX_G8, 4]
-    int32_t*  g_status  = nullptr; // [MAX_G8]
-    uint8_t*  g_work    = nullptr; // [MAX_G8]
-    int32_t*  g_order   = nullptr; // [MAX_G8]
+    int32_t*  sh_blks       = nullptr; // [MAX_G8, PF2_MAX_SH_8]
+    uint32_t* sh_masks      = nullptr; // [MAX_G8, PF2_MAX_SH_8]
+    int32_t*  n_sh          = nullptr; // [MAX_G8]
+    int32_t*  sub_blks      = nullptr; // [MAX_G8, 4, PF2_MAX_SUB_8]
+    uint16_t* sub_masks     = nullptr; // [MAX_G8, 4, PF2_MAX_SUB_8]
+    int32_t*  n_sub         = nullptr; // [MAX_G8, 4]
+    int32_t*  g_status      = nullptr; // [MAX_G8]
+    uint8_t*  g_work        = nullptr; // [MAX_G8]
+    int32_t*  g_order       = nullptr; // [MAX_G8]
+    uint32_t* active_bitmap = nullptr; // [MAX_KV_BLKS / 32] = 32 KB (1 bit per 4-token block for active-only dequant!)
 
     int       cap_g8    = 0;
 };
