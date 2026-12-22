@@ -84,6 +84,93 @@ __device__ __forceinline__ float u64_to_unit_f32(uint64_t x) {
 // ============================================================================
 // 1. Batched PLE (Layer 1)
 // ============================================================================
+// Optimized 1-warp (32T) Batched PLE Hash Gather: lane 0 computes 64-bit modulo once & shuffles row;
+// 32 lanes perform 1x 128B coalesced FP8 read (uint32_t) + 2x 128B coalesced BF16 writes (uint2).
+__global__ void __launch_bounds__(32) ple_hash_gather_batched_w32_k(
+    const int32_t* __restrict__ tok_ids,
+    const int32_t* __restrict__ tok_hist_all,
+    const int32_t* __restrict__ mamba_slots,
+    const int32_t* __restrict__ past_lens,
+    int B, int W,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocabs,
+    const uint8_t* __restrict__ ngram_fp8_table,
+    const float* __restrict__ weight_scale,
+    __nv_bfloat16* __restrict__ out_emb,
+    const TreeVerifyState* __restrict__ tree,
+    const int32_t* __restrict__ cu_seqlens = nullptr,
+    const int32_t* __restrict__ tok_req = nullptr,
+    const int32_t* __restrict__ tok_pos = nullptr
+) {
+    const int gt   = blockIdx.x;
+    const int h    = blockIdx.y;
+    const int lane = threadIdx.x; // 0..31
+    const int bi   = tok_req ? tok_req[gt] : (gt / W);
+    if (bi >= B) return;
+
+    uint32_t row_lo = 0, row_hi = 0;
+    if (lane == 0) {
+        const int t = tok_pos ? tok_pos[gt] : (gt - bi * W);
+        constexpr int64_t eos = 248044LL;
+        int mslot = mamba_slots[bi];
+        int past  = past_lens[bi];
+        const int32_t* hist = tok_hist_all + mslot * 2;
+        const int32_t* seq_toks = tok_ids + (cu_seqlens ? cu_seqlens[bi] : (bi * W));
+        const bool is_tree = (tree != nullptr && tree->active != 0 && bi == 0);
+
+        int64_t c0 = static_cast<int64_t>(seq_toks[t]);
+        int64_t t_prev1, t_prev2;
+        if (is_tree) {
+            int p1 = tree->parent[t];
+            int p2 = (p1 >= 0) ? tree->parent[p1] : (p1 - 1);
+            t_prev1 = (p1 >= 0) ? static_cast<int64_t>(seq_toks[p1])
+                                : ((past >= 1) ? static_cast<int64_t>(hist[1]) : eos);
+            t_prev2 = (p2 >= 0) ? static_cast<int64_t>(seq_toks[p2])
+                                : ((p2 == -1) ? ((past >= 1) ? static_cast<int64_t>(hist[1]) : eos)
+                                              : ((past >= 2) ? static_cast<int64_t>(hist[0]) : eos));
+        } else {
+            auto get_tok = [&](int offset_back) -> int64_t {
+                int idx = t - offset_back;
+                if (idx >= 0) return static_cast<int64_t>(seq_toks[idx]);
+                int hist_idx = 2 + idx;
+                if (past >= offset_back && hist_idx >= 0) {
+                    return static_cast<int64_t>(hist[hist_idx]);
+                }
+                return eos;
+            };
+            t_prev1 = get_tok(1);
+            t_prev2 = get_tok(2);
+        }
+        int64_t c1 = (t_prev1 == eos) ? eos : t_prev1;
+        int64_t c2 = (t_prev1 == eos || t_prev2 == eos) ? eos : t_prev2;
+
+        int64_t mix = (c0 * multipliers[0]) ^ (c1 * multipliers[1]);
+        if (h >= 8) mix ^= (c2 * multipliers[2]);
+        int64_t v_sz = vocabs[h];
+        int64_t rem = mix % v_sz;
+        if (rem < 0) rem += v_sz;
+        uint64_t row_u = static_cast<uint64_t>(rem + offsets[h]);
+        row_lo = static_cast<uint32_t>(row_u & 0xFFFFFFFFULL);
+        row_hi = static_cast<uint32_t>(row_u >> 32);
+    }
+    row_lo = __shfl_sync(0xffffffffu, row_lo, 0);
+    row_hi = __shfl_sync(0xffffffffu, row_hi, 0);
+    const int64_t row = static_cast<int64_t>((static_cast<uint64_t>(row_hi) << 32) | row_lo);
+
+    const float ws = __ldg(weight_scale);
+    const uint32_t q4 = reinterpret_cast<const uint32_t*>(ngram_fp8_table + row * 128)[lane];
+    float v0 = fp8_e4m3_to_f32(static_cast<uint8_t>( q4        & 0xFFu)) * ws;
+    float v1 = fp8_e4m3_to_f32(static_cast<uint8_t>((q4 >>  8) & 0xFFu)) * ws;
+    float v2 = fp8_e4m3_to_f32(static_cast<uint8_t>((q4 >> 16) & 0xFFu)) * ws;
+    float v3 = fp8_e4m3_to_f32(static_cast<uint8_t>((q4 >> 24) & 0xFFu)) * ws;
+
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(v0, v1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(v2, v3);
+    uint2 out_u2 = make_uint2(*reinterpret_cast<uint32_t*>(&b0), *reinterpret_cast<uint32_t*>(&b1));
+    reinterpret_cast<uint2*>(out_emb + static_cast<int64_t>(gt) * 2048 + h * 128)[lane] = out_u2;
+}
+
 __global__ void ple_hash_gather_batched_k(
     const int32_t* __restrict__ tok_ids,
     const int32_t* __restrict__ tok_hist_all,
@@ -227,10 +314,11 @@ __global__ void ple_dilated_conv1d_add_batched_k(
     int mslot = mamba_slots[bi];
     int past  = past_lens[bi];
 
-    float w0 = __bfloat162float(conv_w[c * 4 + 0]);
-    float w1 = __bfloat162float(conv_w[c * 4 + 1]);
-    float w2 = __bfloat162float(conv_w[c * 4 + 2]);
-    float w3 = __bfloat162float(conv_w[c * 4 + 3]);
+    const uint2 cw = reinterpret_cast<const uint2*>(conv_w)[c];
+    const __nv_bfloat162* cw2 = reinterpret_cast<const __nv_bfloat162*>(&cw);
+    const float2 w01 = __bfloat1622float2(cw2[0]);
+    const float2 w23 = __bfloat1622float2(cw2[1]);
+    const float w0 = w01.x, w1 = w01.y, w2 = w23.x, w3 = w23.y;
 
     __nv_bfloat16* st_ptr = conv_state_all + (static_cast<int64_t>(mslot) * 8192 + c) * 9;
 
@@ -3454,11 +3542,21 @@ void ple_hash_gather_batched_sm89(
     int M = (d_tok_req != nullptr && total_M > 0) ? total_M : (B * W);
     if (B <= 0 || M <= 0) return;
     dim3 grid(M, 16);
-    ple_hash_gather_batched_k<<<grid, 128, 0, stream>>>(
-        d_tok_ids, ple_tok_hist_all, d_mamba_slots, d_past_lens,
-        B, W, multipliers, offsets, vocabs, ngram_fp8_table, weight_scale, out_emb, tree_state,
-        d_cu_seqlens, d_tok_req, d_tok_pos
-    );
+    const char* env_no_ple = std::getenv("MAGNON_NO_PLE_OPT");
+    const bool no_ple_opt = (env_no_ple && std::atoi(env_no_ple) != 0);
+    if (!no_ple_opt) {
+        ple_hash_gather_batched_w32_k<<<grid, 32, 0, stream>>>(
+            d_tok_ids, ple_tok_hist_all, d_mamba_slots, d_past_lens,
+            B, W, multipliers, offsets, vocabs, ngram_fp8_table, weight_scale, out_emb, tree_state,
+            d_cu_seqlens, d_tok_req, d_tok_pos
+        );
+    } else {
+        ple_hash_gather_batched_k<<<grid, 128, 0, stream>>>(
+            d_tok_ids, ple_tok_hist_all, d_mamba_slots, d_past_lens,
+            B, W, multipliers, offsets, vocabs, ngram_fp8_table, weight_scale, out_emb, tree_state,
+            d_cu_seqlens, d_tok_req, d_tok_pos
+        );
+    }
     int hblk = (B + 31) / 32;
     if (save_inter) {
         ple_update_hist_batched_k<true><<<hblk, 32, 0, stream>>>(

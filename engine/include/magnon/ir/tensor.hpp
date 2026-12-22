@@ -82,6 +82,7 @@ struct Nvfp4LinearWeight {
 struct Mxfp8LinearWeight {
     const uint8_t* qdata          = nullptr; // [N, K] fp8_e4m3
     const uint8_t* scale_inv_e8m0 = nullptr; // [N, K/32] uint8 UE8M0 exponent
+    const uint8_t* sf_swizzled    = nullptr; // optional cuBLASLt 128x4 swizzled VEC32_UE8M0 scale layout
     const void*    bias_bf16      = nullptr; // optional [N] bf16 bias
     int64_t        out_features   = 0;
     int64_t        in_features    = 0;

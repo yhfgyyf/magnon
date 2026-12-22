@@ -160,9 +160,14 @@ __global__ void muse_rmsnorm_k(
     const uint4* xr = x_u4 + static_cast<int64_t>(row) * n_u4;
     uint4*       yr = y_u4 + static_cast<int64_t>(row) * n_u4;
 
+    // Cache xr in SMEM when dim <= 8192 (<= 16 KB BF16) to eliminate the 2nd HBM read!
+    __shared__ __align__(16) uint4 s_x[1024];
+    const bool use_smem = (n_u4 <= 1024);
+
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
         uint4 v = xr[i];
+        if (use_smem) s_x[i] = v;
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -173,9 +178,10 @@ __global__ void muse_rmsnorm_k(
     __shared__ float s_warp[16];
     float tot = block_reduce_sum(sum_sq, s_warp);
     float inv_rms = rsqrtf(tot / float(dim) + eps);
+    const uint4* xsrc = use_smem ? s_x : xr;
 
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
-        uint4 vx = xr[i];
+        uint4 vx = xsrc[i];
         uint4 vo;
         const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
         __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
