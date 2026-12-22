@@ -96,6 +96,9 @@ struct MuseVisionWeights {
     ir::LinearWeight     adapter_fc1;   // [4096, 6144] BF16
     ir::LinearWeight     adapter_fc2;   // [4096, 4096] BF16
     ir::LinearWeight     vision_proj;   // [6656, 4096] BF16
+
+    uint8_t*             swizzled_sf_arena = nullptr;
+    size_t               swizzled_sf_bytes = 0;
 };
 
 struct MuseGlobalKvPool {

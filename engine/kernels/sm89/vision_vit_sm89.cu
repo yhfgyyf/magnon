@@ -3,10 +3,21 @@
 #include "magnon/models/vision_model.hpp"
 #include <cuda_bf16.h>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 
 namespace magnon::vision {
 
 namespace {
+
+// Exact FP64-computed 10000^(-2*j / 36) for j = 0..17 (eliminates runtime powf!)
+__device__ __constant__ const float c_vis_rope_inv_freq[18] = {
+    1.0000000000e+00f, 5.9948425032e-01f, 3.5938136638e-01f, 2.1544346900e-01f,
+    1.2915496650e-01f, 7.7426368268e-02f, 4.6415888336e-02f, 2.7825594022e-02f,
+    1.6681005372e-02f, 1.0000000000e-02f, 5.9948425032e-03f, 3.5938136638e-03f,
+    2.1544346900e-03f, 1.2915496650e-03f, 7.7426368268e-04f, 4.6415888336e-04f,
+    2.7825594022e-04f, 1.6681005372e-04f
+};
 
 // 1. Add patch_proj bias + bilinear-interpolated 48x48 pos_embed in (t, bh, bw, mh, mw) order
 __global__ void vision_bias_pos_embed_bilinear_k(
@@ -65,7 +76,100 @@ __global__ void vision_bias_pos_embed_bilinear_k(
     }
 }
 
-// 2. Standard FP32-accumulated LayerNorm (weight + bias)
+// 2A. Vectorized 1-Pass-HBM FP32-accumulated LayerNorm (uint4 + SMEM cache -> reads HBM once!)
+__global__ void __launch_bounds__(128) vision_layernorm_u4_k(
+    const uint4* __restrict__ x_u4,
+    const uint4* __restrict__ w_u4,
+    const uint4* __restrict__ b_u4,
+    uint4*       __restrict__ y_u4,
+    int D, float eps
+) {
+    const int n = blockIdx.x;
+    const int n_u4 = D >> 3;
+    const uint4* xn = x_u4 + static_cast<int64_t>(n) * n_u4;
+    uint4*       yn = y_u4 + static_cast<int64_t>(n) * n_u4;
+
+    __shared__ __align__(16) uint4 s_x[256]; // up to D=2048 (D=1152 -> 144 uint4 = 2.3 KB)
+    const bool use_smem = (n_u4 <= 256);
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        uint4 v = xn[i];
+        if (use_smem) s_x[i] = v;
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            sum += f.x + f.y;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    __shared__ float sw[4];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sw[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 4) ? sw[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+        if (lane == 0) sw[0] = tot / float(D);
+    }
+    __syncthreads();
+    const float mean = sw[0];
+    const uint4* xsrc = use_smem ? s_x : xn;
+
+    // Exact 2-pass variance formula (x - mean)^2 from SMEM (0 extra HBM reads!)
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        uint4 v = xsrc[i];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            float dx = f.x - mean;
+            float dy = f.y - mean;
+            var += dx * dx + dy * dy;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) var += __shfl_xor_sync(0xffffffffu, var, off);
+    __syncthreads();
+    if (lane == 0) sw[wid] = var;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 4) ? sw[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+        if (lane == 0) sw[0] = rsqrtf(tot / float(D) + eps);
+    }
+    __syncthreads();
+    const float inv_std = sw[0];
+
+    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        uint4 xv = xsrc[i];
+        uint4 wv = w_u4[i];
+        uint4 bv = b_u4[i];
+        const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* pw = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        uint4 out;
+        __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(px[j]);
+            float2 fw = __bfloat1622float2(pw[j]);
+            float2 fb = __bfloat1622float2(pb[j]);
+            po[j] = __floats2bfloat162_rn(
+                (fx.x - mean) * inv_std * fw.x + fb.x,
+                (fx.y - mean) * inv_std * fw.y + fb.y
+            );
+        }
+        yn[i] = out;
+    }
+}
+
+// 2B. Scalar Reference LayerNorm (MAGNON_NO_VIS_OPT=1 for A/B)
 __global__ void vision_layernorm_k(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -118,7 +222,62 @@ __global__ void vision_layernorm_k(
     }
 }
 
-// 3. QKV bias add + split [N, 3*1152] -> Q/K/V [N, 16, 72] + 2D NeoX RoPE (rotary_dim=36 -> half=18 H + 18 W)
+// 3A. Warp-Aligned, Zero-SMEM, Constant-Freq 2D RoPE QKV Split (288 threads = 9 full warps = 8 heads x 36 pairs!)
+__global__ void __launch_bounds__(288) vision_qkv_split_rope2d_opt_k(
+    const __nv_bfloat16* __restrict__ qkv,      // [N, 3456]
+    const __nv_bfloat16* __restrict__ qkv_bias, // [3456]
+    __nv_bfloat16* __restrict__ q_out,          // [N, 16, 72]
+    __nv_bfloat16* __restrict__ k_out,          // [N, 16, 72]
+    __nv_bfloat16* __restrict__ v_out,          // [N, 16, 72]
+    int grid_t, int grid_h, int grid_w
+) {
+    // Grid: (N, 2), Block: 288 threads (8 heads x 36 rotary pairs = 288 = 9 exact warps, 0 wasted lanes!)
+    const int n = blockIdx.x;
+    const int per_frame = grid_h * grid_w;
+    if (n >= grid_t * per_frame) return;
+
+    const int local_h = threadIdx.x / 36;           // 0..7
+    const int j       = threadIdx.x - local_h * 36; // 0..35 (rotary pair (j, j+36))
+    const int h       = blockIdx.y * 8 + local_h;   // 0..15
+
+    const int local   = n % per_frame;
+    const int w_merge = grid_w >> 1;
+    const int blk     = local >> 2;
+    const int sub     = local & 3;
+    const int ph      = (blk / w_merge) * 2 + (sub >> 1);
+    const int pw      = (blk % w_merge) * 2 + (sub & 1);
+
+    const int f_idx = (j < 18) ? j : (j - 18);
+    const float pos = (j < 18) ? float(ph) : float(pw);
+    const float angle = pos * c_vis_rope_inv_freq[f_idx];
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+
+    const int col_q0 = h * 72 + j;
+    const int col_q1 = col_q0 + 36;
+    const int col_k0 = 1152 + col_q0;
+    const int col_k1 = 1152 + col_q1;
+    const int col_v0 = 2304 + col_q0;
+    const int col_v1 = 2304 + col_q1;
+
+    const __nv_bfloat16* row = qkv + static_cast<int64_t>(n) * 3456;
+    const float q0 = __bfloat162float(row[col_q0]) + __bfloat162float(__ldg(qkv_bias + col_q0));
+    const float q1 = __bfloat162float(row[col_q1]) + __bfloat162float(__ldg(qkv_bias + col_q1));
+    const float k0 = __bfloat162float(row[col_k0]) + __bfloat162float(__ldg(qkv_bias + col_k0));
+    const float k1 = __bfloat162float(row[col_k1]) + __bfloat162float(__ldg(qkv_bias + col_k1));
+    const float v0 = __bfloat162float(row[col_v0]) + __bfloat162float(__ldg(qkv_bias + col_v0));
+    const float v1 = __bfloat162float(row[col_v1]) + __bfloat162float(__ldg(qkv_bias + col_v1));
+
+    const int64_t out_base = (static_cast<int64_t>(n) * 16 + h) * 72;
+    q_out[out_base + j]      = __float2bfloat16_rn(q0 * cs - q1 * sn);
+    q_out[out_base + j + 36] = __float2bfloat16_rn(q0 * sn + q1 * cs);
+    k_out[out_base + j]      = __float2bfloat16_rn(k0 * cs - k1 * sn);
+    k_out[out_base + j + 36] = __float2bfloat16_rn(k0 * sn + k1 * cs);
+    v_out[out_base + j]      = __float2bfloat16_rn(v0);
+    v_out[out_base + j + 36] = __float2bfloat16_rn(v1);
+}
+
+// 3B. Scalar Reference QKV Split + 2D RoPE (MAGNON_NO_VIS_OPT=1 for A/B)
 __global__ void vision_qkv_split_rope2d_k(
     const __nv_bfloat16* __restrict__ qkv,      // [N, 3456]
     const __nv_bfloat16* __restrict__ qkv_bias, // [3456]
@@ -455,7 +614,120 @@ __global__ void vision_bias_gelu_exact_k(
     }
 }
 
+__global__ void vision_add_bias_residual_u4_k(
+    uint4*       __restrict__ residual,
+    const uint4* __restrict__ x,
+    const uint4* __restrict__ bias,
+    int N, int n_u4
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N) * n_u4;
+    if (idx >= total) return;
+    const int col = static_cast<int>(idx % n_u4);
+    uint4 rv = residual[idx], xv = x[idx], bv = bias[col];
+    const __nv_bfloat162* pr = reinterpret_cast<const __nv_bfloat162*>(&rv);
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 out;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fr = __bfloat1622float2(pr[i]);
+        float2 fx = __bfloat1622float2(px[i]);
+        float2 fb = __bfloat1622float2(pb[i]);
+        po[i] = __floats2bfloat162_rn(fr.x + fx.x + fb.x, fr.y + fx.y + fb.y);
+    }
+    residual[idx] = out;
+}
+
+__global__ void vision_add_bias_inplace_u4_k(
+    uint4*       __restrict__ x,
+    const uint4* __restrict__ bias,
+    int N, int n_u4
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N) * n_u4;
+    if (idx >= total) return;
+    const int col = static_cast<int>(idx % n_u4);
+    uint4 xv = x[idx], bv = bias[col];
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 out;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fx = __bfloat1622float2(px[i]);
+        float2 fb = __bfloat1622float2(pb[i]);
+        po[i] = __floats2bfloat162_rn(fx.x + fb.x, fx.y + fb.y);
+    }
+    x[idx] = out;
+}
+
+__global__ void vision_bias_gelu_tanh_u4_k(
+    uint4*       __restrict__ x,
+    const uint4* __restrict__ bias,
+    int N, int n_u4
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N) * n_u4;
+    if (idx >= total) return;
+    const int col = static_cast<int>(idx % n_u4);
+    uint4 xv = x[idx], bv = bias[col];
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 out;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fx = __bfloat1622float2(px[i]);
+        float2 fb = __bfloat1622float2(pb[i]);
+        float vx = fx.x + fb.x, vy = fx.y + fb.y;
+        float gx = 0.5f * vx * (1.0f + tanhf(0.7978845608028654f * (vx + 0.044715f * vx * vx * vx)));
+        float gy = 0.5f * vy * (1.0f + tanhf(0.7978845608028654f * (vy + 0.044715f * vy * vy * vy)));
+        po[i] = __floats2bfloat162_rn(gx, gy);
+    }
+    x[idx] = out;
+}
+
+__global__ void vision_bias_gelu_exact_u4_k(
+    uint4*       __restrict__ x,
+    const uint4* __restrict__ bias,
+    int N, int n_u4
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N) * n_u4;
+    if (idx >= total) return;
+    const int col = static_cast<int>(idx % n_u4);
+    uint4 xv = x[idx], bv = bias[col];
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 out;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fx = __bfloat1622float2(px[i]);
+        float2 fb = __bfloat1622float2(pb[i]);
+        float vx = fx.x + fb.x, vy = fx.y + fb.y;
+        float gx = 0.5f * vx * (1.0f + erff(vx * 0.7071067811865475f));
+        float gy = 0.5f * vy * (1.0f + erff(vy * 0.7071067811865475f));
+        po[i] = __floats2bfloat162_rn(gx, gy);
+    }
+    x[idx] = out;
+}
+
 } // namespace
+
+static inline unsigned vis_opt_mask() {
+    const char* e = std::getenv("MAGNON_NO_VIS_OPT");
+    if (e && std::atoi(e) != 0) return 0u;
+    const char* m = std::getenv("MAGNON_VIS_OPT_MASK");
+    if (m) return static_cast<unsigned>(std::strtoul(m, nullptr, 0));
+    return 0xFFu;
+}
+
+static inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
 
 void launch_vision_bias_pos_embed_bilinear(
     __nv_bfloat16* x,
@@ -476,7 +748,18 @@ void launch_vision_layernorm(
     int N, int D, float eps,
     cudaStream_t s
 ) {
-    vision_layernorm_k<<<N, 256, 0, s>>>(x, w, b, y, D, eps);
+    if ((vis_opt_mask() & 1u) && (D & 7) == 0 &&
+        is_aligned16(x) && is_aligned16(w) && is_aligned16(b) && is_aligned16(y)) {
+        vision_layernorm_u4_k<<<N, 128, 0, s>>>(
+            reinterpret_cast<const uint4*>(x),
+            reinterpret_cast<const uint4*>(w),
+            reinterpret_cast<const uint4*>(b),
+            reinterpret_cast<uint4*>(y),
+            D, eps
+        );
+    } else {
+        vision_layernorm_k<<<N, 256, 0, s>>>(x, w, b, y, D, eps);
+    }
 }
 
 void launch_vision_qkv_split_rope2d(
@@ -489,8 +772,13 @@ void launch_vision_qkv_split_rope2d(
     cudaStream_t s
 ) {
     int N = grid_t * grid_h * grid_w;
-    dim3 grid(N, VisionConfig::NUM_HEADS);
-    vision_qkv_split_rope2d_k<<<grid, 96, 0, s>>>(qkv, qkv_bias, q_out, k_out, v_out, grid_t, grid_h, grid_w);
+    if (vis_opt_mask() & 2u) {
+        dim3 grid(N, VisionConfig::NUM_HEADS / 8); // 2 CTAs/token x 288 threads (9 full warps!)
+        vision_qkv_split_rope2d_opt_k<<<grid, 288, 0, s>>>(qkv, qkv_bias, q_out, k_out, v_out, grid_t, grid_h, grid_w);
+    } else {
+        dim3 grid(N, VisionConfig::NUM_HEADS);
+        vision_qkv_split_rope2d_k<<<grid, 96, 0, s>>>(qkv, qkv_bias, q_out, k_out, v_out, grid_t, grid_h, grid_w);
+    }
 }
 
 void launch_vision_full_attn(
@@ -512,7 +800,19 @@ void launch_vision_add_bias_residual(
     int N, int D,
     cudaStream_t s
 ) {
-    vision_add_bias_residual_k<<<N, 256, 0, s>>>(residual, x, bias, N, D);
+    if ((vis_opt_mask() & 4u) && (D & 7) == 0 &&
+        is_aligned16(residual) && is_aligned16(x) && is_aligned16(bias)) {
+        int n_u4 = D >> 3;
+        int blocks = static_cast<int>((static_cast<int64_t>(N) * n_u4 + 255) / 256);
+        vision_add_bias_residual_u4_k<<<blocks, 256, 0, s>>>(
+            reinterpret_cast<uint4*>(residual),
+            reinterpret_cast<const uint4*>(x),
+            reinterpret_cast<const uint4*>(bias),
+            N, n_u4
+        );
+    } else {
+        vision_add_bias_residual_k<<<N, 256, 0, s>>>(residual, x, bias, N, D);
+    }
 }
 
 void launch_vision_add_bias_inplace(
@@ -521,7 +821,17 @@ void launch_vision_add_bias_inplace(
     int N, int D,
     cudaStream_t s
 ) {
-    vision_add_bias_inplace_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    if ((vis_opt_mask() & 4u) && (D & 7) == 0 && is_aligned16(x) && is_aligned16(bias)) {
+        int n_u4 = D >> 3;
+        int blocks = static_cast<int>((static_cast<int64_t>(N) * n_u4 + 255) / 256);
+        vision_add_bias_inplace_u4_k<<<blocks, 256, 0, s>>>(
+            reinterpret_cast<uint4*>(x),
+            reinterpret_cast<const uint4*>(bias),
+            N, n_u4
+        );
+    } else {
+        vision_add_bias_inplace_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    }
 }
 
 void launch_vision_bias_gelu_tanh(
@@ -530,7 +840,17 @@ void launch_vision_bias_gelu_tanh(
     int N, int D,
     cudaStream_t s
 ) {
-    vision_bias_gelu_tanh_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    if ((vis_opt_mask() & 8u) && (D & 7) == 0 && is_aligned16(x) && is_aligned16(bias)) {
+        int n_u4 = D >> 3;
+        int blocks = static_cast<int>((static_cast<int64_t>(N) * n_u4 + 255) / 256);
+        vision_bias_gelu_tanh_u4_k<<<blocks, 256, 0, s>>>(
+            reinterpret_cast<uint4*>(x),
+            reinterpret_cast<const uint4*>(bias),
+            N, n_u4
+        );
+    } else {
+        vision_bias_gelu_tanh_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    }
 }
 
 void launch_vision_bias_gelu_exact(
@@ -539,7 +859,17 @@ void launch_vision_bias_gelu_exact(
     int N, int D,
     cudaStream_t s
 ) {
-    vision_bias_gelu_exact_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    if ((vis_opt_mask() & 8u) && (D & 7) == 0 && is_aligned16(x) && is_aligned16(bias)) {
+        int n_u4 = D >> 3;
+        int blocks = static_cast<int>((static_cast<int64_t>(N) * n_u4 + 255) / 256);
+        vision_bias_gelu_exact_u4_k<<<blocks, 256, 0, s>>>(
+            reinterpret_cast<uint4*>(x),
+            reinterpret_cast<const uint4*>(bias),
+            N, n_u4
+        );
+    } else {
+        vision_bias_gelu_exact_k<<<N, 256, 0, s>>>(x, bias, N, D);
+    }
 }
 
 } // namespace magnon::vision

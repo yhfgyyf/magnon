@@ -26,6 +26,21 @@ static constexpr int MUSE_VIS_MERGE     = 2;
 static constexpr int MUSE_VIS_ADAPTER_H = 4096;
 static constexpr int MUSE_VIS_PATCH_ID  = 200092; // <|patch|>
 
+// Size in bytes of 128x4 swizzled VEC32_UE8M0 scale table for MXFP8 [N, K]
+inline size_t mxfp8_swizzled_sf_bytes(int64_t N, int64_t K) {
+    int64_t pN = (N + 127) & ~127LL;
+    int64_t pC = ((K / 32) + 3) & ~3LL;
+    return static_cast<size_t>(pN * pC);
+}
+
+// Swizzle linear MXFP8 block-32 UE8M0 scales [N, K/32] -> cuBLASLt 128x4 swizzled layout
+void swizzle_mxfp8_scales_sm120(
+    const uint8_t* linear_sf,
+    uint8_t*       swizzled_sf,
+    int64_t N, int64_t K,
+    cudaStream_t stream
+);
+
 // Dequantize MXFP8 (F8_E4M3 + U8 UE8M0 block-32 scale_inv) -> BF16 [N, K]
 void dequant_mxfp8_to_bf16_sm120(
     const uint8_t* qdata_fp8,       // [N, K] fp8_e4m3
@@ -36,7 +51,9 @@ void dequant_mxfp8_to_bf16_sm120(
 );
 
 // MXFP8 Linear + optional BF16 bias + optional residual add:
-//   Y[M, N] = X_bf16[M, K] @ dequant(W_mxfp8)[N, K]^T + bias (+ residual)
+//   Uses native SM120 MXFP8 Tensor Core (VEC32_UE8M0, 966 TF) when w.sf_swizzled is present
+//   and M >= 32 && (M % 16) == 0 (override via MAGNON_NO_VIS_MXFP8_TC=1 for A/B).
+//   Set x_already_quantized=true to reuse quantized activation in dequant_ws_bf16 across Q/K/V.
 void mxfp8_linear_bias_sm120(
     const __nv_bfloat16* x_bf16,
     const ir::Mxfp8LinearWeight& w,
@@ -45,7 +62,8 @@ void mxfp8_linear_bias_sm120(
     int M,
     __nv_bfloat16* dequant_ws_bf16,
     hal::StreamPool& streams,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool x_already_quantized = false
 );
 
 // LayerNorm (eps=1e-5, with weight & bias)

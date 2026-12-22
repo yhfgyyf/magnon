@@ -390,8 +390,6 @@ void launch_embed_widen_hc(
 );
 void launch_grouped_gemma_rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int T, int groups, int gdim, float eps, cudaStream_t s);
 void launch_silu_div_const(__nv_bfloat16* x, int n, float inv_div, cudaStream_t s);
-void launch_hc_mix_reduce(const __nv_bfloat16* up_logits, const __nv_bfloat16* normed, __nv_bfloat16* mixed, int T, cudaStream_t s);
-void launch_hc_combine(const __nv_bfloat16* inj_logits, const __nv_bfloat16* block_out, __nv_bfloat16* residual, int T, cudaStream_t s);
 
 void launch_ple_hash_gather(
     const int32_t* tok_ids, int32_t* tok_hist, int T, int past_len,
@@ -444,86 +442,16 @@ void launch_qsa_qk_norm_rope_gate(
     int T, float eps, cudaStream_t s, const int32_t* pos_3d = nullptr,
     const float* x_s = nullptr, const float* w_s = nullptr
 );
-void launch_qsa_kv_store_bf16(
-    const __nv_bfloat16* k, const __nv_bfloat16* v,
-    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, int T, int past_len, bool fp4_fake_quant, cudaStream_t s
-);
-void launch_qsa_kv_store_fp4(
-    const __nv_bfloat16* k, const __nv_bfloat16* v,
-    uint8_t* k_qdata, uint8_t* k_sf, uint8_t* v_qdata, uint8_t* v_sf,
-    int T, int past_len, cudaStream_t s
-);
-void launch_qsa_indexer_update_and_select(
-    const __nv_bfloat16* idx_qk, const __nv_bfloat16* idx_q_norm, const __nv_bfloat16* idx_k_norm,
-    const float* rope_cos, const float* rope_sin,
-    __nv_bfloat16* pending_k, __nv_bfloat16* comp_k_cache, __nv_bfloat16* idx_q_ready,
-    int32_t* out_topk_blocks, int T, int past_len, float eps, cudaStream_t s
-);
-void launch_qsa_attn_bf16(
-    const __nv_bfloat16* q, const __nv_bfloat16* gate,
-    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
-    const int32_t* topk_blocks, // NULL when total_len <= 2048
-    __nv_bfloat16* out, int T, int past_len, cudaStream_t s
-);
-void launch_qsa_attn_fp4(
-    const __nv_bfloat16* q, const __nv_bfloat16* gate,
-    const uint8_t* k_qdata, const uint8_t* k_sf, const uint8_t* v_qdata, const uint8_t* v_sf,
-    const int32_t* topk_blocks,
-    __nv_bfloat16* out, int T, int past_len, cudaStream_t s
-);
 
 void launch_moe_router_topk8(
     const __nv_bfloat16* logits, int32_t* topk_ids, float* topk_weights, int T, cudaStream_t s
 );
-void launch_nvfp4_moe_exact(
-    const __nv_bfloat16* x,
-    const int32_t* topk_ids, const float* topk_weights,
-    const ir::Nvfp4MoeWeights& ew,
-    float* out_accum, int T, cudaStream_t s
-);
 void launch_shared_swiglu(const __nv_bfloat16* gu, __nv_bfloat16* act, int T, int inter, cudaStream_t s);
-void launch_add_shared_and_cast(
-    const float* moe_accum, const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate,
-    __nv_bfloat16* out_bf16, int T, int hidden, cudaStream_t s
-);
 void launch_bf16_to_f32_argmax(
     const __nv_bfloat16* logits_bf16, float* logits_f32, int32_t* out_argmax, int vocab, cudaStream_t s
 );
-void launch_bf16_argmax_batched(
-    const __nv_bfloat16* logits_bf16, int32_t* out_argmax, int rows, int vocab, cudaStream_t s
-);
 void launch_copy_dflash_aux_slice(
     const __nv_bfloat16* mixed, __nv_bfloat16* aux_10240, int T, int slice_idx, cudaStream_t s
-);
-void launch_ple_hash_gather_inter(
-    const int32_t* tok_ids, int32_t* tok_hist, int32_t* tok_hist_inter, int W, int past_len,
-    const int64_t* multipliers, const int64_t* offsets, const int64_t* vocabs,
-    const uint8_t* ngram_fp8_table, const float* weight_scale,
-    __nv_bfloat16* out_emb, cudaStream_t s
-);
-void launch_ple_dilated_conv1d_add_inter(
-    const __nv_bfloat16* gv_norm, const __nv_bfloat16* gv,
-    const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state, __nv_bfloat16* conv_state_inter,
-    __nv_bfloat16* residual, int W, int past_len, cudaStream_t s
-);
-void launch_gdn_conv_silu_split_inter(
-    const __nv_bfloat16* qkvzba, const __nv_bfloat16* conv_w,
-    __nv_bfloat16* conv_state, __nv_bfloat16* conv_state_inter,
-    __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
-    __nv_bfloat16* z, __nv_bfloat16* b, __nv_bfloat16* a,
-    int W, int past_len, cudaStream_t s
-);
-void launch_gdn_recurrence_single_inter(
-    const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
-    const __nv_bfloat16* a, const __nv_bfloat16* b,
-    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
-    void* ssm_state, void* ssm_state_inter, bool ssm_fp32, __nv_bfloat16* out, int W, cudaStream_t s
-);
-void launch_qsa_indexer_update_and_select_inter(
-    const __nv_bfloat16* idx_qk, const __nv_bfloat16* idx_q_norm, const __nv_bfloat16* idx_k_norm,
-    const float* rope_cos, const float* rope_sin,
-    __nv_bfloat16* pending_k, __nv_bfloat16* pending_k_inter, __nv_bfloat16* comp_k_cache, __nv_bfloat16* idx_q_ready,
-    int32_t* out_topk_blocks, int W, int past_len, float eps, cudaStream_t s
 );
 void launch_reset_mamba_slot(
     void* gdn_ssm_state,

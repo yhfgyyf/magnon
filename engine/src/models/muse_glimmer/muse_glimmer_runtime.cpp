@@ -6,6 +6,16 @@
 //   - Static-Shape Bucketed CUDA Graph Capture & Replay for BOTH W=1 and W=16 DFlash2!
 
 #include "magnon/runtime/model_runtime.hpp"
+
+#ifndef MAGNON_HAS_SM120
+#include <stdexcept>
+namespace magnon::runtime {
+std::unique_ptr<IModelRuntime> create_muse_glimmer_runtime() {
+    throw std::runtime_error("Muse-Glimmer runtime requires a build with -DMAGNON_CUDA_ARCHS=120a");
+}
+} // namespace magnon::runtime
+#else
+
 #include "magnon/models/muse_glimmer_model.hpp"
 #include "magnon/kernels/muse_sm120.hpp"
 #include "magnon/kernels/muse_dflash2_sm120.hpp"
@@ -275,6 +285,26 @@ public:
                     vl.mlp_fc1_b = require_tensor(ctx, p + ".mlp.fc1.bias").as<const __nv_bfloat16>();
                     vl.mlp_fc2   = bind_mxfp8_hf(ctx, p + ".mlp.fc2",     MUSE_VIS_HIDDEN, MUSE_VIS_INTER);
                 }
+                // Pre-swizzle 128x4 MXFP8 scales once at load time for native SM120 MXFP8 TC (966 TF)
+                const size_t qkvo_sf_b = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_HIDDEN);
+                const size_t fc2_sf_b  = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_INTER);
+                vis_w_.swizzled_sf_bytes = static_cast<size_t>(MUSE_VIS_LAYERS) * (4 * qkvo_sf_b + fc2_sf_b);
+                MAGNON_CUDA_CHECK(cudaMalloc(&vis_w_.swizzled_sf_arena, vis_w_.swizzled_sf_bytes));
+                size_t vsf_off = 0;
+                for (int l = 0; l < MUSE_VIS_LAYERS; ++l) {
+                    auto& vl = vis_w_.layers[l];
+                    auto swiz_one = [&](ir::Mxfp8LinearWeight& mw, size_t sz) {
+                        uint8_t* dst = vis_w_.swizzled_sf_arena + vsf_off;
+                        vsf_off += sz;
+                        swizzle_mxfp8_scales_sm120(mw.scale_inv_e8m0, dst, mw.out_features, mw.in_features, s);
+                        mw.sf_swizzled = dst;
+                    };
+                    swiz_one(vl.q_proj,  qkvo_sf_b);
+                    swiz_one(vl.k_proj,  qkvo_sf_b);
+                    swiz_one(vl.v_proj,  qkvo_sf_b);
+                    swiz_one(vl.o_proj,  qkvo_sf_b);
+                    swiz_one(vl.mlp_fc2, fc2_sf_b);
+                }
                 vis_w_.loaded = true;
             }
 
@@ -420,7 +450,8 @@ public:
             ctx.stats.gpu_weights_bytes = ctx.gpu_target_arena.capacity()
                                         + ctx.gpu_draft_arena.capacity()
                                         + ctx.gpu_vision_arena.capacity()
-                                        + weights_.swizzled_sf_bytes;
+                                        + weights_.swizzled_sf_bytes
+                                        + vis_w_.swizzled_sf_bytes;
             ctx.stats.gpu_kv_bytes    = global_pool_.total_bytes;
             ctx.stats.gpu_state_bytes = swa_pool_.total_bytes + draft_pool_.total_bytes + ws_total_bytes_;
             ctx.stats.gpu_free_bytes  = free_b;
@@ -642,114 +673,160 @@ public:
                 }
             }
 
-            // ---- 2. Allocate transient GPU scratch (RAII freed on exit -> 0 steady-state VRAM!) ----
+            // ---- 2. Carve all Vision scratch buffers from a single reusable GPU slab (0 per-image cudaMalloc!) ----
             const int vis_mlp_tile = std::min(N, 4096);
-            ScopedCudaBuf b_patches, b_h, b_ln, b_q, b_k, b_v, b_ao, b_fc1;
-            ScopedCudaBuf b_merged, b_ad1, b_ad2, b_proj;
-            ScopedCudaBuf b_pos_idx4, b_pos_w4, b_win, b_inv, b_shuf;
-            ScopedCudaBuf b_sp_cu, b_sp_seg, b_fl_cu, b_fl_seg, b_cos, b_sin;
+            auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
+            const size_t sz_patches  = align256(static_cast<size_t>(N) * MUSE_VIS_PATCH_DIM * 2);
+            const size_t sz_hid      = align256(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
+            const size_t sz_fc1      = align256(static_cast<size_t>(vis_mlp_tile) * MUSE_VIS_INTER * 2);
+            const size_t sz_merged   = align256(static_cast<size_t>(M_out) * (MUSE_VIS_HIDDEN * 4) * 2);
+            const size_t sz_ad       = align256(static_cast<size_t>(M_out) * MUSE_VIS_ADAPTER_H * 2);
+            const size_t sz_proj     = align256(static_cast<size_t>(M_out) * MUSE_HIDDEN * 2);
+            const size_t sz_pos_idx4 = align256(h_pos_idx4.size() * sizeof(int32_t));
+            const size_t sz_pos_w4   = align256(h_pos_w4.size() * sizeof(float));
+            const size_t sz_win      = align256(h_win_order.size() * sizeof(int32_t));
+            const size_t sz_inv      = align256(h_inv_perm.size() * sizeof(int32_t));
+            const size_t sz_shuf     = align256(h_shuffle.size() * sizeof(int32_t));
+            const size_t sz_sp_cu    = align256(h_sparse_cu.size() * sizeof(int32_t));
+            const size_t sz_sp_seg   = align256(h_sparse_seg.size() * sizeof(int32_t));
+            const size_t sz_fl_cu    = align256(h_full_cu.size() * sizeof(int32_t));
+            const size_t sz_fl_seg   = align256(h_full_seg.size() * sizeof(int32_t));
+            const size_t sz_cos      = align256(h_vcos.size() * sizeof(float));
+            const size_t sz_sin      = align256(h_vsin.size() * sizeof(float));
 
-            b_patches.alloc(static_cast<size_t>(N) * MUSE_VIS_PATCH_DIM * 2);
-            b_h.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_ln.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_q.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_k.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_v.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_ao.alloc(static_cast<size_t>(N) * MUSE_VIS_HIDDEN * 2);
-            b_fc1.alloc(static_cast<size_t>(vis_mlp_tile) * MUSE_VIS_INTER * 2);
-            b_merged.alloc(static_cast<size_t>(M_out) * (MUSE_VIS_HIDDEN * 4) * 2);
-            b_ad1.alloc(static_cast<size_t>(M_out) * MUSE_VIS_ADAPTER_H * 2);
-            b_ad2.alloc(static_cast<size_t>(M_out) * MUSE_VIS_ADAPTER_H * 2);
-            b_proj.alloc(static_cast<size_t>(M_out) * MUSE_HIDDEN * 2);
+            const size_t total_vis_bytes =
+                sz_patches + 6 * sz_hid + sz_fc1 + sz_merged + 2 * sz_ad + sz_proj +
+                sz_pos_idx4 + sz_pos_w4 + sz_win + sz_inv + sz_shuf +
+                sz_sp_cu + sz_sp_seg + sz_fl_cu + sz_fl_seg + sz_cos + sz_sin;
 
-            b_pos_idx4.alloc(h_pos_idx4.size() * sizeof(int32_t));
-            b_pos_w4.alloc(h_pos_w4.size() * sizeof(float));
-            b_win.alloc(h_win_order.size() * sizeof(int32_t));
-            b_inv.alloc(h_inv_perm.size() * sizeof(int32_t));
-            b_shuf.alloc(h_shuffle.size() * sizeof(int32_t));
-            b_sp_cu.alloc(h_sparse_cu.size() * sizeof(int32_t));
-            b_sp_seg.alloc(h_sparse_seg.size() * sizeof(int32_t));
-            b_fl_cu.alloc(h_full_cu.size() * sizeof(int32_t));
-            b_fl_seg.alloc(h_full_seg.size() * sizeof(int32_t));
-            b_cos.alloc(h_vcos.size() * sizeof(float));
-            b_sin.alloc(h_vsin.size() * sizeof(float));
+            const bool transient_slab = (std::getenv("MAGNON_NO_VIS_SCRATCH_REUSE") != nullptr &&
+                                         std::atoi(std::getenv("MAGNON_NO_VIS_SCRATCH_REUSE")) != 0);
+            ScopedCudaBuf transient_guard;
+            uint8_t* slab_base = nullptr;
+            if (transient_slab) {
+                transient_guard.alloc(total_vis_bytes);
+                slab_base = reinterpret_cast<uint8_t*>(transient_guard.ptr);
+            } else {
+                if (total_vis_bytes > vis_scratch_cap_) {
+                    if (d_vis_scratch_) {
+                        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                        cudaFree(d_vis_scratch_);
+                        d_vis_scratch_ = nullptr;
+                        vis_scratch_cap_ = 0;
+                    }
+                    const size_t grow_b = align256(total_vis_bytes + total_vis_bytes / 4);
+                    MAGNON_CUDA_CHECK(cudaMalloc(&d_vis_scratch_, grow_b));
+                    vis_scratch_cap_ = grow_b;
+                }
+                slab_base = reinterpret_cast<uint8_t*>(d_vis_scratch_);
+            }
 
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_patches.ptr,  host_patches_bf16,   static_cast<size_t>(N) * MUSE_VIS_PATCH_DIM * 2, cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_pos_idx4.ptr, h_pos_idx4.data(),   h_pos_idx4.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_pos_w4.ptr,   h_pos_w4.data(),     h_pos_w4.size() * sizeof(float),     cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_win.ptr,      h_win_order.data(),  h_win_order.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_inv.ptr,      h_inv_perm.data(),   h_inv_perm.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_shuf.ptr,     h_shuffle.data(),    h_shuffle.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_sp_cu.ptr,    h_sparse_cu.data(),  h_sparse_cu.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_sp_seg.ptr,   h_sparse_seg.data(), h_sparse_seg.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_fl_cu.ptr,    h_full_cu.data(),    h_full_cu.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_fl_seg.ptr,   h_full_seg.data(),   h_full_seg.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_cos.ptr,      h_vcos.data(),       h_vcos.size() * sizeof(float),       cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(b_sin.ptr,      h_vsin.data(),       h_vsin.size() * sizeof(float),       cudaMemcpyHostToDevice, s));
+            size_t slab_off = 0;
+            auto carve = [&](size_t sz) -> uint8_t* {
+                uint8_t* p = slab_base + slab_off;
+                slab_off += sz;
+                return p;
+            };
+            auto* p_patches  = reinterpret_cast<__nv_bfloat16*>(carve(sz_patches));
+            auto* p_h        = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_ln       = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_q        = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_k        = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_v        = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_ao       = reinterpret_cast<__nv_bfloat16*>(carve(sz_hid));
+            auto* p_fc1      = reinterpret_cast<__nv_bfloat16*>(carve(sz_fc1));
+            auto* p_merged   = reinterpret_cast<__nv_bfloat16*>(carve(sz_merged));
+            auto* p_ad1      = reinterpret_cast<__nv_bfloat16*>(carve(sz_ad));
+            auto* p_ad2      = reinterpret_cast<__nv_bfloat16*>(carve(sz_ad));
+            auto* p_proj     = reinterpret_cast<__nv_bfloat16*>(carve(sz_proj));
+            auto* p_pos_idx4 = reinterpret_cast<int32_t*>(carve(sz_pos_idx4));
+            auto* p_pos_w4   = reinterpret_cast<float*>(carve(sz_pos_w4));
+            auto* p_win      = reinterpret_cast<int32_t*>(carve(sz_win));
+            auto* p_inv      = reinterpret_cast<int32_t*>(carve(sz_inv));
+            auto* p_shuf     = reinterpret_cast<int32_t*>(carve(sz_shuf));
+            auto* p_sp_cu    = reinterpret_cast<int32_t*>(carve(sz_sp_cu));
+            auto* p_sp_seg   = reinterpret_cast<int32_t*>(carve(sz_sp_seg));
+            auto* p_fl_cu    = reinterpret_cast<int32_t*>(carve(sz_fl_cu));
+            auto* p_fl_seg   = reinterpret_cast<int32_t*>(carve(sz_fl_seg));
+            auto* p_cos      = reinterpret_cast<float*>(carve(sz_cos));
+            auto* p_sin      = reinterpret_cast<float*>(carve(sz_sin));
+
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_patches,  host_patches_bf16,   static_cast<size_t>(N) * MUSE_VIS_PATCH_DIM * 2, cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_pos_idx4, h_pos_idx4.data(),   h_pos_idx4.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_pos_w4,   h_pos_w4.data(),     h_pos_w4.size() * sizeof(float),     cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_win,      h_win_order.data(),  h_win_order.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_inv,      h_inv_perm.data(),   h_inv_perm.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_shuf,     h_shuffle.data(),    h_shuffle.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_sp_cu,    h_sparse_cu.data(),  h_sparse_cu.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_sp_seg,   h_sparse_seg.data(), h_sparse_seg.size() * sizeof(int32_t),cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_fl_cu,    h_full_cu.data(),    h_full_cu.size() * sizeof(int32_t),  cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_fl_seg,   h_full_seg.data(),   h_full_seg.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_cos,      h_vcos.data(),       h_vcos.size() * sizeof(float),       cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(p_sin,      h_vsin.data(),       h_vsin.size() * sizeof(float),       cudaMemcpyHostToDevice, s));
 
             // ---- 3. Patch Embed + Bilinear PosEmb + ln_pre + Window Permutation ----
             for (int g = 0; g < grid_t; ++g) {
                 ctx.backend->linear_bf16(
-                    b_patches.as<const __nv_bfloat16>() + static_cast<size_t>(g) * G * MUSE_VIS_PATCH_DIM,
+                    p_patches + static_cast<size_t>(g) * G * MUSE_VIS_PATCH_DIM,
                     vis_w_.patch_embed,
-                    b_ln.as<__nv_bfloat16>() + static_cast<size_t>(g) * G * MUSE_VIS_HIDDEN,
+                    p_ln + static_cast<size_t>(g) * G * MUSE_VIS_HIDDEN,
                     G, ctx.streams, s
                 );
             }
             muse_vis_pos_emb_and_ln_pre_sm120(
-                b_ln.as<const __nv_bfloat16>(), vis_w_.pos_table,
-                b_pos_idx4.as<const int32_t>(), b_pos_w4.as<const float>(),
+                p_ln, vis_w_.pos_table,
+                p_pos_idx4, p_pos_w4,
                 vis_w_.ln_pre_w, vis_w_.ln_pre_b,
-                b_win.as<const int32_t>(), b_h.as<__nv_bfloat16>(),
+                p_win, p_h,
                 N, s
             );
 
             // ---- 4. 50L ViT-G/14 Transformer ----
             for (int l = 0; l < MUSE_VIS_LAYERS; ++l) {
                 const auto& vl = vis_w_.layers[l];
-                muse_vis_layernorm_sm120(b_h.as<const __nv_bfloat16>(), vl.norm1_w, vl.norm1_b, b_ln.as<__nv_bfloat16>(), N, MUSE_VIS_HIDDEN, MUSE_RMS_EPS, s);
-                mxfp8_linear_bias_sm120(b_ln.as<const __nv_bfloat16>(), vl.q_proj, b_q.as<__nv_bfloat16>(), nullptr, N, d_dequant_ws_, ctx.streams, s);
-                mxfp8_linear_bias_sm120(b_ln.as<const __nv_bfloat16>(), vl.k_proj, b_k.as<__nv_bfloat16>(), nullptr, N, d_dequant_ws_, ctx.streams, s);
-                mxfp8_linear_bias_sm120(b_ln.as<const __nv_bfloat16>(), vl.v_proj, b_v.as<__nv_bfloat16>(), nullptr, N, d_dequant_ws_, ctx.streams, s);
-                muse_vis_apply_2d_rope_sm120(b_q.as<__nv_bfloat16>(), b_k.as<__nv_bfloat16>(), b_cos.as<const float>(), b_sin.as<const float>(), N, s);
+                muse_vis_layernorm_sm120(p_h, vl.norm1_w, vl.norm1_b, p_ln, N, MUSE_VIS_HIDDEN, MUSE_RMS_EPS, s);
+                // Quantize p_ln once in q_proj, reuse across k_proj & v_proj (3x fewer quant launches!)
+                mxfp8_linear_bias_sm120(p_ln, vl.q_proj, p_q, nullptr, N, d_dequant_ws_, ctx.streams, s, false);
+                mxfp8_linear_bias_sm120(p_ln, vl.k_proj, p_k, nullptr, N, d_dequant_ws_, ctx.streams, s, true);
+                mxfp8_linear_bias_sm120(p_ln, vl.v_proj, p_v, nullptr, N, d_dequant_ws_, ctx.streams, s, true);
+                muse_vis_apply_2d_rope_sm120(p_q, p_k, p_cos, p_sin, N, s);
 
                 muse_vis_attn_varlen_sm120(
-                    b_q.as<const __nv_bfloat16>(), b_k.as<const __nv_bfloat16>(), b_v.as<const __nv_bfloat16>(),
-                    b_ao.as<__nv_bfloat16>(),
-                    vl.is_full_attn ? b_fl_cu.as<const int32_t>()  : b_sp_cu.as<const int32_t>(),
-                    vl.is_full_attn ? b_fl_seg.as<const int32_t>() : b_sp_seg.as<const int32_t>(),
+                    p_q, p_k, p_v, p_ao,
+                    vl.is_full_attn ? p_fl_cu  : p_sp_cu,
+                    vl.is_full_attn ? p_fl_seg : p_sp_seg,
                     N, s
                 );
-                mxfp8_linear_bias_sm120(b_ao.as<const __nv_bfloat16>(), vl.o_proj, b_ln.as<__nv_bfloat16>(), b_h.as<__nv_bfloat16>(), N, d_dequant_ws_, ctx.streams, s);
+                mxfp8_linear_bias_sm120(p_ao, vl.o_proj, p_ln, p_h, N, d_dequant_ws_, ctx.streams, s, false);
 
                 // MLP block (tiled for huge 4K images!)
-                muse_vis_layernorm_sm120(b_h.as<const __nv_bfloat16>(), vl.norm2_w, vl.norm2_b, b_ln.as<__nv_bfloat16>(), N, MUSE_VIS_HIDDEN, MUSE_RMS_EPS, s);
+                muse_vis_layernorm_sm120(p_h, vl.norm2_w, vl.norm2_b, p_ln, N, MUSE_VIS_HIDDEN, MUSE_RMS_EPS, s);
                 for (int m0 = 0; m0 < N; m0 += vis_mlp_tile) {
                     int mc = std::min(vis_mlp_tile, N - m0);
-                    const __nv_bfloat16* ln_t = b_ln.as<const __nv_bfloat16>() + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
-                    __nv_bfloat16*       h_t  = b_h.as<__nv_bfloat16>()        + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
-                    __nv_bfloat16*       ao_t = b_ao.as<__nv_bfloat16>()       + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
-                    nvfp4_w4a16_linear_sm120(ln_t, vl.mlp_fc1, b_fc1.as<__nv_bfloat16>(), mc, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
-                    muse_vis_bias_gelu_sm120(b_fc1.as<__nv_bfloat16>(), vl.mlp_fc1_b, mc, MUSE_VIS_INTER, s);
-                    mxfp8_linear_bias_sm120(b_fc1.as<const __nv_bfloat16>(), vl.mlp_fc2, ao_t, h_t, mc, d_dequant_ws_, ctx.streams, s);
+                    const __nv_bfloat16* ln_t = p_ln + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
+                    __nv_bfloat16*       h_t  = p_h  + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
+                    __nv_bfloat16*       ao_t = p_ao + static_cast<size_t>(m0) * MUSE_VIS_HIDDEN;
+                    nvfp4_w4a16_linear_sm120(ln_t, vl.mlp_fc1, p_fc1, mc, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
+                    muse_vis_bias_gelu_sm120(p_fc1, vl.mlp_fc1_b, mc, MUSE_VIS_INTER, s);
+                    mxfp8_linear_bias_sm120(p_fc1, vl.mlp_fc2, ao_t, h_t, mc, d_dequant_ws_, ctx.streams, s, false);
                 }
             }
 
             // ---- 5. Unpermute -> ln_post -> PixelShuffle -> VisionAdapter -> VisionProjection -> perception_emb_norm ----
             muse_vis_unperm_ln_post_shuffle_sm120(
-                b_h.as<const __nv_bfloat16>(), b_inv.as<const int32_t>(),
-                vis_w_.ln_post_w, vis_w_.ln_post_b, b_shuf.as<const int32_t>(),
-                b_ln.as<__nv_bfloat16>(), b_merged.as<__nv_bfloat16>(), N, s
+                p_h, p_inv,
+                vis_w_.ln_post_w, vis_w_.ln_post_b, p_shuf,
+                p_ln, p_merged, N, s
             );
-            ctx.backend->linear_bf16(b_merged.as<const __nv_bfloat16>(), vis_w_.adapter_fc1, b_ad1.as<__nv_bfloat16>(), M_out, ctx.streams, s);
-            muse_vis_bias_gelu_sm120(b_ad1.as<__nv_bfloat16>(), nullptr, M_out, MUSE_VIS_ADAPTER_H, s);
-            ctx.backend->linear_bf16(b_ad1.as<const __nv_bfloat16>(), vis_w_.adapter_fc2, b_ad2.as<__nv_bfloat16>(), M_out, ctx.streams, s);
-            muse_vis_bias_gelu_sm120(b_ad2.as<__nv_bfloat16>(), nullptr, M_out, MUSE_VIS_ADAPTER_H, s);
-            ctx.backend->linear_bf16(b_ad2.as<const __nv_bfloat16>(), vis_w_.vision_proj, b_proj.as<__nv_bfloat16>(), M_out, ctx.streams, s);
+            ctx.backend->linear_bf16(p_merged, vis_w_.adapter_fc1, p_ad1, M_out, ctx.streams, s);
+            muse_vis_bias_gelu_sm120(p_ad1, nullptr, M_out, MUSE_VIS_ADAPTER_H, s);
+            ctx.backend->linear_bf16(p_ad1, vis_w_.adapter_fc2, p_ad2, M_out, ctx.streams, s);
+            muse_vis_bias_gelu_sm120(p_ad2, nullptr, M_out, MUSE_VIS_ADAPTER_H, s);
+            ctx.backend->linear_bf16(p_ad2, vis_w_.vision_proj, p_proj, M_out, ctx.streams, s);
             // Weightless RMSNorm perception_emb_norm (eps = 1e-5)
-            muse_rmsnorm_sm120(b_proj.as<const __nv_bfloat16>(), nullptr, b_proj.as<__nv_bfloat16>(), M_out, MUSE_HIDDEN, MUSE_RMS_EPS, false, s);
+            muse_rmsnorm_sm120(p_proj, nullptr, p_proj, M_out, MUSE_HIDDEN, MUSE_RMS_EPS, false, s);
 
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(out_embeds_bf16, b_proj.ptr, static_cast<size_t>(M_out) * MUSE_HIDDEN * 2, cudaMemcpyDeviceToHost, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(out_embeds_bf16, p_proj, static_cast<size_t>(M_out) * MUSE_HIDDEN * 2, cudaMemcpyDeviceToHost, s));
             MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
             *out_num_tokens = M_out;
             return MAGNON_OK;
@@ -2239,6 +2316,8 @@ private:
             if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
         }
         graph_cache_.clear();
+        if (d_vis_scratch_) { cudaFree(d_vis_scratch_); d_vis_scratch_ = nullptr; vis_scratch_cap_ = 0; }
+        if (vis_w_.swizzled_sf_arena) { cudaFree(vis_w_.swizzled_sf_arena); vis_w_.swizzled_sf_arena = nullptr; vis_w_.swizzled_sf_bytes = 0; }
         if (d_vis_embeds_buf_) { cudaFree(d_vis_embeds_buf_); d_vis_embeds_buf_ = nullptr; vis_embeds_cap_bytes_ = 0; }
         if (h_verify_out_) { cudaFreeHost(h_verify_out_); h_verify_out_ = nullptr; }
         if (h_sample_out_) { cudaFreeHost(h_sample_out_); h_sample_out_ = nullptr; }
@@ -2345,6 +2424,8 @@ private:
     int32_t*         d_vis_idx_buf_   = nullptr;
     __nv_bfloat16*   d_vis_embeds_buf_= nullptr;
     size_t           vis_embeds_cap_bytes_ = 0;
+    void*            d_vis_scratch_   = nullptr;
+    size_t           vis_scratch_cap_ = 0;
     int32_t*         d_req_slots_     = nullptr;
     int32_t*         d_swa_slots_     = nullptr;
     int32_t*         d_step_ctrs_     = nullptr;
@@ -2372,3 +2453,4 @@ std::unique_ptr<IModelRuntime> create_muse_glimmer_runtime() {
 }
 
 } // namespace magnon::runtime
+#endif // MAGNON_HAS_SM120

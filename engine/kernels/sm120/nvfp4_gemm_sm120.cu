@@ -389,8 +389,17 @@ __global__ void quantize_bf16_to_nvfp4_k(
 
     const uint4* row_x = x_u4 + static_cast<int64_t>(m) * (num_blks * 2);
     __shared__ float s_gscale;
+    // Cache row_x in SMEM when K <= 8192 (<= 16 KB BF16) to eliminate the 2nd HBM read!
+    __shared__ __align__(16) uint4 s_row_x[1024]; // 16 KB = 1024 uint4 = 8192 BF16
+    const bool use_smem_x = (K <= 8192);
 
     if (d_static_is != nullptr) {
+        if (use_smem_x) {
+            for (int b = threadIdx.x; b < num_blks; b += blockDim.x) {
+                s_row_x[b * 2]     = row_x[b * 2];
+                s_row_x[b * 2 + 1] = row_x[b * 2 + 1];
+            }
+        }
         if (threadIdx.x == 0) {
             float is_v = fmaxf(*d_static_is, 1e-12f);
             s_gscale = 1.0f / is_v;
@@ -402,6 +411,10 @@ __global__ void quantize_bf16_to_nvfp4_k(
         for (int b = threadIdx.x; b < num_blks; b += blockDim.x) {
             uint4 v0 = row_x[b * 2];
             uint4 v1 = row_x[b * 2 + 1];
+            if (use_smem_x) {
+                s_row_x[b * 2]     = v0;
+                s_row_x[b * 2 + 1] = v1;
+            }
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
             #pragma unroll
@@ -435,10 +448,11 @@ __global__ void quantize_bf16_to_nvfp4_k(
     const float g_scale_div6 = g_scale * (1.0f / 6.0f);
     uint2* row_q = out_q_u2 + static_cast<int64_t>(m) * num_blks;
     uint8_t* row_sf_l = out_sf_lin ? (out_sf_lin + static_cast<int64_t>(m) * num_blks) : nullptr;
+    const uint4* src_x = use_smem_x ? s_row_x : row_x;
 
     for (int b = threadIdx.x; b < num_blks; b += blockDim.x) {
-        uint4 v0 = row_x[b * 2];
-        uint4 v1 = row_x[b * 2 + 1];
+        uint4 v0 = src_x[b * 2];
+        uint4 v1 = src_x[b * 2 + 1];
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
         float2 f[8];
@@ -1261,6 +1275,17 @@ __global__ void __launch_bounds__(128) nvfp4_w4a4_small_m_k(
         uint4 wq = wq_row[i];
         float2 ws = unpack_fp8x2_e4m3_to_f32(ws_row[i]);
 
+        // Hoist X loads & FP8 scale unpack outside the 2-block loop (eliminates 2x redundant loads!)
+        uint4  xq_arr[MTILE];
+        float2 xs_arr[MTILE];
+        #pragma unroll
+        for (int m = 0; m < MTILE; ++m) {
+            if (m < M) {
+                xq_arr[m] = __ldg(X_q_u4 + static_cast<int64_t>(m) * n_u4 + i);
+                xs_arr[m] = unpack_fp8x2_e4m3_to_f32(__ldg(X_sf_u16 + static_cast<int64_t>(m) * n_u4 + i));
+            }
+        }
+
         // Unpack W block 0 (16 weights) and block 1 (16 weights) in two 16-elem passes
         const uint32_t w_lo[2] = {wq.x, wq.z};
         const uint32_t w_hi[2] = {wq.y, wq.w};
@@ -1283,12 +1308,9 @@ __global__ void __launch_bounds__(128) nvfp4_w4a4_small_m_k(
             #pragma unroll
             for (int m = 0; m < MTILE; ++m) {
                 if (m < M) {
-                    const uint4 xq = __ldg(X_q_u4 + static_cast<int64_t>(m) * n_u4 + i);
-                    const uint16_t xs_raw = __ldg(X_sf_u16 + static_cast<int64_t>(m) * n_u4 + i);
-                    float2 xs = unpack_fp8x2_e4m3_to_f32(xs_raw);
-                    const uint32_t xa = (blk == 0) ? xq.x : xq.z;
-                    const uint32_t xb = (blk == 0) ? xq.y : xq.w;
-                    const float    sx = (blk == 0) ? xs.x : xs.y;
+                    const uint32_t xa = (blk == 0) ? xq_arr[m].x : xq_arr[m].z;
+                    const uint32_t xb = (blk == 0) ? xq_arr[m].y : xq_arr[m].w;
+                    const float    sx = (blk == 0) ? xs_arr[m].x : xs_arr[m].y;
 
                     float2 x0 = unpack_fp4x2_to_f32(static_cast<uint8_t>( xa        & 0xFFu));
                     float2 x1 = unpack_fp4x2_to_f32(static_cast<uint8_t>((xa >>  8) & 0xFFu));

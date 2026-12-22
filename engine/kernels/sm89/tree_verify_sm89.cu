@@ -360,27 +360,32 @@ __global__ void tree_compact_qsa_kv_and_compress_k(
             int dst_ptok = tv_pos_to_phys(pt_row, past + k);
             int src_ptok = tv_pos_to_phys(pt_row, past + src_s);
             if constexpr (IS_BF16_KV) {
-                __nv_bfloat16* kl = kv_k_bf16 + static_cast<int64_t>(qi) * max_kv_tokens * 512;
-                __nv_bfloat16* vl = kv_v_bf16 + static_cast<int64_t>(qi) * max_kv_tokens * 512;
-#pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    int idx = d + u * 128;
-                    kl[static_cast<int64_t>(dst_ptok) * 512 + idx] = kl[static_cast<int64_t>(src_ptok) * 512 + idx];
-                    vl[static_cast<int64_t>(dst_ptok) * 512 + idx] = vl[static_cast<int64_t>(src_ptok) * 512 + idx];
+                uint4* kl = reinterpret_cast<uint4*>(kv_k_bf16 + static_cast<int64_t>(qi) * max_kv_tokens * 512);
+                uint4* vl = reinterpret_cast<uint4*>(kv_v_bf16 + static_cast<int64_t>(qi) * max_kv_tokens * 512);
+                // 512 BF16 = 64 x uint4 -> lanes 0..63 copy K, lanes 64..127 copy V in 1 coalesced 128-bit op!
+                if (d < 64) {
+                    kl[static_cast<int64_t>(dst_ptok) * 64 + d] = kl[static_cast<int64_t>(src_ptok) * 64 + d];
+                } else {
+                    int vi = d - 64;
+                    vl[static_cast<int64_t>(dst_ptok) * 64 + vi] = vl[static_cast<int64_t>(src_ptok) * 64 + vi];
                 }
             } else {
-                uint8_t* kql = kv_k_fp4 + static_cast<int64_t>(qi) * max_kv_tokens * 256;
-                uint8_t* vql = kv_v_fp4 + static_cast<int64_t>(qi) * max_kv_tokens * 256;
-                uint8_t* ksl = kv_k_sf  + static_cast<int64_t>(qi) * max_kv_tokens * 32;
-                uint8_t* vsl = kv_v_sf  + static_cast<int64_t>(qi) * max_kv_tokens * 32;
-                // 256 code bytes -> 2 bytes per thread
-                kql[static_cast<int64_t>(dst_ptok) * 256 + d]       = kql[static_cast<int64_t>(src_ptok) * 256 + d];
-                kql[static_cast<int64_t>(dst_ptok) * 256 + d + 128] = kql[static_cast<int64_t>(src_ptok) * 256 + d + 128];
-                vql[static_cast<int64_t>(dst_ptok) * 256 + d]       = vql[static_cast<int64_t>(src_ptok) * 256 + d];
-                vql[static_cast<int64_t>(dst_ptok) * 256 + d + 128] = vql[static_cast<int64_t>(src_ptok) * 256 + d + 128];
-                if (d < 32) {
-                    ksl[static_cast<int64_t>(dst_ptok) * 32 + d] = ksl[static_cast<int64_t>(src_ptok) * 32 + d];
-                    vsl[static_cast<int64_t>(dst_ptok) * 32 + d] = vsl[static_cast<int64_t>(src_ptok) * 32 + d];
+                uint4* kql = reinterpret_cast<uint4*>(kv_k_fp4 + static_cast<int64_t>(qi) * max_kv_tokens * 256);
+                uint4* vql = reinterpret_cast<uint4*>(kv_v_fp4 + static_cast<int64_t>(qi) * max_kv_tokens * 256);
+                uint4* ksl = reinterpret_cast<uint4*>(kv_k_sf  + static_cast<int64_t>(qi) * max_kv_tokens * 32);
+                uint4* vsl = reinterpret_cast<uint4*>(kv_v_sf  + static_cast<int64_t>(qi) * max_kv_tokens * 32);
+                // 256B = 16 x uint4, 32B = 2 x uint4 -> 128-bit coalesced copy!
+                if (d < 16) {
+                    kql[static_cast<int64_t>(dst_ptok) * 16 + d] = kql[static_cast<int64_t>(src_ptok) * 16 + d];
+                } else if (d < 32) {
+                    int vi = d - 16;
+                    vql[static_cast<int64_t>(dst_ptok) * 16 + vi] = vql[static_cast<int64_t>(src_ptok) * 16 + vi];
+                } else if (d < 34) {
+                    int si = d - 32;
+                    ksl[static_cast<int64_t>(dst_ptok) * 2 + si] = ksl[static_cast<int64_t>(src_ptok) * 2 + si];
+                } else if (d < 36) {
+                    int si = d - 34;
+                    vsl[static_cast<int64_t>(dst_ptok) * 2 + si] = vsl[static_cast<int64_t>(src_ptok) * 2 + si];
                 }
             }
         }
