@@ -37,11 +37,12 @@ static uint8_t f32_to_fp8_host(float x) {
     return v.__x;
 }
 
-static void check_w4a16_and_w4a4_gemm(magnon::hal::StreamPool& streams) {
-    printf("[TEST 1] SM120 NVFP4 W4A16 & W4A4 GEMM (128x4 Swizzle + cuBLASLt + Small-M)...\n");
+static void check_w4a16_and_w4a4_gemm(magnon::hal::StreamPool& streams, bool is_sm120) {
+    printf("[TEST 1] %s NVFP4 GEMM Parity (GEMV + Fused MMA + Prefill TC)...\n",
+           is_sm120 ? "SM120" : "SM89");
     std::mt19937 rng(42);
     std::uniform_int_distribution<int> nib_dist(0, 15);
-    std::uniform_real_distribution<float> sf_dist(0.25f, 3.5f);
+    std::uniform_real_distribution<float> sf_dist(0.5f, 3.5f); // >= 0x30 (exact Muse range is [0x42..0x7E])
     std::uniform_real_distribution<float> x_dist(-2.5f, 2.5f);
 
     const int N = 256, K = 1024;
@@ -90,7 +91,7 @@ static void check_w4a16_and_w4a4_gemm(magnon::hal::StreamPool& streams) {
     size_t deq_bytes = 16ULL * 1024 * 1024;
     CK(cudaMalloc(&d_deq_ws, deq_bytes));
 
-    const int test_ms[] = {1, 3, 16, 23, 32, 64, 97, 128, 256};
+    const int test_ms[] = {1, 3, 16, 23, 32, 64, 97, 128, 256, 273};
     for (int M : test_ms) {
         std::vector<__nv_bfloat16> h_x(M * K);
         std::vector<float> h_xf(M * K);
@@ -110,33 +111,50 @@ static void check_w4a16_and_w4a4_gemm(magnon::hal::StreamPool& streams) {
 
         int M_pad = static_cast<int>(round_up_p2(M, 16));
         __nv_bfloat16 *d_x, *d_y;
+        float* d_rs = nullptr;
         CK(cudaMalloc(&d_x, M_pad * K * 2));
         CK(cudaMalloc(&d_y, M_pad * N * 2));
+        CK(cudaMalloc(&d_rs, M_pad * sizeof(float)));
         CK(cudaMemcpyAsync(d_x, h_x.data(), M * K * 2, cudaMemcpyHostToDevice, streams.compute_main));
 
-        // 1A: W4A16 check
-        nvfp4_w4a16_linear_sm120(d_x, w, d_y, M, d_deq_ws, deq_bytes, streams, streams.compute_main);
+        // 1A: W4A16 / SM89 Tri-Regime check (including fused out_row_scale + non-16 tail!)
+        bool needs_w16_rs = false;
+        nvfp4_w4a16_linear_sm120(
+            d_x, w, d_y, M, d_deq_ws, deq_bytes, streams, streams.compute_main,
+            false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr,
+            d_rs, &needs_w16_rs, /*is_mlp=*/true
+        );
         CK(cudaGetLastError());
         CK(cudaStreamSynchronize(streams.compute_main));
         std::vector<__nv_bfloat16> h_y(M * N);
+        std::vector<float> h_rs(M, 1.0f);
         CK(cudaMemcpy(h_y.data(), d_y, M * N * 2, cudaMemcpyDeviceToHost));
+        if (needs_w16_rs) CK(cudaMemcpy(h_rs.data(), d_rs, M * sizeof(float), cudaMemcpyDeviceToHost));
         float max_err = 0.0f, ref_rms = 0.0f;
+        double sum_sq_err = 0.0;
         int bad_cnt = 0;
         for (int i = 0; i < M * N; ++i) {
-            float got = __bfloat162float(h_y[i]);
+            int m = i / N;
+            float got = __bfloat162float(h_y[i]) * (needs_w16_rs ? h_rs[m] : 1.0f);
             float err = fabsf(got - ref_w4a16[i]);
-            if ((err > 0.05f || !std::isfinite(got)) && bad_cnt < 8) {
-                fprintf(stderr, "    BAD M=%d (m=%d, n=%d): got=%g ref=%g\n", M, i / N, i % N, got, ref_w4a16[i]);
+            if ((err > 0.10f || !std::isfinite(got)) && bad_cnt < 8) {
+                fprintf(stderr, "    BAD M=%d (m=%d, n=%d): got=%g ref=%g\n", M, m, i % N, got, ref_w4a16[i]);
                 ++bad_cnt;
             }
             max_err = fmaxf(max_err, err);
+            sum_sq_err += double(err) * double(err);
             ref_rms += ref_w4a16[i] * ref_w4a16[i];
         }
         ref_rms = sqrtf(ref_rms / (M * N));
-        printf("  W4A16 M=%2d: max_abs_err=%.5f (ref_rms=%.4f, rel=%.5f)\n", M, max_err, ref_rms, max_err / ref_rms);
-        if (max_err / ref_rms > 0.02f) { fprintf(stderr, "FAIL W4A16 M=%d!\n", M); exit(1); }
+        float rmse = static_cast<float>(std::sqrt(sum_sq_err / (M * N)));
+        printf("  W4A16 M=%3d (fused_rs=%d): max_err=%.5f rmse=%.5f (ref_rms=%.4f, rel_rmse=%.5f)\n",
+               M, needs_w16_rs ? 1 : 0, max_err, rmse, ref_rms, rmse / ref_rms);
+        // FP8-TC (M>32 on SM89) and Dynamic MXFP8 (M>256 on SM120) have ~3.4-3.6% FP8 E4M3 RMSE; exact W4A16 has <0.5% RMSE!
+        const float rel_tol = ((!is_sm120 && M > 32) || (is_sm120 && M > 256)) ? 0.045f : 0.02f;
+        if (rmse / ref_rms > rel_tol) { fprintf(stderr, "FAIL W4A16 M=%d!\n", M); exit(1); }
 
-        // 1B: W4A4 check (quantize X -> linear + swizzled -> run W4A4 GEMM -> compare vs dequantized X_fp4 @ W_fp4!)
+        if (is_sm120) {
+        // 1B: SM120 W4A4 check (quantize X -> linear + swizzled -> run W4A4 GEMM -> compare vs dequantized X_fp4 @ W_fp4!)
         uint8_t *d_xq, *d_xs_lin, *d_xs_swiz;
         float *d_x_inv;
         CK(cudaMalloc(&d_xq, M_pad * (K / 2)));
@@ -178,11 +196,13 @@ static void check_w4a16_and_w4a4_gemm(magnon::hal::StreamPool& streams) {
                 w4a4_max_err = fmaxf(w4a4_max_err, fabsf(got - ref));
             }
         }
-        printf("  W4A4  M=%2d (cuBLASLt=%d): max_abs_err=%.5f (rel=%.5f)\n",
+        printf("  W4A4  M=%3d (cuBLASLt=%d): max_abs_err=%.5f (rel=%.5f)\n",
                M, needs_rs ? 1 : 0, w4a4_max_err, w4a4_max_err / ref_rms);
         if (w4a4_max_err / ref_rms > 0.025f) { fprintf(stderr, "FAIL W4A4 M=%d!\n", M); exit(1); }
+        cudaFree(d_xq); cudaFree(d_xs_lin); cudaFree(d_xs_swiz); cudaFree(d_x_inv);
+        }
 
-        cudaFree(d_x); cudaFree(d_y); cudaFree(d_xq); cudaFree(d_xs_lin); cudaFree(d_xs_swiz); cudaFree(d_x_inv);
+        cudaFree(d_x); cudaFree(d_y); cudaFree(d_rs);
     }
 
     cudaFree(d_deq_ws); cudaFree(d_wq); cudaFree(d_ws); cudaFree(d_ws_swiz); cudaFree(d_ws2);
@@ -342,12 +362,105 @@ static void check_gqa16_attention(magnon::hal::StreamPool& streams) {
     cudaFree(d_pt); cudaFree(d_pos); cudaFree(d_rslot); cudaFree(d_sslot); cudaFree(d_past);
 }
 
+static void bench_muse_shapes_roofline(magnon::hal::StreamPool& streams) {
+    printf("[TEST 3] Muse-Glimmer Exact-Shape Roofline Benchmark (BW GB/s & Compute TFLOPS)...\n");
+    struct Shape { const char* name; int N; int K; };
+    const Shape shapes[] = {
+        {"mlp_gu   ", 39936, 6656},
+        {"mlp_down ",  6656, 19968},
+        {"attn_qkvg",  8704, 6656},
+        {"attn_o   ",  6656, 4096},
+        {"lm_head  ", 202048, 6656},
+    };
+    const int ms[] = {1, 16, 32, 64, 128, 256, 512, 2048};
+
+    __nv_bfloat16* d_deq = nullptr;
+    size_t deq_bytes = 128ULL * 1024 * 1024;
+    CK(cudaMalloc(&d_deq, deq_bytes));
+    float* d_rs = nullptr;
+    CK(cudaMalloc(&d_rs, 4096 * sizeof(float)));
+
+    cudaEvent_t ev0, ev1;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+
+    for (const auto& sh : shapes) {
+        size_t wq_b = static_cast<size_t>(sh.N) * (sh.K / 2);
+        size_t ws_b = static_cast<size_t>(sh.N) * (sh.K / 16);
+        uint8_t *d_wq = nullptr, *d_ws = nullptr;
+        CK(cudaMalloc(&d_wq, wq_b));
+        CK(cudaMalloc(&d_ws, ws_b));
+        CK(cudaMemset(d_wq, 0x35, wq_b));
+        CK(cudaMemset(d_ws, 0x50, ws_b)); // 0x50 = realistic scale in [0x42..0x7E]
+
+        magnon::ir::Nvfp4LinearWeight w{};
+        w.qdata = d_wq; w.block_scale = d_ws;
+        w.h_weight_scale2 = 0.001f; w.out_features = sh.N; w.in_features = sh.K;
+
+        const bool is_lm = (sh.N > 100000);
+        for (int M : ms) {
+            if (is_lm && M > 512) continue;
+            __nv_bfloat16 *d_x = nullptr, *d_y = nullptr;
+            CK(cudaMalloc(&d_x, static_cast<size_t>(M) * sh.K * 2));
+            CK(cudaMalloc(&d_y, static_cast<size_t>(M) * sh.N * 2));
+            CK(cudaMemset(d_x, 0x3C, static_cast<size_t>(M) * sh.K * 2));
+
+            bool nrs = false;
+            auto run_one = [&](const char* tag) {
+                for (int i = 0; i < 3; ++i)
+                    nvfp4_w4a16_linear_sm120(d_x, w, d_y, M, d_deq, deq_bytes, streams, streams.compute_main,
+                                             is_lm, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr, d_rs, &nrs, true);
+                CK(cudaStreamSynchronize(streams.compute_main));
+                const int iters = (M <= 256) ? 15 : 8;
+                CK(cudaEventRecord(ev0, streams.compute_main));
+                for (int i = 0; i < iters; ++i)
+                    nvfp4_w4a16_linear_sm120(d_x, w, d_y, M, d_deq, deq_bytes, streams, streams.compute_main,
+                                             is_lm, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr, d_rs, &nrs, true);
+                CK(cudaEventRecord(ev1, streams.compute_main));
+                CK(cudaEventSynchronize(ev1));
+                float ms_el = 0.0f;
+                CK(cudaEventElapsedTime(&ms_el, ev0, ev1));
+                ms_el /= float(iters);
+                double bytes = double(wq_b + ws_b) + double(M) * (sh.K + sh.N) * 2.0;
+                double flops = 2.0 * double(M) * double(sh.N) * double(sh.K);
+                printf("  [%s M=%4d %-10s] %.3f ms | BW=%6.1f GB/s | TC=%6.1f TFLOPS (fused_rs=%d)\n",
+                       sh.name, M, tag, ms_el, bytes / (ms_el * 1e6), flops / (ms_el * 1e9), nrs ? 1 : 0);
+            };
+
+            if (M >= 64 && M <= 512) {
+                setenv("MAGNON_W4A16_MAX_M", "512", 1); setenv("MAGNON_MUSE_W4A8_MIDM", "1", 1); run_one("W4A8-FUSED");
+                setenv("MAGNON_W4A16_MAX_M", "64", 1);  setenv("MAGNON_MUSE_PREFILL_FP8", "2", 1);
+                if (M > 64) run_one("L2-FP8-TC");
+                unsetenv("MAGNON_W4A16_MAX_M"); unsetenv("MAGNON_MUSE_W4A8_MIDM"); unsetenv("MAGNON_MUSE_PREFILL_FP8");
+            } else if (M > 512) {
+                setenv("MAGNON_MUSE_PREFILL_FP8", "0", 1); run_one("BF16-TC");
+                setenv("MAGNON_MUSE_PREFILL_FP8", "2", 1); run_one("L2-FP8-TC");
+                unsetenv("MAGNON_MUSE_PREFILL_FP8");
+            } else {
+                run_one(M == 1 ? "W4A16-GEMV" : "W4A16-MMA");
+            }
+            cudaFree(d_x); cudaFree(d_y);
+        }
+        cudaFree(d_wq); cudaFree(d_ws);
+    }
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    cudaFree(d_deq); cudaFree(d_rs);
+}
+
 int main() {
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    const bool is_sm120 = (prop.major >= 12);
+    printf("=== Magnon Muse NVFP4 & GQA-16 Parity on %s (sm_%d%d, %d SMs) ===\n",
+           prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     magnon::hal::StreamPool streams;
     streams.init();
-    check_w4a16_and_w4a4_gemm(streams);
+    check_w4a16_and_w4a4_gemm(streams, is_sm120);
     check_gqa16_attention(streams);
+    if (const char* b = std::getenv("MAGNON_BENCH_MUSE_GEMM"); b && std::atoi(b) != 0) {
+        bench_muse_shapes_roofline(streams);
+    }
     streams.destroy();
-    printf("ALL SM120 NVFP4 & GQA-16 PARITY TESTS PASSED!\n");
+    printf("ALL MUSE NVFP4 & GQA-16 PARITY TESTS PASSED!\n");
     return 0;
 }

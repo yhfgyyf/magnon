@@ -41,18 +41,25 @@ file(GLOB_RECURSE MAGNON_CPP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/*.cpp"
 )
 
-# CUDA kernels (common + df11 + lm_head + sm89; sm120 compiled when 120 in archs)
+# CUDA kernels (common + df11 + lm_head + sm89 + shared Muse SM89/SM120 kernels)
 file(GLOB_RECURSE MAGNON_CUDA_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/common/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/df11/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/lm_head/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm89/*.cu"
 )
+# Shared Muse-Glimmer kernels support BOTH SM89 (RTX 4090 unlocked) and SM120 (RTX PRO 6000)
+list(APPEND MAGNON_CUDA_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/muse_attn_sm120.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/muse_dflash2_sm120.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/muse_ops_sm120.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/muse_vision_sm120.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/nvfp4_gemm_sm120.cu"
+)
 if(MAGNON_BUILD_SM120)
-    file(GLOB_RECURSE MAGNON_SM120_CUDA_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/*.cu"
+    list(APPEND MAGNON_CUDA_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/backend_sm120.cu"
     )
-    list(APPEND MAGNON_CUDA_SOURCES ${MAGNON_SM120_CUDA_SOURCES})
 endif()
 
 add_library(magnon_engine SHARED
@@ -93,9 +100,6 @@ enable_testing()
 file(GLOB MAGNON_UNIT_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_cpp/test_*.cu")
 foreach(test_src ${MAGNON_UNIT_TESTS})
     get_filename_component(test_name ${test_src} NAME_WE)
-    if(NOT MAGNON_BUILD_SM120 AND "${test_name}" MATCHES "sm120")
-        continue()
-    endif()
     add_executable(${test_name} ${test_src})
     target_link_libraries(${test_name} PRIVATE magnon_engine)
     target_compile_options(${test_name} PRIVATE

@@ -226,6 +226,10 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
     const float*   __restrict__ splitk_part,   // [splitk_n, M, H] FP32 (when splitk_n > 1)
     int                         splitk_n,
     float                       splitk_w_scale2,
+    const float*   __restrict__ attn_o_rs,     // Optional SM89 FP8 per-row scale for attn_o
+    bool                        apply_ao_rs,
+    uint2*         __restrict__ out_fp8_u2,    // Optional SM89 fused per-row FP8 output [M, H/8]
+    float*         __restrict__ out_fp8_s,     // Optional SM89 fused per-row FP32 scales [M]
     int M, int H, int64_t padded_cols
 ) {
     const int m = blockIdx.x;
@@ -252,10 +256,13 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
 
     uint4*       rr = res_u4    + static_cast<int64_t>(m) * n_u4;
     const uint4* ar = attn_o_u4 + static_cast<int64_t>(m) * n_u4;
+    const float ao_sc = (apply_ao_rs && attn_o_rs) ? attn_o_rs[m] : 1.0f;
 
-    // Step 1: Post-Attn RMSNorm (eps = 1e-8) sum_sq (+ optional fused Split-K reduction!)
+    // Step 1: Post-Attn RMSNorm (eps = 1e-8) sum_sq (+ optional fused Split-K or SM89 row-scale!)
     float sum_sq_a = 0.0f;
+    float a_mult;
     if (splitk_n > 1) {
+        const float sc = ao_sc * splitk_w_scale2;
         const int64_t row_f4    = static_cast<int64_t>(m) * (n_u4 * 2);
         const int64_t stride_f4 = static_cast<int64_t>(M) * (n_u4 * 2);
         const float4* pf4 = reinterpret_cast<const float4*>(splitk_part);
@@ -271,10 +278,10 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
             }
             uint4 v;
             __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
-            p[0] = __floats2bfloat162_rn(a0.x * splitk_w_scale2, a0.y * splitk_w_scale2);
-            p[1] = __floats2bfloat162_rn(a0.z * splitk_w_scale2, a0.w * splitk_w_scale2);
-            p[2] = __floats2bfloat162_rn(a1.x * splitk_w_scale2, a1.y * splitk_w_scale2);
-            p[3] = __floats2bfloat162_rn(a1.z * splitk_w_scale2, a1.w * splitk_w_scale2);
+            p[0] = __floats2bfloat162_rn(a0.x * sc, a0.y * sc);
+            p[1] = __floats2bfloat162_rn(a0.z * sc, a0.w * sc);
+            p[2] = __floats2bfloat162_rn(a1.x * sc, a1.y * sc);
+            p[3] = __floats2bfloat162_rn(a1.z * sc, a1.w * sc);
             s_u4[smem_u4_swiz(i)] = v;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -282,6 +289,7 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
                 sum_sq_a += f.x * f.x + f.y * f.y;
             }
         }
+        a_mult = rsqrtf(block_reduce_sum(sum_sq_a, s_warp) / float(H) + MUSE_POST_RMS_EPS);
     } else {
         for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
             uint4 v = ar[i];
@@ -290,13 +298,14 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float2 f = __bfloat1622float2(p[j]);
+                f.x *= ao_sc; f.y *= ao_sc;
                 sum_sq_a += f.x * f.x + f.y * f.y;
             }
         }
+        a_mult = ao_sc * rsqrtf(block_reduce_sum(sum_sq_a, s_warp) / float(H) + MUSE_POST_RMS_EPS);
     }
-    float inv_rms_a = rsqrtf(block_reduce_sum(sum_sq_a, s_warp) / float(H) + MUSE_POST_RMS_EPS);
 
-    // Step 2: residual = bf16(residual + bf16(attn_o * inv_rms_a * (1 + post_attn_w)))
+    // Step 2: residual = bf16(residual + bf16(attn_o * a_mult * (1 + post_attn_w)))
     //         and accumulate sum_sq for pre_ffn_ln (eps = 1e-5)!
     float sum_sq_r = 0.0f;
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
@@ -316,8 +325,8 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
             float2 fw = __bfloat1622float2(pw[j]);
             // Exact match to PyTorch: rms_norm(o) rounds to bf16, then residual + rms_norm(o) in bf16
             __nv_bfloat162 normed = __floats2bfloat162_rn(
-                fa.x * inv_rms_a * (fw.x + 1.0f),
-                fa.y * inv_rms_a * (fw.y + 1.0f)
+                fa.x * a_mult * (fw.x + 1.0f),
+                fa.y * a_mult * (fw.y + 1.0f)
             );
             float2 fn = __bfloat1622float2(normed);
             __nv_bfloat162 sum_bf = __floats2bfloat162_rn(fr.x + fn.x, fr.y + fn.y);
@@ -331,6 +340,7 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
     float inv_rms_r = rsqrtf(block_reduce_sum(sum_sq_r, s_warp) / float(H) + MUSE_RMS_EPS);
 
     // Step 3: pre_ffn_out = bf16(s_u4 * inv_rms_r * (1 + pre_ffn_w)) + track row_amax
+    const bool need_q = (out_q_u2 != nullptr || out_fp8_u2 != nullptr);
     float local_max = 0.0f;
     uint4* bf_out_r = pre_ffn_bf_u4 ? (pre_ffn_bf_u4 + static_cast<int64_t>(m) * n_u4) : nullptr;
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
@@ -350,13 +360,33 @@ __global__ void __launch_bounds__(512) muse_post_attn_res_pre_ffn_k(
                 fr.y * inv_rms_r * (fw.y + 1.0f)
             );
             py[j] = ybf;
-            if (out_q_u2) {
+            if (need_q) {
                 float2 fy = __bfloat1622float2(ybf);
                 local_max = fmaxf(local_max, fmaxf(fabsf(fy.x), fabsf(fy.y)));
             }
         }
         if (bf_out_r) bf_out_r[i] = vy;
-        if (out_q_u2) s_u4[si] = vy;
+        if (need_q) s_u4[si] = vy;
+    }
+
+    if (out_fp8_u2) {
+        float row_amax = fmaxf(block_reduce_max(local_max, s_warp), 1e-10f);
+        float sc  = row_amax * (1.0f / 448.0f);
+        float inv = 1.0f / sc;
+        if (threadIdx.x == 0 && out_fp8_s) out_fp8_s[m] = sc;
+        uint2* dst = out_fp8_u2 + static_cast<int64_t>(m) * n_u4;
+        for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+            uint4 vy = s_u4[smem_u4_swiz(i)];
+            const __nv_bfloat162* py = reinterpret_cast<const __nv_bfloat162*>(&vy);
+            float2 f0 = __bfloat1622float2(py[0]), f1 = __bfloat1622float2(py[1]);
+            float2 f2 = __bfloat1622float2(py[2]), f3 = __bfloat1622float2(py[3]);
+            uint16_t a = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t b = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t c = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv, f2.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t d = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv, f3.y * inv), __NV_SATFINITE, __NV_E4M3));
+            dst[i] = make_uint2(uint32_t(a) | (uint32_t(b) << 16), uint32_t(c) | (uint32_t(d) << 16));
+        }
+        return;
     }
 
     if (!out_q_u2) return;
@@ -429,6 +459,8 @@ __global__ void __launch_bounds__(512) muse_swiglu_quant_k(
     uint8_t*       __restrict__ out_sf_swiz,   // [padded_M, padded_cols] or nullptr
     float*         __restrict__ out_row_inv,   // [M] fp32 or nullptr
     const float*   __restrict__ d_static_is,
+    uint2*         __restrict__ out_fp8_u2,    // Optional SM89 fused per-row FP8 output [M, I/8]
+    float*         __restrict__ out_fp8_s,     // Optional SM89 fused per-row FP32 scales [M]
     int M, int I, int64_t padded_cols
 ) {
     const int m = blockIdx.x;
@@ -457,6 +489,7 @@ __global__ void __launch_bounds__(512) muse_swiglu_quant_k(
     const float rs = apply_rs ? gu_row_inv[m] : 1.0f;
 
     uint4* bf_out = mid_bf_u4 ? (mid_bf_u4 + static_cast<int64_t>(m) * n_u4) : nullptr;
+    const bool need_q = (out_q_u2 != nullptr || out_fp8_u2 != nullptr);
     float local_max = 0.0f;
 
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
@@ -476,13 +509,33 @@ __global__ void __launch_bounds__(512) muse_swiglu_quant_k(
             float y1 = (fg.y / (1.0f + __expf(-fg.y))) * fu.y;
             __nv_bfloat162 ybf = __floats2bfloat162_rn(y0, y1);
             po[j] = ybf;
-            if (out_q_u2) {
+            if (need_q) {
                 float2 fy = __bfloat1622float2(ybf);
                 local_max = fmaxf(local_max, fmaxf(fabsf(fy.x), fabsf(fy.y)));
             }
         }
         if (bf_out) bf_out[i] = vo;
-        if (out_q_u2) s_mid[smem_u4_swiz(i)] = vo;
+        if (need_q) s_mid[smem_u4_swiz(i)] = vo;
+    }
+
+    if (out_fp8_u2) {
+        float row_amax = fmaxf(block_reduce_max(local_max, s_warp), 1e-10f);
+        float sc  = row_amax * (1.0f / 448.0f);
+        float inv = 1.0f / sc;
+        if (threadIdx.x == 0 && out_fp8_s) out_fp8_s[m] = sc;
+        uint2* dst = out_fp8_u2 + static_cast<int64_t>(m) * n_u4;
+        for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+            uint4 vy = s_mid[smem_u4_swiz(i)];
+            const __nv_bfloat162* py = reinterpret_cast<const __nv_bfloat162*>(&vy);
+            float2 f0 = __bfloat1622float2(py[0]), f1 = __bfloat1622float2(py[1]);
+            float2 f2 = __bfloat1622float2(py[2]), f3 = __bfloat1622float2(py[3]);
+            uint16_t a = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t b = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t c = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv, f2.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t d = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv, f3.y * inv), __NV_SATFINITE, __NV_E4M3));
+            dst[i] = make_uint2(uint32_t(a) | (uint32_t(b) << 16), uint32_t(c) | (uint32_t(d) << 16));
+        }
+        return;
     }
 
     if (!out_q_u2) return;
@@ -555,6 +608,8 @@ __global__ void __launch_bounds__(512) muse_post_ffn_res_next_ln_k(
     const float* __restrict__ splitk_part,   // [splitk_n, M, H] FP32 (when splitk_n > 1)
     int                       splitk_n,
     float                     splitk_w_scale2,
+    uint2*       __restrict__ out_fp8_u2,    // Optional SM89 fused per-row FP8 next_norm [M, H/8]
+    float*       __restrict__ out_fp8_s,     // Optional SM89 fused per-row FP32 scales [M]
     int M, int H
 ) {
     const int m = blockIdx.x;
@@ -637,19 +692,20 @@ __global__ void __launch_bounds__(512) muse_post_ffn_res_next_ln_k(
             float2 fn = __bfloat1622float2(normed);
             __nv_bfloat162 sum_bf = __floats2bfloat162_rn(fr.x + fn.x, fr.y + fn.y);
             pn[j] = sum_bf;
-            if (next_ln_w && next_norm_u4) {
+            if (next_ln_w && (next_norm_u4 || out_fp8_u2)) {
                 float2 fs = __bfloat1622float2(sum_bf);
                 sum_sq_r += fs.x * fs.x + fs.y * fs.y;
             }
         }
         rr[i] = vnew;
-        if (next_ln_w && next_norm_u4) s_u4[i] = vnew;
+        if (next_ln_w && (next_norm_u4 || out_fp8_u2)) s_u4[i] = vnew;
     }
 
-    if (!next_ln_w || !next_norm_u4) return;
+    if (!next_ln_w || (!next_norm_u4 && !out_fp8_u2)) return;
 
     float inv_rms_r = rsqrtf(block_reduce_sum(sum_sq_r, s_warp) / float(H) + MUSE_RMS_EPS);
-    uint4* nr = next_norm_u4 + static_cast<int64_t>(m) * n_u4;
+    uint4* nr = next_norm_u4 ? (next_norm_u4 + static_cast<int64_t>(m) * n_u4) : nullptr;
+    float local_max = 0.0f;
     for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
         uint4 vr = s_u4[i];
         uint4 vw = next_ln_w[i];
@@ -662,9 +718,33 @@ __global__ void __launch_bounds__(512) muse_post_ffn_res_next_ln_k(
             float2 fr = __bfloat1622float2(pr[j]);
             float2 fw = __bfloat1622float2(pw[j]);
             if constexpr (NEXT_PLUS_ONE) { fw.x += 1.0f; fw.y += 1.0f; }
-            py[j] = __floats2bfloat162_rn(fr.x * inv_rms_r * fw.x, fr.y * inv_rms_r * fw.y);
+            __nv_bfloat162 ybf = __floats2bfloat162_rn(fr.x * inv_rms_r * fw.x, fr.y * inv_rms_r * fw.y);
+            py[j] = ybf;
+            if (out_fp8_u2) {
+                float2 fy = __bfloat1622float2(ybf);
+                local_max = fmaxf(local_max, fmaxf(fabsf(fy.x), fabsf(fy.y)));
+            }
         }
-        nr[i] = vy;
+        if (nr) nr[i] = vy;
+        if (out_fp8_u2) s_u4[i] = vy;
+    }
+    if (out_fp8_u2) {
+        float row_amax = fmaxf(block_reduce_max(local_max, s_warp), 1e-10f);
+        float sc  = row_amax * (1.0f / 448.0f);
+        float inv = 1.0f / sc;
+        if (threadIdx.x == 0 && out_fp8_s) out_fp8_s[m] = sc;
+        uint2* dst = out_fp8_u2 + static_cast<int64_t>(m) * n_u4;
+        for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+            uint4 vy = s_u4[i];
+            const __nv_bfloat162* py = reinterpret_cast<const __nv_bfloat162*>(&vy);
+            float2 f0 = __bfloat1622float2(py[0]), f1 = __bfloat1622float2(py[1]);
+            float2 f2 = __bfloat1622float2(py[2]), f3 = __bfloat1622float2(py[3]);
+            uint16_t a = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t b = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t c = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv, f2.y * inv), __NV_SATFINITE, __NV_E4M3));
+            uint16_t d = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv, f3.y * inv), __NV_SATFINITE, __NV_E4M3));
+            dst[i] = make_uint2(uint32_t(a) | (uint32_t(b) << 16), uint32_t(c) | (uint32_t(d) << 16));
+        }
     }
 }
 
@@ -1590,7 +1670,11 @@ void muse_post_attn_res_pre_ffn_sm120(
     cudaStream_t stream,
     const float*         splitk_part,
     int                  splitk_n,
-    float                splitk_w_scale2
+    float                splitk_w_scale2,
+    const float*         attn_o_row_scale,
+    bool                 apply_attn_o_rs,
+    uint8_t*             out_fp8_q,
+    float*               out_fp8_s
 ) {
     if (M <= 0) return;
     int64_t padded_cols = round_up_p2(H / 16, 4);
@@ -1608,6 +1692,8 @@ void muse_post_attn_res_pre_ffn_sm120(
         out_row_inv_scale,
         d_static_input_scale,
         splitk_part, splitk_n, splitk_w_scale2,
+        attn_o_row_scale, apply_attn_o_rs,
+        reinterpret_cast<uint2*>(out_fp8_q), out_fp8_s,
         M, H, padded_cols
     );
 }
@@ -1623,12 +1709,14 @@ void muse_swiglu_quant_sm120(
     float*               out_row_inv_scale,
     const float*         d_static_input_scale,
     int M, int I,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint8_t*             out_fp8_q,
+    float*               out_fp8_s
 ) {
     if (M <= 0) return;
     int64_t padded_cols = round_up_p2(I / 16, 4);
     int grid_rows = out_sf_swizzled ? static_cast<int>(round_up_p2(M, 128)) : M;
-    size_t smem = out_qdata ? (static_cast<size_t>(I) * sizeof(__nv_bfloat16)) : 0;
+    size_t smem = (out_qdata || out_fp8_q) ? (static_cast<size_t>(I) * sizeof(__nv_bfloat16)) : 0;
     muse_swiglu_quant_k<<<grid_rows, 512, smem, stream>>>(
         reinterpret_cast<const uint4*>(gu_bf16),
         gu_row_inv_scale,
@@ -1639,6 +1727,7 @@ void muse_swiglu_quant_sm120(
         out_sf_swizzled,
         out_row_inv_scale,
         d_static_input_scale,
+        reinterpret_cast<uint2*>(out_fp8_q), out_fp8_s,
         M, I, padded_cols
     );
 }
@@ -1656,7 +1745,9 @@ void muse_post_ffn_res_next_ln_sm120(
     cudaStream_t stream,
     const float*         splitk_part,
     int                  splitk_n,
-    float                splitk_w_scale2
+    float                splitk_w_scale2,
+    uint8_t*             out_fp8_q,
+    float*               out_fp8_s
 ) {
     if (M <= 0) return;
     size_t smem = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
@@ -1669,6 +1760,7 @@ void muse_post_ffn_res_next_ln_sm120(
             reinterpret_cast<const uint4*>(next_ln_w),
             reinterpret_cast<uint4*>(next_norm_out),
             splitk_part, splitk_n, splitk_w_scale2,
+            reinterpret_cast<uint2*>(out_fp8_q), out_fp8_s,
             M, H
         );
     } else {
@@ -1680,6 +1772,7 @@ void muse_post_ffn_res_next_ln_sm120(
             reinterpret_cast<const uint4*>(next_ln_w),
             reinterpret_cast<uint4*>(next_norm_out),
             splitk_part, splitk_n, splitk_w_scale2,
+            reinterpret_cast<uint2*>(out_fp8_q), out_fp8_s,
             M, H
         );
     }

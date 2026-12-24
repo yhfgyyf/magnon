@@ -637,7 +637,7 @@ __global__ void muse_df_slice_15_k(const uint4* __restrict__ src, uint4* __restr
 // ============================================================================
 
 static constexpr int DF_TOPK_SPLITS   = 32;
-static constexpr int DF_TOPK_MAX_ROWS = 128;
+static constexpr int DF_TOPK_MAX_ROWS = 512;
 
 struct DfChunkTop16 {
     float   val[16];

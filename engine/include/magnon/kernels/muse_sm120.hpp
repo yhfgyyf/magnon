@@ -100,10 +100,15 @@ void quantize_bf16_to_nvfp4_sm120(
 );
 
 // W4A16 NVFP4 Linear: Y[M, N] = X_bf16[M, K] @ W_nvfp4[N, K]^T
-// Automatically dispatches:
-//   - M <= 16: custom high-BW SM120 warp-cooperative NVFP4 GEMV / Small-M kernel (0 dequant alloc!)
-//   - M >  16: fast SM120 dequant (tiled if needed) + cuBLASLt SM120 BF16 TC (483 TFLOPS)
-// Optional fused LM-head epilogue: if apply_lm_softcap=true, computes 20*tanh((y * out_mult) / 20).
+// Automatically dispatches per architecture (SM120 Blackwell vs SM89 Ada Unlocked):
+//   - M <= 4:  high-BW warp-cooperative NVFP4 GEMV (0 dequant alloc!)
+//   - M <= 16: fused on-the-fly mma.m16n8k16 with Split-K deferred reduction
+//   - M <= 128/256: fused on-the-fly W4A16 (or SM89 W4A8 660 TF) tiled MMA
+//   - M >  128/256: SM120 Dynamic MXFP8/BF16 TC or SM89 L2-Tiled Direct-FP8 660 TF cuBLASLt
+// Optional fused epilogue outputs:
+//   - If `out_row_scale` & `out_needs_row_scale` are provided and SM89 FP8-TC runs, writes per-row
+//     activation scale to `out_row_scale` and sets `*out_needs_row_scale = true` so the caller's
+//     next kernel (SwiGLU / Post-FFN norm) fuses the row scale with ZERO extra HBM round-trip!
 void nvfp4_w4a16_linear_sm120(
     const __nv_bfloat16* x_bf16,
     const ir::Nvfp4LinearWeight& w,
@@ -116,7 +121,12 @@ void nvfp4_w4a16_linear_sm120(
     bool apply_lm_softcap = false,
     float lm_out_mult = MUSE_LM_OUT_MULT,
     float lm_softcap  = MUSE_LM_SOFTCAP,
-    int* out_deferred_splitk = nullptr
+    int* out_deferred_splitk = nullptr,
+    float* out_row_scale = nullptr,
+    bool* out_needs_row_scale = nullptr,
+    bool is_mlp = false,
+    const uint8_t* pre_x_q = nullptr, // Optional pre-quantized SM89 per-row FP8 X [M, K]
+    const float*   pre_x_s = nullptr  // Optional pre-quantized SM89 per-row FP32 scales [M]
 );
 
 // W4A4 NVFP4 Linear: Y_raw_or_scaled[M, N] = X_nvfp4[M, K] @ W_nvfp4[N, K]^T
@@ -181,13 +191,17 @@ void muse_post_attn_res_pre_ffn_sm120(
     cudaStream_t stream,
     const float*         splitk_part = nullptr, // [splitk_n, M, H] FP32 partial sums (when splitk_n > 1)
     int                  splitk_n = 0,
-    float                splitk_w_scale2 = 1.0f
+    float                splitk_w_scale2 = 1.0f,
+    const float*         attn_o_row_scale = nullptr, // Optional SM89 FP8 per-row scale for attn_o
+    bool                 apply_attn_o_rs = false,
+    uint8_t*             out_fp8_q = nullptr,   // Optional SM89 fused per-row FP8 output [M, H]
+    float*               out_fp8_s = nullptr    // Optional SM89 fused per-row FP32 scales [M]
 );
 
-// Fused SwiGLU + Optional Dynamic/Static NVFP4 Quantization (single-pass SMEM for I=19968!):
+// Fused SwiGLU + Optional Dynamic/Static NVFP4 or SM89 FP8 Quantization (single-pass SMEM for I=19968!):
 //   gate = gu[m, 0..I-1] * row_scale, up = gu[m, I..2I-1] * row_scale
 //   mid = SiLU(gate) * up
-//   writes either mid_bf16 (W4A16) OR NVFP4 (qdata + sf_linear + sf_swizzled + row_inv_scale)!
+//   writes mid_bf16 (W4A16) OR SM89 FP8 (out_fp8_q/s) OR NVFP4 (qdata + sf_linear + sf_swizzled + row_inv_scale)!
 void muse_swiglu_quant_sm120(
     const __nv_bfloat16* gu_bf16,           // [M, 2*I]
     const float*         gu_row_inv_scale,  // [M] fp32 (applied if apply_gu_row_scale=true)
@@ -199,7 +213,9 @@ void muse_swiglu_quant_sm120(
     float*               out_row_inv_scale, // [M] fp32 or nullptr
     const float*         d_static_input_scale,
     int M, int I,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint8_t*             out_fp8_q = nullptr, // Optional SM89 fused per-row FP8 output [M, I]
+    float*               out_fp8_s = nullptr  // Optional SM89 fused per-row FP32 scales [M]
 );
 
 // Fused Post-FFN Sandwich + Next-Layer Input Norm (or Final Norm):
@@ -220,7 +236,9 @@ void muse_post_ffn_res_next_ln_sm120(
     cudaStream_t stream,
     const float*         splitk_part = nullptr, // [splitk_n, M, H] FP32 partial sums (when splitk_n > 1)
     int                  splitk_n = 0,
-    float                splitk_w_scale2 = 1.0f
+    float                splitk_w_scale2 = 1.0f,
+    uint8_t*             out_fp8_q = nullptr,   // Optional SM89 fused per-row FP8 next_norm [M, H]
+    float*               out_fp8_s = nullptr    // Optional SM89 fused per-row FP32 scales [M]
 );
 
 // Fused QK-Norm (weightless FP32, eps=1e-5) + Q*=3.87 + NEOX RoPE (SWA only) + KV Store!

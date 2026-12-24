@@ -1,20 +1,11 @@
 // Magnon Muse-Glimmer-1.5-30B-NVFP4 + Official DFlash2 + 50L ViT-G/14 Runtime Adapter
-// Clean, modular SM120 Blackwell implementation of IModelRuntime with:
-//   - Target 52L Dense (W4A4 Dynamic MLP + W4A16 Attn/LMHead, NVFP4 Global + FP8/BF16 SWA KV)
+// Clean, modular SM89 (Ada 4090 Unlocked) & SM120 (Blackwell RTX PRO 6000) implementation of IModelRuntime:
+//   - Target 52L Dense (SM120 W4A4/W4A16; SM89 Tri-Regime W4A16 GEMV + W4A16/W4A8 MMA + L2-Tiled 660 TF FP8-TC)
 //   - Official DFlash2 5L Drafter (W=16, Grouped Conv, Non-Causal SWA-2048 GQA-4, CandidateSelector)
 //   - Lossless Target W=16 Speculative Verify (Greedy + Leviathan Stochastic) + GPU Rollback Commit
 //   - Static-Shape Bucketed CUDA Graph Capture & Replay for BOTH W=1 and W=16 DFlash2!
 
 #include "magnon/runtime/model_runtime.hpp"
-
-#ifndef MAGNON_HAS_SM120
-#include <stdexcept>
-namespace magnon::runtime {
-std::unique_ptr<IModelRuntime> create_muse_glimmer_runtime() {
-    throw std::runtime_error("Muse-Glimmer runtime requires a build with -DMAGNON_CUDA_ARCHS=120a");
-}
-} // namespace magnon::runtime
-#else
 
 #include "magnon/models/muse_glimmer_model.hpp"
 #include "magnon/kernels/muse_sm120.hpp"
@@ -43,10 +34,11 @@ using namespace magnon::models;
 
 namespace {
 
-static constexpr int MUSE_ROPE_TABLE_LEN = 524288; // 512K table (256 MB); >512K uses __constant__ FP64 turns -> sincosf
+static constexpr int MUSE_ROPE_TABLE_LEN_SM120 = 524288; // 512K table (256 MB) on 96GB SM120
+static constexpr int MUSE_ROPE_TABLE_LEN_SM89  = 65536;  // 64K table (32 MB) on 48GB SM89; >64K uses exact FP64 turns -> sincosf
 static constexpr int MUSE_MLP_TILE_M_MAX = 4096;   // Max workspace cap; runtime tunable via MAGNON_MLP_TILE_M
 static constexpr int MUSE_MAX_PAGES_CAP  = 131072; // Up to 2,097,152 KV tokens
-static constexpr int MUSE_MAX_DF_BATCH   = 8;      // Max simultaneous DFlash2 W=16 batch (M=128)
+static constexpr int MUSE_MAX_DF_BATCH   = 8;      // Max simultaneous DFlash2 W=16 batch (M=128; runtime tunable via MAGNON_MUSE_MAX_DF_BATCH)
 
 const ir::TensorView& require_tensor(const EngineContext& ctx, const std::string& name) {
     auto it = ctx.tensors.find(name);
@@ -192,6 +184,15 @@ public:
     MagnonStatus finalize_load(EngineContext& ctx) override {
         try {
             MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaDeviceProp prop{};
+            MAGNON_CUDA_CHECK(cudaGetDeviceProperties(&prop, ctx.cfg.device_id));
+            sm_major_  = prop.major;
+            sm_minor_  = prop.minor;
+            is_sm120_  = (prop.major >= 12);
+            num_sms_   = prop.multiProcessorCount;
+            total_vram_bytes_ = prop.totalGlobalMem;
+            rope_table_len_ = is_sm120_ ? MUSE_ROPE_TABLE_LEN_SM120 : MUSE_ROPE_TABLE_LEN_SM89;
+
             for (int i = 0; i < hal::StreamPool::NUM_COPY_STREAMS; ++i) {
                 MAGNON_CUDA_CHECK(cudaStreamSynchronize(ctx.streams.h2d_copy[i]));
             }
@@ -285,56 +286,65 @@ public:
                     vl.mlp_fc1_b = require_tensor(ctx, p + ".mlp.fc1.bias").as<const __nv_bfloat16>();
                     vl.mlp_fc2   = bind_mxfp8_hf(ctx, p + ".mlp.fc2",     MUSE_VIS_HIDDEN, MUSE_VIS_INTER);
                 }
-                // Pre-swizzle 128x4 MXFP8 scales once at load time for native SM120 MXFP8 TC (966 TF)
-                const size_t qkvo_sf_b = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_HIDDEN);
-                const size_t fc2_sf_b  = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_INTER);
-                vis_w_.swizzled_sf_bytes = static_cast<size_t>(MUSE_VIS_LAYERS) * (4 * qkvo_sf_b + fc2_sf_b);
-                MAGNON_CUDA_CHECK(cudaMalloc(&vis_w_.swizzled_sf_arena, vis_w_.swizzled_sf_bytes));
-                size_t vsf_off = 0;
-                for (int l = 0; l < MUSE_VIS_LAYERS; ++l) {
-                    auto& vl = vis_w_.layers[l];
-                    auto swiz_one = [&](ir::Mxfp8LinearWeight& mw, size_t sz) {
-                        uint8_t* dst = vis_w_.swizzled_sf_arena + vsf_off;
-                        vsf_off += sz;
-                        swizzle_mxfp8_scales_sm120(mw.scale_inv_e8m0, dst, mw.out_features, mw.in_features, s);
-                        mw.sf_swizzled = dst;
-                    };
-                    swiz_one(vl.q_proj,  qkvo_sf_b);
-                    swiz_one(vl.k_proj,  qkvo_sf_b);
-                    swiz_one(vl.v_proj,  qkvo_sf_b);
-                    swiz_one(vl.o_proj,  qkvo_sf_b);
-                    swiz_one(vl.mlp_fc2, fc2_sf_b);
+                // Pre-swizzle 128x4 MXFP8 scales once at load time ONLY on SM120+ (native MXFP8 TC)
+                if (is_sm120_) {
+                    const size_t qkvo_sf_b = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_HIDDEN);
+                    const size_t fc2_sf_b  = mxfp8_swizzled_sf_bytes(MUSE_VIS_HIDDEN, MUSE_VIS_INTER);
+                    vis_w_.swizzled_sf_bytes = static_cast<size_t>(MUSE_VIS_LAYERS) * (4 * qkvo_sf_b + fc2_sf_b);
+                    MAGNON_CUDA_CHECK(cudaMalloc(&vis_w_.swizzled_sf_arena, vis_w_.swizzled_sf_bytes));
+                    size_t vsf_off = 0;
+                    for (int l = 0; l < MUSE_VIS_LAYERS; ++l) {
+                        auto& vl = vis_w_.layers[l];
+                        auto swiz_one = [&](ir::Mxfp8LinearWeight& mw, size_t sz) {
+                            uint8_t* dst = vis_w_.swizzled_sf_arena + vsf_off;
+                            vsf_off += sz;
+                            swizzle_mxfp8_scales_sm120(mw.scale_inv_e8m0, dst, mw.out_features, mw.in_features, s);
+                            mw.sf_swizzled = dst;
+                        };
+                        swiz_one(vl.q_proj,  qkvo_sf_b);
+                        swiz_one(vl.k_proj,  qkvo_sf_b);
+                        swiz_one(vl.v_proj,  qkvo_sf_b);
+                        swiz_one(vl.o_proj,  qkvo_sf_b);
+                        swiz_one(vl.mlp_fc2, fc2_sf_b);
+                    }
                 }
                 vis_w_.loaded = true;
             }
 
-            // 3. Pre-swizzle 128x4 NVFP4 block scales for all 52 target layers' mlp.gu and mlp.down
-            const size_t gu_sf_bytes   = nvfp4_swizzled_sf_bytes(2 * MUSE_INTERMEDIATE, MUSE_HIDDEN);
-            const size_t down_sf_bytes = nvfp4_swizzled_sf_bytes(MUSE_HIDDEN, MUSE_INTERMEDIATE);
-            weights_.swizzled_sf_bytes = static_cast<size_t>(MUSE_NUM_LAYERS) * (gu_sf_bytes + down_sf_bytes);
-            MAGNON_CUDA_CHECK(cudaMalloc(&weights_.swizzled_sf_arena, weights_.swizzled_sf_bytes));
-            size_t sf_off = 0;
-            for (int l = 0; l < MUSE_NUM_LAYERS; ++l) {
-                auto& lw = weights_.layers[l];
-                uint8_t* gu_dst = weights_.swizzled_sf_arena + sf_off;
-                sf_off += gu_sf_bytes;
-                swizzle_nvfp4_scales_sm120(lw.mlp_gu.block_scale, gu_dst, 2 * MUSE_INTERMEDIATE, MUSE_HIDDEN, s);
-                lw.mlp_gu.sf_swizzled = gu_dst;
+            // 3. Pre-swizzle 128x4 NVFP4 block scales ONLY on SM120+ (saves 1.29 GB VRAM on SM89!)
+            if (is_sm120_) {
+                const size_t gu_sf_bytes   = nvfp4_swizzled_sf_bytes(2 * MUSE_INTERMEDIATE, MUSE_HIDDEN);
+                const size_t down_sf_bytes = nvfp4_swizzled_sf_bytes(MUSE_HIDDEN, MUSE_INTERMEDIATE);
+                weights_.swizzled_sf_bytes = static_cast<size_t>(MUSE_NUM_LAYERS) * (gu_sf_bytes + down_sf_bytes);
+                MAGNON_CUDA_CHECK(cudaMalloc(&weights_.swizzled_sf_arena, weights_.swizzled_sf_bytes));
+                size_t sf_off = 0;
+                for (int l = 0; l < MUSE_NUM_LAYERS; ++l) {
+                    auto& lw = weights_.layers[l];
+                    uint8_t* gu_dst = weights_.swizzled_sf_arena + sf_off;
+                    sf_off += gu_sf_bytes;
+                    swizzle_nvfp4_scales_sm120(lw.mlp_gu.block_scale, gu_dst, 2 * MUSE_INTERMEDIATE, MUSE_HIDDEN, s);
+                    lw.mlp_gu.sf_swizzled = gu_dst;
 
-                uint8_t* dn_dst = weights_.swizzled_sf_arena + sf_off;
-                sf_off += down_sf_bytes;
-                swizzle_nvfp4_scales_sm120(lw.mlp_down.block_scale, dn_dst, MUSE_HIDDEN, MUSE_INTERMEDIATE, s);
-                lw.mlp_down.sf_swizzled = dn_dst;
+                    uint8_t* dn_dst = weights_.swizzled_sf_arena + sf_off;
+                    sf_off += down_sf_bytes;
+                    swizzle_nvfp4_scales_sm120(lw.mlp_down.block_scale, dn_dst, MUSE_HIDDEN, MUSE_INTERMEDIATE, s);
+                    lw.mlp_down.sf_swizzled = dn_dst;
+                }
             }
 
             mlp_act_quant_ = ctx.cfg.mlp_act_quant;
-            if (mlp_act_quant_ == MAGNON_MLP_ACT_AUTO) mlp_act_quant_ = MAGNON_MLP_ACT_DYNAMIC;
+            if (!is_sm120_) {
+                // On SM89 (Ada), route MLP through Tri-Regime W4A16/W4A8/FP8-TC engine (higher accuracy & 660 TF!)
+                mlp_act_quant_ = MAGNON_MLP_ACT_BF16;
+            } else if (mlp_act_quant_ == MAGNON_MLP_ACT_AUTO) {
+                mlp_act_quant_ = MAGNON_MLP_ACT_DYNAMIC;
+            }
 
             // 4. Precompute NEOX RoPE FP32 cos/sin table
-            const size_t rope_bytes = static_cast<size_t>(MUSE_ROPE_TABLE_LEN) * 64 * sizeof(float);
+            const size_t rope_bytes = static_cast<size_t>(rope_table_len_) * 64 * sizeof(float);
             MAGNON_CUDA_CHECK(cudaMalloc(&d_rope_cos_, rope_bytes));
             MAGNON_CUDA_CHECK(cudaMalloc(&d_rope_sin_, rope_bytes));
-            build_neox_rope_table_sm120(d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN, MUSE_HEAD_DIM, MUSE_ROPE_THETA, s);
+            build_neox_rope_table_sm120(d_rope_cos_, d_rope_sin_, rope_table_len_, MUSE_HEAD_DIM, MUSE_ROPE_THETA, s);
 
             // 5. Allocate compact Activation & Scratch workspace
             max_reqs_ = std::max(ctx.cfg.max_running_requests, 1);
@@ -348,8 +358,13 @@ public:
             // 6. Allocate SWA-2048 Ring KV Pool (39 local layers)
             kv_dtype_ = ctx.cfg.kv_dtype;
             swa_pool_.is_fp8 = (kv_dtype_ == MAGNON_KV_NVFP4_SWA_FP8 || kv_dtype_ == MAGNON_KV_FP8_E4M3);
+            const int default_slot_cap = (total_vram_bytes_ < (64ULL << 30)) ? 64 : 160;
             swa_pool_.max_slots = std::max(ctx.cfg.max_mamba_cache_size, std::max(max_reqs_ + 4, 32));
-            if (swa_pool_.max_slots > 160) swa_pool_.max_slots = 160;
+            if (swa_pool_.max_slots > default_slot_cap) {
+                swa_pool_.max_slots = (ctx.cfg.max_mamba_cache_size > 0 && total_vram_bytes_ >= (64ULL << 30))
+                    ? std::min(swa_pool_.max_slots, 160)
+                    : std::min(swa_pool_.max_slots, (total_vram_bytes_ < (64ULL << 30)) ? 96 : 160);
+            }
             const size_t swa_elem_bytes = swa_pool_.is_fp8 ? 1ULL : 2ULL;
             swa_pool_.slot_layer_bytes = static_cast<size_t>(MUSE_NUM_KV_HEADS) * MUSE_SWA_WINDOW * MUSE_HEAD_DIM * swa_elem_bytes;
             const size_t swa_per_layer_kv = static_cast<size_t>(swa_pool_.max_slots) * swa_pool_.slot_layer_bytes;
@@ -384,7 +399,9 @@ public:
             // 8. Allocate Global Paged KV Pool (13 global layers, PAGE_SIZE=16)
             size_t free_b = 0, total_b = 0;
             MAGNON_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-            const size_t safety_margin = 2ULL * 1024 * 1024 * 1024;
+            const size_t safety_margin = (total_vram_bytes_ < (64ULL << 30))
+                ? (1ULL * 1024 * 1024 * 1024)
+                : (2ULL * 1024 * 1024 * 1024);
             size_t kv_budget = (free_b > safety_margin) ? (free_b - safety_margin) : (free_b / 2);
             if (ctx.cfg.mem_fraction_static > 0.1f && ctx.cfg.mem_fraction_static < 0.99f) {
                 size_t frac_budget = static_cast<size_t>(double(total_b) * ctx.cfg.mem_fraction_static);
@@ -462,13 +479,15 @@ public:
             const char* kv_str = (kv_dtype_ == MAGNON_KV_BF16) ? "BF16_ALL"
                                : (kv_dtype_ == MAGNON_KV_NVFP4_SWA_FP8) ? "NVFP4_GLOBAL+FP8_SWA"
                                : "NVFP4_GLOBAL+BF16_SWA";
-            const char* mlp_str = (mlp_act_quant_ == MAGNON_MLP_ACT_BF16) ? "W4A16_REF"
+            const char* mlp_str = !is_sm120_ ? "SM89_W4A16_FP8TC"
+                                : (mlp_act_quant_ == MAGNON_MLP_ACT_BF16) ? "W4A16_REF"
                                 : (mlp_act_quant_ == MAGNON_MLP_ACT_STATIC) ? "W4A4_STATIC"
                                 : "W4A4_DYNAMIC";
             std::fprintf(
                 stderr,
-                "[Magnon Muse-Glimmer SM120] Loaded in %.1f ms | Weights=%.2f GB | GlobalKV=%.2f GB (%lld tok) | "
+                "[Magnon Muse-Glimmer SM%d%d] Loaded in %.1f ms | Weights=%.2f GB | GlobalKV=%.2f GB (%lld tok) | "
                 "SWA=%.2f GB | DraftKV=%.2f GB (DFlash2=%s) | Vision=%s | KV=%s | MLP=%s | Graph=%d | Free=%.2f GB\n",
+                sm_major_, sm_minor_,
                 ctx.stats.weight_load_ms,
                 ctx.stats.gpu_weights_bytes / 1e9,
                 global_pool_.total_bytes / 1e9,
@@ -1075,8 +1094,8 @@ public:
             h_steps_b_.resize(B);
 
             int max_total_len = 0;
-            bool all_fit_w16 = draft_w_.loaded && (B <= MUSE_MAX_DF_BATCH);
-            if (ctx.cfg.enable_auto_bypass && B >= std::max(ctx.cfg.auto_bypass_min_bs, MUSE_MAX_DF_BATCH + 1)) {
+            bool all_fit_w16 = draft_w_.loaded && (B <= max_df_batch_);
+            if (ctx.cfg.enable_auto_bypass && B >= std::max(ctx.cfg.auto_bypass_min_bs, max_df_batch_ + 1)) {
                 all_fit_w16 = false;
             }
             for (int b = 0; b < B; ++b) {
@@ -1565,7 +1584,7 @@ private:
             );
             muse_df_ctx_kv_store_sm120(
                 d_df_kv_tmp_, dl.k_norm_w, d_pos, d_swa_slots_, d_acc_lens,
-                d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_rope_cos_, d_rope_sin_, rope_table_len_,
                 draft_pool_.k_ring[l], draft_pool_.v_ring[l],
                 B, tokens_per_req, s, d_req_ids
             );
@@ -1588,7 +1607,7 @@ private:
             const int sidx = lw.swa_idx;
             muse_qk_norm_rope_kv_store_sm120(
                 d_qkvg_buf_, d_q_buf_, d_positions_, d_req_ids_, d_req_slots_, d_swa_slots_,
-                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, rope_table_len_,
                 lw.is_global, kv_dtype_, /*direct_swa_ring=*/true,
                 lw.is_global ? global_pool_.k_fp4[gidx]  : nullptr,
                 lw.is_global ? global_pool_.k_sf[gidx]   : nullptr,
@@ -1673,7 +1692,7 @@ private:
             nvfp4_w4a16_linear_sm120(d_df_conv_tmp_, dl.attn_qkv, d_qkvg_buf_, BW, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
             muse_df_qkv_norm_rope_sm120(
                 d_qkvg_buf_, dl.q_norm_w, dl.k_norm_w, d_df_pos_,
-                d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_rope_cos_, d_rope_sin_, rope_table_len_,
                 d_q_buf_, d_df_k_cur_, d_df_v_cur_, BW, s
             );
             muse_df_attn_noncausal_sm120(
@@ -1721,10 +1740,16 @@ private:
         const bool use_w4a16_mlp = (mlp_act_quant_ == MAGNON_MLP_ACT_BF16);
         const bool use_static_is = (mlp_act_quant_ == MAGNON_MLP_ACT_STATIC);
         const size_t swa_ver_layer_bytes = static_cast<size_t>(BW) * 2 * 128 * (swa_pool_.is_fp8 ? 1ULL : 2ULL);
+        bool next_norm_is_fp8 = false;
 
         for (int l = 0; l < MUSE_NUM_LAYERS; ++l) {
             const auto& lw = weights_.layers[l];
-            nvfp4_w4a16_linear_sm120(d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, BW, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
+            nvfp4_w4a16_linear_sm120(
+                d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, BW, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr, nullptr, nullptr, false,
+                next_norm_is_fp8 ? reinterpret_cast<const uint8_t*>(d_norm_buf_) : nullptr,
+                next_norm_is_fp8 ? d_attn_o_row_inv_ : nullptr
+            );
 
             const int gidx = lw.global_idx;
             const int sidx = lw.swa_idx;
@@ -1734,7 +1759,7 @@ private:
             // SWA writes into staging (direct_swa_ring=false) so untouched 2048 ring is NEVER corrupted before accept_len!
             muse_qk_norm_rope_kv_store_sm120(
                 d_qkvg_buf_, d_q_buf_, d_df_pos_, d_df_req_ids_, d_req_slots_, d_swa_slots_,
-                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, rope_table_len_,
                 lw.is_global, kv_dtype_, /*direct_swa_ring=*/false,
                 lw.is_global ? global_pool_.k_fp4[gidx]  : nullptr,
                 lw.is_global ? global_pool_.k_sf[gidx]   : nullptr,
@@ -1764,16 +1789,21 @@ private:
             );
 
             int attn_o_sk = 0;
+            bool attn_o_needs_rs = false;
             nvfp4_w4a16_linear_sm120(
                 d_attn_out_buf_, lw.attn_o, d_qkvg_buf_, BW,
                 d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
-                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk,
+                d_attn_o_row_inv_, &attn_o_needs_rs, /*is_mlp=*/false
             );
 
             const __nv_bfloat16* next_ln_w = (l + 1 < MUSE_NUM_LAYERS) ? weights_.layers[l + 1].in_ln_w : weights_.final_norm_w;
+            next_norm_is_fp8 = false;
             run_mlp_block(
                 ctx, lw, d_h_buf_, d_qkvg_buf_, d_norm_buf_, next_ln_w, (l + 1 < MUSE_NUM_LAYERS),
-                BW, use_w4a16_mlp, use_static_is, s, attn_o_sk
+                BW, use_w4a16_mlp, use_static_is, s, attn_o_sk,
+                d_attn_o_row_inv_, attn_o_needs_rs,
+                (l + 1 < MUSE_NUM_LAYERS) ? &next_norm_is_fp8 : nullptr
             );
 
             int aidx = aux_index_for_layer(l);
@@ -1818,8 +1848,12 @@ private:
         bool use_w4a16_mlp,
         bool use_static_is,
         cudaStream_t s,
-        int attn_o_deferred_sk = 0
+        int attn_o_deferred_sk = 0,
+        const float* attn_o_row_scale = nullptr,
+        bool attn_o_needs_rs = false,
+        bool* out_next_norm_is_fp8 = nullptr
     ) {
+        if (out_next_norm_is_fp8) *out_next_norm_is_fp8 = false;
         const float* gu_static_is = use_static_is ? lw.mlp_gu.input_scale   : nullptr;
         const float* dn_static_is = use_static_is ? lw.mlp_down.input_scale : nullptr;
         const float* sk_ws = reinterpret_cast<const float*>(ctx.streams.cublaslt_workspace);
@@ -1829,28 +1863,69 @@ private:
             __nv_bfloat16* res_tile      = residual      + static_cast<int64_t>(m0) * MUSE_HIDDEN;
             const __nv_bfloat16* ao_tile = attn_o        + static_cast<int64_t>(m0) * MUSE_HIDDEN;
             __nv_bfloat16* nxt_tile      = next_norm_out + static_cast<int64_t>(m0) * MUSE_HIDDEN;
+            const float*   ao_rs_tile    = (attn_o_needs_rs && attn_o_row_scale) ? (attn_o_row_scale + m0) : nullptr;
             const int ao_sk = (m0 == 0 && mc == M) ? attn_o_deferred_sk : 0;
 
             if (use_w4a16_mlp) {
+                // SM89 Single-Pass SMEM FP8 Activation Fusion: eliminates 100% of quant_bf16_rows_to_fp8
+                // AND eliminates 164 MB d_mlp_mid_bf16_ + 54 MB d_pre_ffn_bf16_ HBM round-trips!
+                const bool sm89_fuse_mlp_fp8 = !is_sm120_ && ((mc & 15) == 0) && (
+                    (mc > sm89_max_fused_m_ && sm89_pf8_mode_ >= 1) ||
+                    (mc >= sm89_w4a8_min_m_ && mc <= sm89_max_fused_m_ && sm89_w4a8_en_)
+                );
+                const bool sm89_fuse_next_fp8 = !is_sm120_ && (out_next_norm_is_fp8 != nullptr) &&
+                    (m0 == 0 && mc == M) && ((mc & 15) == 0) && (next_ln_w != nullptr) && (
+                        (mc > sm89_max_fused_m_ && sm89_pf8_mode_ >= 2) ||
+                        (mc >= sm89_w4a8_min_m_ && mc <= sm89_max_fused_m_ && sm89_w4a8_en_)
+                    );
+
+                uint8_t* pre_ffn_fp8 = sm89_fuse_mlp_fp8 ? reinterpret_cast<uint8_t*>(d_pre_ffn_bf16_) : nullptr;
+                float*   pre_ffn_s   = sm89_fuse_mlp_fp8 ? d_act_row_inv_ : nullptr;
                 muse_post_attn_res_pre_ffn_sm120(
                     res_tile, ao_tile, lw.post_attn_ln_w, lw.pre_ffn_ln_w,
-                    d_pre_ffn_bf16_, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    sm89_fuse_mlp_fp8 ? nullptr : d_pre_ffn_bf16_,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
                     mc, MUSE_HIDDEN, s,
-                    ao_sk > 1 ? sk_ws : nullptr, ao_sk, lw.attn_o.h_weight_scale2
+                    ao_sk > 1 ? sk_ws : nullptr, ao_sk, lw.attn_o.h_weight_scale2,
+                    ao_rs_tile, ao_rs_tile != nullptr,
+                    pre_ffn_fp8, pre_ffn_s
                 );
-                nvfp4_w4a16_linear_sm120(d_pre_ffn_bf16_, lw.mlp_gu, d_mlp_gu_buf_, mc, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
-                muse_swiglu_quant_sm120(d_mlp_gu_buf_, nullptr, false, d_mlp_mid_bf16_, nullptr, nullptr, nullptr, nullptr, nullptr, mc, MUSE_INTERMEDIATE, s);
+                bool gu_needs_rs = false;
+                nvfp4_w4a16_linear_sm120(
+                    d_pre_ffn_bf16_, lw.mlp_gu, d_mlp_gu_buf_, mc,
+                    d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
+                    false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr,
+                    d_act_row_inv_, &gu_needs_rs, /*is_mlp=*/true,
+                    pre_ffn_fp8, pre_ffn_s
+                );
+                uint8_t* mlp_mid_fp8 = sm89_fuse_mlp_fp8 ? reinterpret_cast<uint8_t*>(d_mlp_mid_bf16_) : nullptr;
+                float*   mlp_mid_s   = sm89_fuse_mlp_fp8 ? d_act_row_inv2_ : nullptr;
+                muse_swiglu_quant_sm120(
+                    d_mlp_gu_buf_, d_act_row_inv_, gu_needs_rs,
+                    sm89_fuse_mlp_fp8 ? nullptr : d_mlp_mid_bf16_,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    mc, MUSE_INTERMEDIATE, s,
+                    mlp_mid_fp8, mlp_mid_s
+                );
                 int dn_sk = 0;
+                bool dn_needs_rs = false;
                 nvfp4_w4a16_linear_sm120(
                     d_mlp_mid_bf16_, lw.mlp_down, d_down_buf_, mc,
                     d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
-                    false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &dn_sk
+                    false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &dn_sk,
+                    d_act_row_inv2_, &dn_needs_rs, /*is_mlp=*/true,
+                    mlp_mid_fp8, mlp_mid_s
                 );
                 muse_post_ffn_res_next_ln_sm120(
-                    res_tile, d_down_buf_, nullptr, false, lw.post_ffn_ln_w, next_ln_w, next_plus_one, nxt_tile,
+                    res_tile, d_down_buf_, d_act_row_inv2_, dn_needs_rs,
+                    lw.post_ffn_ln_w, next_ln_w, next_plus_one,
+                    sm89_fuse_next_fp8 ? nullptr : nxt_tile,
                     mc, MUSE_HIDDEN, s,
-                    dn_sk > 1 ? sk_ws : nullptr, dn_sk, lw.mlp_down.h_weight_scale2
+                    dn_sk > 1 ? sk_ws : nullptr, dn_sk, lw.mlp_down.h_weight_scale2,
+                    sm89_fuse_next_fp8 ? reinterpret_cast<uint8_t*>(nxt_tile) : nullptr,
+                    sm89_fuse_next_fp8 ? d_attn_o_row_inv_ : nullptr
                 );
+                if (sm89_fuse_next_fp8) *out_next_norm_is_fp8 = true;
             } else {
                 const bool need_swiz = (mc > 32);
                 muse_post_attn_res_pre_ffn_sm120(
@@ -1906,16 +1981,22 @@ private:
         const int commit_cnt = std::min(T, MUSE_SWA_WINDOW);
         const int commit_src = T - commit_cnt;
         const int commit_pos = past_len + commit_src;
+        bool next_norm_is_fp8 = false;
 
         for (int l = 0; l < MUSE_NUM_LAYERS; ++l) {
             const auto& lw = weights_.layers[l];
-            nvfp4_w4a16_linear_sm120(d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, T, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
+            nvfp4_w4a16_linear_sm120(
+                d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, T, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr, nullptr, nullptr, false,
+                next_norm_is_fp8 ? reinterpret_cast<const uint8_t*>(d_norm_buf_) : nullptr,
+                next_norm_is_fp8 ? d_attn_o_row_inv_ : nullptr
+            );
 
             const int gidx = lw.global_idx;
             const int sidx = lw.swa_idx;
             muse_qk_norm_rope_kv_store_sm120(
                 d_qkvg_buf_, d_q_buf_, d_positions_, nullptr, d_req_slots_, d_swa_slots_,
-                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, rope_table_len_,
                 lw.is_global, kv_dtype_, /*direct_swa_ring=*/false,
                 lw.is_global ? global_pool_.k_fp4[gidx]  : nullptr,
                 lw.is_global ? global_pool_.k_sf[gidx]   : nullptr,
@@ -1957,16 +2038,21 @@ private:
             }
 
             int attn_o_sk = 0;
+            bool attn_o_needs_rs = false;
             nvfp4_w4a16_linear_sm120(
                 d_attn_out_buf_, lw.attn_o, d_qkvg_buf_, T,
                 d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
-                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk,
+                d_attn_o_row_inv_, &attn_o_needs_rs, /*is_mlp=*/false
             );
 
             const __nv_bfloat16* next_ln_w = (l + 1 < MUSE_NUM_LAYERS) ? weights_.layers[l + 1].in_ln_w : weights_.final_norm_w;
+            next_norm_is_fp8 = false;
             run_mlp_block(
                 ctx, lw, d_h_buf_, d_qkvg_buf_, d_norm_buf_, next_ln_w, (l + 1 < MUSE_NUM_LAYERS),
-                T, use_w4a16_mlp, use_static_is, s, attn_o_sk
+                T, use_w4a16_mlp, use_static_is, s, attn_o_sk,
+                d_attn_o_row_inv_, attn_o_needs_rs,
+                (l + 1 < MUSE_NUM_LAYERS) ? &next_norm_is_fp8 : nullptr
             );
 
             if (update_draft_kv && draft_w_.loaded) {
@@ -2038,16 +2124,22 @@ private:
         const bool use_w4a16_mlp = (mlp_act_quant_ == MAGNON_MLP_ACT_BF16);
         const bool use_static_is = (mlp_act_quant_ == MAGNON_MLP_ACT_STATIC);
         const size_t swa_elem_bytes = swa_pool_.is_fp8 ? 1ULL : 2ULL;
+        bool next_norm_is_fp8 = false;
 
         for (int l = 0; l < MUSE_NUM_LAYERS; ++l) {
             const auto& lw = weights_.layers[l];
-            nvfp4_w4a16_linear_sm120(d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, total_T, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s);
+            nvfp4_w4a16_linear_sm120(
+                d_norm_buf_, lw.attn_qkvg, d_qkvg_buf_, total_T, d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, nullptr, nullptr, nullptr, false,
+                next_norm_is_fp8 ? reinterpret_cast<const uint8_t*>(d_norm_buf_) : nullptr,
+                next_norm_is_fp8 ? d_attn_o_row_inv_ : nullptr
+            );
 
             const int gidx = lw.global_idx;
             const int sidx = lw.swa_idx;
             muse_qk_norm_rope_kv_store_sm120(
                 d_qkvg_buf_, d_q_buf_, d_positions_, d_req_ids_, d_req_slots_, d_swa_slots_,
-                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, MUSE_ROPE_TABLE_LEN,
+                d_kv_page_table_, max_pages_per_req_, d_rope_cos_, d_rope_sin_, rope_table_len_,
                 lw.is_global, kv_dtype_, /*direct_swa_ring=*/false,
                 lw.is_global ? global_pool_.k_fp4[gidx]  : nullptr,
                 lw.is_global ? global_pool_.k_sf[gidx]   : nullptr,
@@ -2105,16 +2197,21 @@ private:
             }
 
             int attn_o_sk = 0;
+            bool attn_o_needs_rs = false;
             nvfp4_w4a16_linear_sm120(
                 d_attn_out_buf_, lw.attn_o, d_qkvg_buf_, total_T,
                 d_dequant_ws_, dequant_ws_bytes_, ctx.streams, s,
-                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk
+                false, MUSE_LM_OUT_MULT, MUSE_LM_SOFTCAP, &attn_o_sk,
+                d_attn_o_row_inv_, &attn_o_needs_rs, /*is_mlp=*/false
             );
 
             const __nv_bfloat16* next_ln_w = (l + 1 < MUSE_NUM_LAYERS) ? weights_.layers[l + 1].in_ln_w : weights_.final_norm_w;
+            next_norm_is_fp8 = false;
             run_mlp_block(
                 ctx, lw, d_h_buf_, d_qkvg_buf_, d_norm_buf_, next_ln_w, (l + 1 < MUSE_NUM_LAYERS),
-                total_T, use_w4a16_mlp, use_static_is, s, attn_o_sk
+                total_T, use_w4a16_mlp, use_static_is, s, attn_o_sk,
+                d_attn_o_row_inv_, attn_o_needs_rs,
+                (l + 1 < MUSE_NUM_LAYERS) ? &next_norm_is_fp8 : nullptr
             );
 
             if (draft_w_.loaded) {
@@ -2201,11 +2298,35 @@ private:
             ws_total_bytes_ += bytes;
         };
 
-        mlp_tile_m_ = MUSE_MLP_TILE_M_MAX;
+        mlp_tile_m_ = (total_vram_bytes_ < (36ULL << 30)) ? 2048 : MUSE_MLP_TILE_M_MAX;
         if (const char* env = std::getenv("MAGNON_MLP_TILE_M")) {
             int v = std::atoi(env);
             if (v >= 256 && v <= MUSE_MLP_TILE_M_MAX) mlp_tile_m_ = (v / 128) * 128;
         }
+        max_df_batch_ = MUSE_MAX_DF_BATCH;
+        if (const char* env = std::getenv("MAGNON_MUSE_MAX_DF_BATCH")) {
+            int v = std::atoi(env);
+            if (v >= 1 && v <= MUSE_MAX_DF_BATCH) max_df_batch_ = v;
+        }
+        sm89_pf8_mode_ = []() {
+            const char* e = std::getenv("MAGNON_MUSE_PREFILL_FP8");
+            return (e && *e) ? std::atoi(e) : 2;
+        }();
+        sm89_w4a8_en_ = []() {
+            const char* e = std::getenv("MAGNON_MUSE_W4A8_MIDM");
+            return !(e && e[0] == '0');
+        }();
+        sm89_w4a8_min_m_ = []() {
+            const char* e = std::getenv("MAGNON_MUSE_W4A8_MIN_M");
+            if (e && *e) { int v = std::atoi(e); if (v >= 5) return v; }
+            return 33;
+        }();
+        sm89_max_fused_m_ = [&]() {
+            const char* e = std::getenv("MAGNON_W4A16_MAX_M");
+            if (e && *e) { int v = std::atoi(e); if (v >= 0) return v; }
+            return is_sm120_ ? 256 : 512;
+        }();
+
         const size_t T_pad = static_cast<size_t>(max_chunk_tokens_ + 128);
         const size_t MT_pad = static_cast<size_t>(mlp_tile_m_ + 128);
         const size_t max_df_bw = static_cast<size_t>(MUSE_MAX_DF_BATCH * MUSE_DF_BLOCK_SIZE);
@@ -2220,11 +2341,14 @@ private:
         alloc_d(reinterpret_cast<void**>(&d_pre_ffn_bf16_),  MT_pad * MUSE_HIDDEN * 2);
         alloc_d(reinterpret_cast<void**>(&d_mlp_mid_bf16_),  MT_pad * MUSE_INTERMEDIATE * 2);
 
-        alloc_d(reinterpret_cast<void**>(&d_act_qdata_),     MT_pad * (MUSE_INTERMEDIATE / 2));
-        alloc_d(reinterpret_cast<void**>(&d_act_sf_lin_),    MT_pad * (MUSE_INTERMEDIATE / 16));
-        alloc_d(reinterpret_cast<void**>(&d_act_sf_swiz_),   nvfp4_swizzled_sf_bytes(mlp_tile_m_, MUSE_INTERMEDIATE));
-        alloc_d(reinterpret_cast<void**>(&d_act_row_inv_),   MT_pad * sizeof(float));
-        alloc_d(reinterpret_cast<void**>(&d_act_row_inv2_),  MT_pad * sizeof(float));
+        if (is_sm120_) {
+            alloc_d(reinterpret_cast<void**>(&d_act_qdata_),    MT_pad * (MUSE_INTERMEDIATE / 2));
+            alloc_d(reinterpret_cast<void**>(&d_act_sf_lin_),   MT_pad * (MUSE_INTERMEDIATE / 16));
+            alloc_d(reinterpret_cast<void**>(&d_act_sf_swiz_),  nvfp4_swizzled_sf_bytes(mlp_tile_m_, MUSE_INTERMEDIATE));
+        }
+        alloc_d(reinterpret_cast<void**>(&d_act_row_inv_),    MT_pad * sizeof(float));
+        alloc_d(reinterpret_cast<void**>(&d_act_row_inv2_),   MT_pad * sizeof(float));
+        alloc_d(reinterpret_cast<void**>(&d_attn_o_row_inv_), T_pad * sizeof(float));
 
         dequant_ws_bytes_ = 128ULL * 1024 * 1024;
         alloc_d(reinterpret_cast<void**>(&d_dequant_ws_),    dequant_ws_bytes_);
@@ -2349,12 +2473,24 @@ private:
     MuseL2HiCache         hicache_{};
     MuseAttnSplitKScratch splitk_scratch_{};
 
+    int  sm_major_          = 12;
+    int  sm_minor_          = 0;
+    bool is_sm120_          = true;
+    int  num_sms_           = 188;
+    size_t total_vram_bytes_= 0;
+    int  rope_table_len_    = MUSE_ROPE_TABLE_LEN_SM120;
+
     int  kv_dtype_          = MAGNON_KV_FP4_BLOCK16;
     int  mlp_act_quant_     = MAGNON_MLP_ACT_DYNAMIC;
     int  max_reqs_          = 32;
     int  total_req_slots_   = 34;
     int  max_chunk_tokens_  = 4096;
     int  mlp_tile_m_        = MUSE_MLP_TILE_M_MAX;
+    int  max_df_batch_      = MUSE_MAX_DF_BATCH;
+    int  sm89_pf8_mode_     = 2;
+    bool sm89_w4a8_en_      = true;
+    int  sm89_w4a8_min_m_   = 33;
+    int  sm89_max_fused_m_  = 128;
     int  max_pages_per_req_ = 65544;
     bool enable_cuda_graph_ = true;
 
@@ -2383,8 +2519,9 @@ private:
     uint8_t* d_act_qdata_    = nullptr;
     uint8_t* d_act_sf_lin_   = nullptr;
     uint8_t* d_act_sf_swiz_  = nullptr;
-    float*   d_act_row_inv_  = nullptr;
-    float*   d_act_row_inv2_ = nullptr;
+    float*   d_act_row_inv_    = nullptr;
+    float*   d_act_row_inv2_   = nullptr;
+    float*   d_attn_o_row_inv_ = nullptr;
 
     void*    d_swa_k_chunk_  = nullptr;
     void*    d_swa_v_chunk_  = nullptr;
@@ -2453,4 +2590,3 @@ std::unique_ptr<IModelRuntime> create_muse_glimmer_runtime() {
 }
 
 } // namespace magnon::runtime
-#endif // MAGNON_HAS_SM120

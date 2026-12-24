@@ -1194,8 +1194,338 @@ struct VisMxfp8LtCache {
     }
 };
 
-static VisBf16LtCache  g_vis_bf16_lt_cache;
-static VisMxfp8LtCache g_vis_mxfp8_lt_cache;
+// SM89 Per-Row BF16 -> FP8-E4M3 quantization + Per-Row MXFP8 -> FP8-E4M3 re-quantization
+// Enables 660 TF Unlocked FP8-TC (desc_full FP32-acc) for 50L ViT on RTX 4090!
+__global__ void __launch_bounds__(256) vis_quant_bf16_to_fp8_pc_sm89_k(
+    const uint4* __restrict__ X_u4,   // [M, K/8]
+    uint2*       __restrict__ X_q_u2, // [M_pad, K/8]
+    float*       __restrict__ X_s,    // [M_pad]
+    int M, int M_pad, int K
+) {
+    const int m = blockIdx.x;
+    if (m >= M_pad) return;
+    const int vec8 = K >> 3;
+    uint2* dst = X_q_u2 + static_cast<int64_t>(m) * vec8;
+    if (m >= M) {
+        if (threadIdx.x == 0) X_s[m] = 0.0f;
+        uint2 z = make_uint2(0u, 0u);
+        for (int i = threadIdx.x; i < vec8; i += 256) dst[i] = z;
+        return;
+    }
+    const uint4* src = X_u4 + static_cast<int64_t>(m) * vec8;
+    __shared__ __align__(16) uint4 s_x[1024]; // 16 KB (covers K <= 8192; K=1536 -> 3 KB!)
+    const bool use_smem = (vec8 <= 1024);
+
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < vec8; i += 256) {
+        uint4 v = src[i];
+        if (use_smem) s_x[i] = v;
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sw[8];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sw[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float mx = (lane < 8) ? sw[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if (lane == 0) {
+            float sc = fmaxf(mx, 1e-10f) * (1.0f / 448.0f);
+            X_s[m] = sc;
+            sw[0]  = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+    const float inv = sw[0];
+    const uint4* xsrc = use_smem ? s_x : src;
+    for (int i = threadIdx.x; i < vec8; i += 256) {
+        uint4 v = xsrc[i];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+        float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+        uint16_t a = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, __NV_E4M3));
+        uint16_t b = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, __NV_E4M3));
+        uint16_t c = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv, f2.y * inv), __NV_SATFINITE, __NV_E4M3));
+        uint16_t d = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv, f3.y * inv), __NV_SATFINITE, __NV_E4M3));
+        dst[i] = make_uint2(uint32_t(a) | (uint32_t(b) << 16), uint32_t(c) | (uint32_t(d) << 16));
+    }
+}
+
+__global__ void __launch_bounds__(256) vis_mxfp8_to_fp8_pc_sm89_k(
+    const uint4*   __restrict__ W_q_u4, // [N, K/16] (2 uint4 = 32 FP8 = 1 block)
+    const uint8_t* __restrict__ W_sf,   // [N, K/32] UE8M0
+    uint4*         __restrict__ out_u4, // [N, K/16] per-channel FP8
+    float*         __restrict__ W_s,    // [N] per-channel FP32 scale
+    int N, int K
+) {
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int nblks = K >> 5; // K / 32 (48 for 1536, 280 for 8960)
+    const uint8_t* s_row = W_sf + static_cast<int64_t>(n) * nblks;
+
+    uint32_t max_e = 0u;
+    for (int b = threadIdx.x; b < nblks; b += 256) {
+        uint32_t e = static_cast<uint32_t>(s_row[b]);
+        if (e > max_e) max_e = e;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) max_e = max(max_e, __shfl_xor_sync(0xffffffffu, max_e, off));
+    __shared__ uint32_t sw[8];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sw[wid] = max_e;
+    __syncthreads();
+    if (wid == 0) {
+        uint32_t mx = (lane < 8) ? sw[lane] : 0u;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if (lane == 0) {
+            sw[0] = mx;
+            W_s[n] = decode_ue8m0(static_cast<uint8_t>(mx));
+        }
+    }
+    __syncthreads();
+    const int emax = static_cast<int>(sw[0]);
+    const float inv_max = (emax > 0) ? __uint_as_float((254u - static_cast<uint32_t>(emax)) << 23) : 0.0f;
+
+    const uint4* q_row = W_q_u4 + static_cast<int64_t>(n) * (nblks * 2);
+    uint4*       o_row = out_u4 + static_cast<int64_t>(n) * (nblks * 2);
+    for (int b = threadIdx.x; b < nblks; b += 256) {
+        const uint8_t eb = s_row[b];
+        if (static_cast<int>(eb) == emax) {
+            // Exact power-of-2 match -> zero re-quantization loss, direct copy!
+            o_row[b * 2]     = q_row[b * 2];
+            o_row[b * 2 + 1] = q_row[b * 2 + 1];
+        } else {
+            const float rel = decode_ue8m0(eb) * inv_max;
+            uint4 q0 = q_row[b * 2], q1 = q_row[b * 2 + 1];
+            const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&q0);
+            const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&q1);
+            uint4 r0, r1;
+            uint16_t* d0 = reinterpret_cast<uint16_t*>(&r0);
+            uint16_t* d1 = reinterpret_cast<uint16_t*>(&r1);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float2 f0 = vis_unpack_fp8x2(p0[i]);
+                float2 f1 = vis_unpack_fp8x2(p1[i]);
+                d0[i] = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f0.x * rel, f0.y * rel), __NV_SATFINITE, __NV_E4M3));
+                d1[i] = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f1.x * rel, f1.y * rel), __NV_SATFINITE, __NV_E4M3));
+            }
+            o_row[b * 2]     = r0;
+            o_row[b * 2 + 1] = r1;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) vis_scale_bias_res_u4_k(
+    uint4*       __restrict__ y_u4,
+    const float* __restrict__ x_s,
+    const float* __restrict__ w_s,
+    const uint4* __restrict__ bias_u4,
+    uint4*       __restrict__ res_u4,
+    int M, int n_u4
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const float xs = __ldg(x_s + m);
+    uint4* yr = y_u4 + static_cast<int64_t>(m) * n_u4;
+    uint4* rr = res_u4 ? (res_u4 + static_cast<int64_t>(m) * n_u4) : nullptr;
+    for (int i = threadIdx.x; i < n_u4; i += 256) {
+        uint4 yv = yr[i];
+        const __nv_bfloat162* py = reinterpret_cast<const __nv_bfloat162*>(&yv);
+        const float4 w0 = __ldg(reinterpret_cast<const float4*>(w_s + i * 8));
+        const float4 w1 = __ldg(reinterpret_cast<const float4*>(w_s + i * 8 + 4));
+        float2 f0 = __bfloat1622float2(py[0]), f1 = __bfloat1622float2(py[1]);
+        float2 f2 = __bfloat1622float2(py[2]), f3 = __bfloat1622float2(py[3]);
+        f0.x *= xs * w0.x; f0.y *= xs * w0.y;
+        f1.x *= xs * w0.z; f1.y *= xs * w0.w;
+        f2.x *= xs * w1.x; f2.y *= xs * w1.y;
+        f3.x *= xs * w1.z; f3.y *= xs * w1.w;
+        if (bias_u4) {
+            uint4 bv = bias_u4[i];
+            const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+            float2 b0 = __bfloat1622float2(pb[0]), b1 = __bfloat1622float2(pb[1]);
+            float2 b2 = __bfloat1622float2(pb[2]), b3 = __bfloat1622float2(pb[3]);
+            f0.x += b0.x; f0.y += b0.y; f1.x += b1.x; f1.y += b1.y;
+            f2.x += b2.x; f2.y += b2.y; f3.x += b3.x; f3.y += b3.y;
+        }
+        if (rr) {
+            uint4 rv = rr[i];
+            const __nv_bfloat162* pr = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            float2 r0 = __bfloat1622float2(pr[0]), r1 = __bfloat1622float2(pr[1]);
+            float2 r2 = __bfloat1622float2(pr[2]), r3 = __bfloat1622float2(pr[3]);
+            uint4 out;
+            __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+            po[0] = __floats2bfloat162_rn(r0.x + __bfloat162float(__float2bfloat16(f0.x)), r0.y + __bfloat162float(__float2bfloat16(f0.y)));
+            po[1] = __floats2bfloat162_rn(r1.x + __bfloat162float(__float2bfloat16(f1.x)), r1.y + __bfloat162float(__float2bfloat16(f1.y)));
+            po[2] = __floats2bfloat162_rn(r2.x + __bfloat162float(__float2bfloat16(f2.x)), r2.y + __bfloat162float(__float2bfloat16(f2.y)));
+            po[3] = __floats2bfloat162_rn(r3.x + __bfloat162float(__float2bfloat16(f3.x)), r3.y + __bfloat162float(__float2bfloat16(f3.y)));
+            rr[i] = out;
+        } else {
+            uint4 out;
+            __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&out);
+            po[0] = __floats2bfloat162_rn(f0.x, f0.y);
+            po[1] = __floats2bfloat162_rn(f1.x, f1.y);
+            po[2] = __floats2bfloat162_rn(f2.x, f2.y);
+            po[3] = __floats2bfloat162_rn(f3.x, f3.y);
+            yr[i] = out;
+        }
+    }
+}
+
+// Tiny FP8 tail GEMV for M_tail in [1..15] rows (e.g. 1x1024x1024 has M=5329 -> M_main=5328, M_tail=1!)
+// Multiplies already-quantized X_q[M_main..M-1] x W_q -> raw unscaled Y_bf16[M_main..M-1],
+// so vis_scale_bias_res_u4_k applies exact per-row X_s and per-channel W_s uniformly across all M rows!
+__global__ void __launch_bounds__(128) vis_fp8_tail_gemm_sm89_k(
+    const uint4*   __restrict__ x_q_u4, // [M_tail, K/16]
+    const uint4*   __restrict__ w_q_u4, // [N, K/16]
+    __nv_bfloat16* __restrict__ y_out,  // [M_tail, N]
+    int M_tail, int N, int K
+) {
+    const int wid  = threadIdx.x >> 5; // 0..3 -> 4 N-rows/CTA
+    const int lane = threadIdx.x & 31;
+    const int n    = blockIdx.x * 4 + wid;
+    if (n >= N) return;
+    const int k_u4 = K >> 4;
+    const uint4* w_row = w_q_u4 + static_cast<int64_t>(n) * k_u4;
+    for (int m = 0; m < M_tail; ++m) {
+        const uint4* x_row = x_q_u4 + static_cast<int64_t>(m) * k_u4;
+        float acc = 0.0f;
+        for (int i = lane; i < k_u4; i += 32) {
+            uint4 xv = __ldg(x_row + i);
+            uint4 wv = w_row[i];
+            const uint16_t* px = reinterpret_cast<const uint16_t*>(&xv);
+            const uint16_t* pw = reinterpret_cast<const uint16_t*>(&wv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 fx = vis_unpack_fp8x2(px[j]);
+                float2 fw = vis_unpack_fp8x2(pw[j]);
+                acc += fx.x * fw.x + fx.y * fw.y;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        if (lane == 0) y_out[static_cast<int64_t>(m) * N + n] = __float2bfloat16(acc);
+    }
+}
+
+struct VisSm89Fp8LtCache {
+    cublasLtMatmulDesc_t desc = nullptr;
+    std::unordered_map<VisLtKey, VisLtPlan, VisLtHash> map;
+    std::mutex mu;
+
+    void ensure_desc() {
+        if (!desc) {
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            int8_t fa0 = 0; // Full FP32 accumulation (660 TF on unlocked RTX 4090!)
+            cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa0, sizeof(fa0));
+        }
+    }
+
+    const VisLtPlan& get(
+        cublasLtHandle_t handle, void* ws, size_t ws_bytes,
+        int64_t M, int64_t N, int64_t K,
+        const void* sample_a, const void* sample_b, void* sample_c,
+        cudaStream_t stream
+    ) {
+        VisLtKey key{M, N, K};
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ensure_desc();
+            auto it = map.find(key);
+            if (it != map.end()) return it->second;
+        }
+        VisLtPlan plan{};
+        cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_8F_E4M3, K, N, K);
+        cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_8F_E4M3, K, M, K);
+        cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_16BF,    N, M, N);
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        cublasLtMatmulHeuristicResult_t heur[8];
+        int ret = 0;
+        cublasLtMatmulAlgoGetHeuristic(handle, desc, plan.layA, plan.layB, plan.layC, plan.layC, pref, 8, heur, &ret);
+        cublasLtMatmulPreferenceDestroy(pref);
+
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap_st);
+        const bool can_tune = (cap_st == cudaStreamCaptureStatusNone) && sample_a && sample_b && sample_c && (ret > 1);
+        if (can_tune) {
+            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            float best_ms = 1e30f;
+            const float alpha = 1.0f, beta = 0.0f;
+            for (int h = 0; h < ret; ++h) {
+                if (heur[h].state != CUBLAS_STATUS_SUCCESS) continue;
+                cublasStatus_t st = cublasLtMatmul(
+                    handle, desc, &alpha, sample_a, plan.layA, sample_b, plan.layB, &beta,
+                    sample_c, plan.layC, sample_c, plan.layC, &heur[h].algo, ws, ws_bytes, stream
+                );
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                cudaEventRecord(ev0, stream);
+                for (int r = 0; r < 3; ++r) {
+                    cublasLtMatmul(
+                        handle, desc, &alpha, sample_a, plan.layA, sample_b, plan.layB, &beta,
+                        sample_c, plan.layC, sample_c, plan.layC, &heur[h].algo, ws, ws_bytes, stream
+                    );
+                }
+                cudaEventRecord(ev1, stream);
+                cudaEventSynchronize(ev1);
+                float ms = 1e30f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                if (ms < best_ms) {
+                    best_ms = ms;
+                    plan.algo = heur[h].algo;
+                    plan.has_algo = true;
+                }
+            }
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+        }
+        if (!plan.has_algo) {
+            for (int h = 0; h < ret; ++h) {
+                if (heur[h].state == CUBLAS_STATUS_SUCCESS) {
+                    plan.algo = heur[h].algo;
+                    plan.has_algo = true;
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        auto [it, ins] = map.emplace(key, plan);
+        if (!ins) {
+            cublasLtMatrixLayoutDestroy(plan.layA);
+            cublasLtMatrixLayoutDestroy(plan.layB);
+            cublasLtMatrixLayoutDestroy(plan.layC);
+        }
+        return it->second;
+    }
+
+    ~VisSm89Fp8LtCache() {
+        for (auto& kv : map) {
+            if (kv.second.layA) cublasLtMatrixLayoutDestroy(kv.second.layA);
+            if (kv.second.layB) cublasLtMatrixLayoutDestroy(kv.second.layB);
+            if (kv.second.layC) cublasLtMatrixLayoutDestroy(kv.second.layC);
+        }
+        if (desc) cublasLtMatmulDescDestroy(desc);
+    }
+};
+
+static VisBf16LtCache    g_vis_bf16_lt_cache;
+static VisMxfp8LtCache   g_vis_mxfp8_lt_cache;
+static VisSm89Fp8LtCache g_vis_sm89_fp8_lt_cache;
 
 static cublasLtMatmulDesc_t get_tls_vis_mxfp8_desc() {
     thread_local struct Holder {
@@ -1316,6 +1646,65 @@ void mxfp8_linear_bias_sm120(
                     stream
                 );
                 if (st == CUBLAS_STATUS_SUCCESS) done_gemm = true;
+            }
+        }
+    }
+
+    // SM89 Fast Path: Per-Channel FP8-TC (660 TF FP32-acc on unlocked RTX 4090!)
+    // Handles ANY M >= 64 via M_main = M & ~15 (FP8-TC) + M_tail = 0..15 (vis_fp8_tail_gemm_sm89_k)!
+    if (!done_gemm && no_mx == 0 && w.sf_swizzled == nullptr && M >= 64 && (N & 15) == 0 && (K & 31) == 0) {
+        const int M_main = M & ~15;
+        const int M_tail = M - M_main;
+        const size_t x_q_b  = static_cast<size_t>(vis_round_up(static_cast<int64_t>(M) * K, 256));
+        const size_t x_s_b  = static_cast<size_t>(vis_round_up(static_cast<int64_t>(M) * sizeof(float), 256));
+        const size_t w_q_b  = static_cast<size_t>(vis_round_up(N * K, 256));
+        const size_t w_s_b  = static_cast<size_t>(vis_round_up(N * sizeof(float), 256));
+        if (M_main >= 64 && x_q_b + x_s_b + w_q_b + w_s_b <= 120ULL * 1024 * 1024) {
+            uint8_t* base = reinterpret_cast<uint8_t*>(dequant_ws_bf16);
+            uint8_t* x_q  = base;
+            float*   x_s  = reinterpret_cast<float*>(x_q + x_q_b);
+            uint8_t* w_q  = reinterpret_cast<uint8_t*>(x_s) + x_s_b;
+            float*   w_s  = reinterpret_cast<float*>(w_q + w_q_b);
+
+            if (!x_already_quantized) {
+                vis_quant_bf16_to_fp8_pc_sm89_k<<<M, 256, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(x_bf16), reinterpret_cast<uint2*>(x_q),
+                    x_s, M, M, static_cast<int>(K)
+                );
+            }
+            vis_mxfp8_to_fp8_pc_sm89_k<<<static_cast<int>(N), 256, 0, stream>>>(
+                reinterpret_cast<const uint4*>(w.qdata), w.scale_inv_e8m0,
+                reinterpret_cast<uint4*>(w_q), w_s, static_cast<int>(N), static_cast<int>(K)
+            );
+            const VisLtPlan& plan = g_vis_sm89_fp8_lt_cache.get(
+                streams.cublaslt, streams.cublaslt_workspace, streams.cublaslt_ws_bytes,
+                M_main, N, K, w_q, x_q, y_bf16, stream
+            );
+            if (plan.has_algo) {
+                const float alpha = 1.0f, beta = 0.0f;
+                cublasStatus_t st = cublasLtMatmul(
+                    streams.cublaslt, g_vis_sm89_fp8_lt_cache.desc,
+                    &alpha, w_q, plan.layA, x_q, plan.layB, &beta,
+                    y_bf16, plan.layC, y_bf16, plan.layC,
+                    &plan.algo, streams.cublaslt_workspace, streams.cublaslt_ws_bytes, stream
+                );
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    if (M_tail > 0) {
+                        vis_fp8_tail_gemm_sm89_k<<<static_cast<int>((N + 3) / 4), 128, 0, stream>>>(
+                            reinterpret_cast<const uint4*>(x_q + static_cast<int64_t>(M_main) * K),
+                            reinterpret_cast<const uint4*>(w_q),
+                            y_bf16 + static_cast<int64_t>(M_main) * N,
+                            M_tail, static_cast<int>(N), static_cast<int>(K)
+                        );
+                    }
+                    vis_scale_bias_res_u4_k<<<M, 256, 0, stream>>>(
+                        reinterpret_cast<uint4*>(y_bf16), x_s, w_s,
+                        reinterpret_cast<const uint4*>(w.bias_bf16),
+                        reinterpret_cast<uint4*>(residual_in_out),
+                        M, static_cast<int>(N >> 3)
+                    );
+                    return;
+                }
             }
         }
     }
