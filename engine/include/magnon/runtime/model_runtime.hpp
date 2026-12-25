@@ -118,6 +118,7 @@ public:
 // Model factory entrypoints
 std::unique_ptr<IModelRuntime> create_qwen4_runtime();
 std::unique_ptr<IModelRuntime> create_muse_glimmer_runtime();
+std::unique_ptr<IModelRuntime> create_hy4_flash_runtime();
 
 inline MagnonModelArch detect_model_arch(
     int32_t requested_arch,
@@ -125,7 +126,12 @@ inline MagnonModelArch detect_model_arch(
 ) {
     if (requested_arch == MAGNON_ARCH_QWEN4_35B_NVFP4) return MAGNON_ARCH_QWEN4_35B_NVFP4;
     if (requested_arch == MAGNON_ARCH_MUSE_GLIMMER_30B) return MAGNON_ARCH_MUSE_GLIMMER_30B;
+    if (requested_arch == MAGNON_ARCH_HYV4_FLASH) return MAGNON_ARCH_HYV4_FLASH;
     // Auto-detect from canonical registered tensor names
+    if (tensors.find("hc_head.fn") != tensors.end() ||
+        tensors.find("L0.attn.qkv_a.weight") != tensors.end()) {
+        return MAGNON_ARCH_HYV4_FLASH;
+    }
     if (tensors.find("L0.in_ln.weight") != tensors.end() ||
         tensors.find("embed_tokens.weight_scale") != tensors.end()) {
         return MAGNON_ARCH_MUSE_GLIMMER_30B;
@@ -138,6 +144,8 @@ inline std::unique_ptr<IModelRuntime> create_model_runtime(
     const std::unordered_map<std::string, ir::TensorView>& tensors
 ) {
     switch (detect_model_arch(requested_arch, tensors)) {
+        case MAGNON_ARCH_HYV4_FLASH:
+            return create_hy4_flash_runtime();
         case MAGNON_ARCH_MUSE_GLIMMER_30B:
             return create_muse_glimmer_runtime();
         case MAGNON_ARCH_QWEN4_35B_NVFP4:

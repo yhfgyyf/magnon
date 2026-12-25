@@ -5,6 +5,7 @@
 #include "magnon/pack_format.hpp"
 #include "magnon/runtime/model_runtime.hpp"
 #include "magnon/kernels/hicache_sm89.hpp"
+#include "magnon/kernels/muse_sm120.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -304,6 +305,148 @@ MagnonStatus magnon_engine_end_scatter(MagnonEngine* engine) {
     } catch (const std::exception& e) {
         engine->release_scatter_buffers();
         std::fprintf(stderr, "[magnon] end_scatter error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_upload_bf16_as_mxfp8_async(
+    MagnonEngine* engine,
+    uint32_t dst_placement,
+    uint64_t dst_qdata_off,
+    uint64_t dst_scale_off,
+    const void* host_pinned_bf16,
+    int64_t rows,
+    int64_t cols,
+    int32_t stream_idx
+) {
+    if (!engine || !host_pinned_bf16 || rows <= 0 || cols <= 0) return MAGNON_ERR_INVALID_ARG;
+    if ((rows & 127) != 0 || (cols & 127) != 0) {
+        std::fprintf(stderr, "[magnon] upload_bf16_as_mxfp8 requires rows%%128==0 & cols%%128==0, got [%lld, %lld]\n",
+                     (long long)rows, (long long)cols);
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        int sidx = stream_idx & 1;
+        uint64_t bf16_bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * 2ull;
+        if (!engine->scatter_bounce[sidx] || bf16_bytes > engine->scatter_bounce_bytes) {
+            std::fprintf(stderr, "[magnon] upload_bf16_as_mxfp8 bounce too small (%llu > %llu)\n",
+                         (unsigned long long)bf16_bytes, (unsigned long long)engine->scatter_bounce_bytes);
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        uint8_t* dst_q = reinterpret_cast<uint8_t*>(engine->resolve_arena_ptr(dst_placement, dst_qdata_off));
+        uint8_t* dst_s = reinterpret_cast<uint8_t*>(engine->resolve_arena_ptr(dst_placement, dst_scale_off));
+        if (!dst_q || !dst_s) return MAGNON_ERR_INVALID_ARG;
+        cudaStream_t st = engine->ctx.streams.h2d_copy[sidx];
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            engine->scatter_bounce[sidx], host_pinned_bf16, bf16_bytes, cudaMemcpyHostToDevice, st
+        ));
+        sm120::quantize_bf16_to_mxfp8_sm120(
+            reinterpret_cast<const __nv_bfloat16*>(engine->scatter_bounce[sidx]),
+            dst_q,
+            dst_s,
+            rows,
+            cols,
+            st
+        );
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] upload_bf16_as_mxfp8_async error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_engine_swizzle_ue8m0_inplace_async(
+    MagnonEngine* engine,
+    uint32_t dst_placement,
+    uint64_t dst_scale_off,
+    int64_t rows,
+    int64_t cols,
+    int32_t stream_idx
+) {
+    if (!engine || rows <= 0 || cols <= 0) return MAGNON_ERR_INVALID_ARG;
+    if ((rows & 127) != 0 || (cols & 127) != 0) {
+        std::fprintf(stderr, "[magnon] swizzle_ue8m0 requires rows%%128==0 & cols%%128==0, got [%lld, %lld]\n",
+                     (long long)rows, (long long)cols);
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        int sidx = stream_idx & 1;
+        uint64_t s_bytes = static_cast<uint64_t>(rows) * (static_cast<uint64_t>(cols) >> 5);
+        if (!engine->scatter_bounce[sidx] || s_bytes > engine->scatter_bounce_bytes) {
+            std::fprintf(stderr, "[magnon] swizzle_ue8m0 bounce too small (%llu > %llu)\n",
+                         (unsigned long long)s_bytes, (unsigned long long)engine->scatter_bounce_bytes);
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        uint8_t* dst_s = reinterpret_cast<uint8_t*>(engine->resolve_arena_ptr(dst_placement, dst_scale_off));
+        if (!dst_s) return MAGNON_ERR_INVALID_ARG;
+        cudaStream_t st = engine->ctx.streams.h2d_copy[sidx];
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            engine->scatter_bounce[sidx], dst_s, s_bytes, cudaMemcpyDeviceToDevice, st
+        ));
+        sm120::swizzle_ue8m0_linear_to_128x4_sm120(
+            reinterpret_cast<const uint8_t*>(engine->scatter_bounce[sidx]),
+            dst_s,
+            rows,
+            cols,
+            st
+        );
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] swizzle_ue8m0_inplace_async error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus magnon_quantize_bf16_to_mxfp8_linear(
+    int32_t device_id,
+    const void* host_bf16,
+    void* host_out_fp8,
+    void* host_out_ue8m0_lin,
+    int64_t rows,
+    int64_t cols
+) {
+    if (!host_bf16 || !host_out_fp8 || !host_out_ue8m0_lin || rows <= 0 || cols <= 0 || (cols & 31) != 0) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(device_id));
+        // Reuse persistent small GPU buffers across calls during export (max 64 MiB stripe)
+        static uint8_t* d_in   = nullptr;
+        static uint8_t* d_q    = nullptr;
+        static uint8_t* d_sf   = nullptr;
+        static size_t   d_cap  = 0;
+        constexpr size_t STRIPE_MAX = 64ull * 1024ull * 1024ull;
+        const size_t row_bf16 = static_cast<size_t>(cols) * 2ull;
+        const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>(STRIPE_MAX / row_bf16));
+        const size_t need_in = static_cast<size_t>(std::min(rows, max_rows)) * row_bf16;
+        if (need_in > d_cap) {
+            if (d_in) { cudaFree(d_in); cudaFree(d_q); cudaFree(d_sf); }
+            d_cap = std::max(need_in, STRIPE_MAX);
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_in, d_cap));
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_q,  d_cap / 2));
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_sf, d_cap / 64 + 4096));
+        }
+        const uint8_t* src_b = reinterpret_cast<const uint8_t*>(host_bf16);
+        uint8_t* dst_q = reinterpret_cast<uint8_t*>(host_out_fp8);
+        uint8_t* dst_s = reinterpret_cast<uint8_t*>(host_out_ue8m0_lin);
+        int64_t done = 0;
+        while (done < rows) {
+            int64_t r = std::min(rows - done, max_rows);
+            size_t b_in = static_cast<size_t>(r) * static_cast<size_t>(cols) * 2ull;
+            size_t b_q  = static_cast<size_t>(r) * static_cast<size_t>(cols);
+            size_t b_s  = static_cast<size_t>(r) * (static_cast<size_t>(cols) >> 5);
+            MAGNON_CUDA_CHECK(cudaMemcpy(d_in, src_b + static_cast<size_t>(done) * row_bf16, b_in, cudaMemcpyHostToDevice));
+            sm120::quantize_bf16_to_mxfp8_linear_sm120(
+                reinterpret_cast<const __nv_bfloat16*>(d_in), d_q, d_sf, r, cols, nullptr
+            );
+            MAGNON_CUDA_CHECK(cudaMemcpy(dst_q + static_cast<size_t>(done) * static_cast<size_t>(cols), d_q, b_q, cudaMemcpyDeviceToHost));
+            MAGNON_CUDA_CHECK(cudaMemcpy(dst_s + static_cast<size_t>(done) * (static_cast<size_t>(cols) >> 5), d_sf, b_s, cudaMemcpyDeviceToHost));
+            done += r;
+        }
+        MAGNON_CUDA_CHECK(cudaDeviceSynchronize());
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] quantize_bf16_to_mxfp8_linear error: %s\n", e.what());
         return MAGNON_ERR_CUDA;
     }
 }

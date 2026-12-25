@@ -15,6 +15,7 @@ pub enum MagnonDType {
     U8Nvfp4x2 = 4,
     I64 = 5,
     I32 = 6,
+    Ue8m0 = 7,
     Df11Huff = 10,
     Df11Lut12 = 11,
     W4CsG32 = 12,

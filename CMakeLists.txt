@@ -59,6 +59,10 @@ list(APPEND MAGNON_CUDA_SOURCES
 if(MAGNON_BUILD_SM120)
     list(APPEND MAGNON_CUDA_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/backend_sm120.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/hy4_ops_sm120.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/hy4_mla_sm120.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/hy4_moe_sm120.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/kernels/sm120/hy4_vision_sm120.cu"
     )
 endif()
 

@@ -4,12 +4,14 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use magnon_ffi::{EngineHandle, MagnonEngineConfig, MagnonSamplingParams, query_device};
 use magnon_loader::{
-    LoadReport, ModelArch, PackOptions, PleLoadMode, detect_model_arch, load_packed_into_engine,
-    load_safetensors_into_engine, pack_qwen4_dflash2,
+    LoadReport, ModelArch, PackOptions, PleLoadMode, detect_model_arch,
+    export_hy4_mxfp8_safetensors, load_packed_into_engine, load_safetensors_into_engine,
+    pack_qwen4_dflash2,
 };
 use magnon_tokenizer::{
     ChatMessage, ChatTemplateOptions, ModelTokenizer, Qwen4Tokenizer, render_chat_string,
-    render_chat_tokens, render_muse_chat_string, render_muse_chat_tokens,
+    render_chat_tokens, render_hy4_chat_string, render_hy4_chat_tokens, render_muse_chat_string,
+    render_muse_chat_tokens,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ fn resolve_draft_dir(
         let cand = match arch {
             ModelArch::MuseGlimmer => parent.join("Muse-Glimmer-1.5-30B-NVFP4-assistant"),
             ModelArch::Qwen4 => parent.join("Qwen4-35B-A3B-Dflash2-FP8"),
+            ModelArch::Hy4Flash => return None, // DFly2.1 draft is bundled inside model_dir
         };
         if cand.is_dir() {
             return Some(cand);
@@ -54,7 +57,7 @@ fn load_weights(
         "either --model-dir (direct streaming safetensors) or --pack-path (.magnon) must be provided",
     )?;
     let resolved_draft = resolve_draft_dir(mdir, draft_dir, enable_dflash2);
-    if enable_dflash2 && resolved_draft.is_none() {
+    if enable_dflash2 && resolved_draft.is_none() && detect_model_arch(mdir) != ModelArch::Hy4Flash {
         tracing::warn!(
             "DFlash2 enabled but no --draft-dir provided or auto-found next to {}; running without draft weights",
             mdir.display()
@@ -103,6 +106,15 @@ enum Commands {
         include_vision: bool,
         #[arg(long, default_value_t = true)]
         write_ple: bool,
+    },
+    /// Export standalone pre-quantized HuggingFace safetensors checkpoint (e.g. Hy4.1-flash-NVFP4-MXFP8)
+    ExportQuant {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        device_id: i32,
     },
     /// Benchmark model loading directly into GPU + Pinned Host arenas (direct safetensors or .magnon)
     BenchLoad {
@@ -186,7 +198,7 @@ enum Commands {
         #[arg(long)]
         cases: Option<String>,
     },
-    /// Audit 27-layer BF16 Vision Tower + 3D MRoPE against golden_bf16_ref.json vision case
+    /// Audit Vision Tower + 3D MRoPE (Qwen4 golden check, or Hy4.1-flash ViT parity dump + benchmark)
     AuditVision {
         #[arg(long)]
         model_dir: PathBuf,
@@ -195,11 +207,23 @@ enum Commands {
         #[arg(long)]
         pack_path: Option<PathBuf>,
         #[arg(long)]
-        golden: PathBuf,
+        golden: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         device_id: i32,
         #[arg(long, default_value_t = false)]
         dflash2: bool,
+        /// Optional raw BF16 patches input path (.bin) for exact PyTorch parity check
+        #[arg(long)]
+        patches_in: Option<PathBuf>,
+        /// Optional raw BF16 embeddings output path (.bin)
+        #[arg(long)]
+        embeds_out: Option<PathBuf>,
+        /// Grid dimensions T,H,W (e.g. "1,32,32" for 512x512, "1,64,64" for 1024x1024, "1,128,128" for 2048x2048)
+        #[arg(long, default_value = "1,32,32")]
+        grid: String,
+        /// Number of timed Vision encode iterations (for ncu/nsys & latency benchmark)
+        #[arg(long, default_value_t = 1)]
+        iters: usize,
     },
     /// Launch OpenAI-compatible inference server
     Serve {
@@ -214,8 +238,9 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 30099)]
         port: u16,
-        #[arg(long, default_value = "Qwen4-35B-A3B-NVFP4")]
-        served_model_name: String,
+        /// Model name reported by /v1/models (defaults automatically from detected model architecture)
+        #[arg(long)]
+        served_model_name: Option<String>,
         #[arg(long, default_value_t = 0)]
         device_id: i32,
         #[arg(long, default_value_t = 32)]
@@ -297,7 +322,13 @@ async fn main() -> Result<()> {
             let tok = ModelTokenizer::from_model_dir(&model_dir)?;
             info!(
                 "Loaded pure-Rust {} Tokenizer (vocab={}) in {:.1}ms",
-                if tok.is_muse_glimmer() { "MuseGlimmer" } else { "Qwen4" },
+                if tok.is_hy4_flash() {
+                    "Hy4Flash"
+                } else if tok.is_muse_glimmer() {
+                    "MuseGlimmer"
+                } else {
+                    "Qwen4"
+                },
                 tok.vocab_size(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -361,6 +392,11 @@ async fn main() -> Result<()> {
                         let (ids, _) = render_muse_chat_tokens(mt, &msgs, tools_slice, &opts, cur_date)?;
                         (s, ids)
                     }
+                    ModelTokenizer::Hy4Flash(ht) => {
+                        let s = render_hy4_chat_string(&msgs, tools_slice, &opts)?;
+                        let (ids, _) = render_hy4_chat_tokens(ht, &msgs, tools_slice, &opts)?;
+                        (s, ids)
+                    }
                 };
                 if got_str != exp_str || got_ids != exp_ids {
                     eprintln!(
@@ -399,6 +435,22 @@ async fn main() -> Result<()> {
             };
             pack_qwen4_dflash2(&model_dir, draft_dir.as_deref(), &out, &opts)?;
         }
+        Commands::ExportQuant {
+            model_dir,
+            out_dir,
+            device_id,
+        } => {
+            let rep = export_hy4_mxfp8_safetensors(&model_dir, &out_dir, device_id)?;
+            println!(
+                "EXPORT_QUANT OK: {} shards | {} tensors ({} MXFP8) | {:.2} GB | {:.1}s -> {}",
+                rep.num_shards,
+                rep.total_tensors_out,
+                rep.num_mxfp8_quantized,
+                rep.total_bytes_written as f64 / 1e9,
+                rep.elapsed_ms / 1000.0,
+                out_dir.display()
+            );
+        }
         Commands::BenchLoad {
             model_dir,
             draft_dir,
@@ -410,6 +462,7 @@ async fn main() -> Result<()> {
             cfg.device_id = device_id;
             if let Some(ref mdir) = model_dir {
                 cfg.model_arch = match detect_model_arch(mdir) {
+                    ModelArch::Hy4Flash => 3,
                     ModelArch::MuseGlimmer => 2,
                     ModelArch::Qwen4 => 1,
                 };
@@ -463,6 +516,7 @@ async fn main() -> Result<()> {
             cfg.device_id = device_id;
             cfg.max_running_requests = 4;
             cfg.model_arch = match arch {
+                ModelArch::Hy4Flash => 3,
                 ModelArch::MuseGlimmer => 2,
                 ModelArch::Qwen4 => 1,
             };
@@ -507,6 +561,145 @@ async fn main() -> Result<()> {
             );
 
             let data: Value = serde_json::from_str(&std::fs::read_to_string(&golden)?)?;
+            // Direct Hy4.1-flash 3-Reference golden logit + live generation audit!
+            if arch == ModelArch::Hy4Flash && data.get("prompts").is_some() {
+                let prompts = data["prompts"].as_array().context("missing prompts array")?;
+                let vocab = tok.vocab_size();
+                let sampling = MagnonSamplingParams {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: -1,
+                    seed: 0,
+                    return_logprobs: 1,
+                    top_logprobs_num: 16,
+                    ignore_eos: 0,
+                };
+                let mut r1_w4a16_t1 = 0usize;
+                let mut r1_w4a4_t1 = 0usize;
+                let mut r1_w4a4_t5 = 0usize;
+                let gen_steps = if max_steps > 0 { max_steps } else { 24 };
+
+                for item in prompts {
+                    let pname = item["name"].as_str().unwrap_or("?");
+                    let ids: Vec<i32> = item["token_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap() as i32)
+                        .collect();
+                    let r16_ids: Vec<i32> = item["R1_W4A16_top20_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap() as i32)
+                        .collect();
+                    let r16_lg: Vec<f64> = item["R1_W4A16_top20_logits"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect();
+                    let r44_ids: Vec<i32> = item["R1_W4A4_top20_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap() as i32)
+                        .collect();
+                    let r44_lg: Vec<f64> = item["R1_W4A4_top20_logits"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect();
+
+                    let t_ev = std::time::Instant::now();
+                    let logits = engine.eval_last_logits(&ids, vocab)?;
+                    let ev_ms = t_ev.elapsed().as_secs_f64() * 1000.0;
+
+                    // Top-5 of Magnon logits
+                    let mut top5: Vec<(i32, f32)> = logits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| (i as i32, v))
+                        .collect();
+                    top5.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    top5.truncate(5);
+                    let got_t1 = top5[0].0;
+                    if got_t1 == r16_ids[0] { r1_w4a16_t1 += 1; }
+                    if got_t1 == r44_ids[0] { r1_w4a4_t1 += 1; }
+                    if top5.iter().any(|&(id, _)| id == r44_ids[0]) { r1_w4a4_t5 += 1; }
+
+                    let cmp_top20 = |ref_ids: &[i32], ref_lg: &[f64]| -> (f64, f64, f64) {
+                        let mut dot = 0.0f64;
+                        let mut nr = 0.0f64;
+                        let mut nm = 0.0f64;
+                        let mut max_e = 0.0f64;
+                        let mut m_lg = Vec::with_capacity(ref_ids.len());
+                        for (i, &id) in ref_ids.iter().enumerate() {
+                            let mv = logits[id as usize] as f64;
+                            let rv = ref_lg[i];
+                            m_lg.push(mv);
+                            dot += mv * rv;
+                            nr += rv * rv;
+                            nm += mv * mv;
+                            max_e = max_e.max((mv - rv).abs());
+                        }
+                        let cos = dot / (nr.sqrt() * nm.sqrt()).max(1e-12);
+                        // Truncated top-20 KL(P_ref || P_magnon)
+                        let rmax = ref_lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let mmax = m_lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let rsum: f64 = ref_lg.iter().map(|&v| (v - rmax).exp()).sum();
+                        let msum: f64 = m_lg.iter().map(|&v| (v - mmax).exp()).sum();
+                        let mut kl = 0.0f64;
+                        for i in 0..ref_ids.len() {
+                            let pr = ((ref_lg[i] - rmax).exp()) / rsum;
+                            let pm = (((m_lg[i] - mmax).exp()) / msum).max(1e-30);
+                            if pr > 1e-30 {
+                                kl += pr * (pr.ln() - pm.ln());
+                            }
+                        }
+                        (cos, max_e, kl)
+                    };
+                    let (cos16, err16, kl16) = cmp_top20(&r16_ids, &r16_lg);
+                    let (cos44, err44, kl44) = cmp_top20(&r44_ids, &r44_lg);
+
+                    // Live greedy generation via prefill + decode_step!
+                    engine.reset_req_slot(0)?;
+                    let t_pf = std::time::Instant::now();
+                    let res = engine.prefill_single(0, &ids, 0, true, sampling)?;
+                    let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                    let mut gen_toks: Vec<u32> = vec![res.accepted_tokens[0] as u32];
+                    let mut cur_len = ids.len() as i32;
+                    let eos_ids = tok.eos_token_ids();
+                    let t_dec = std::time::Instant::now();
+                    for _ in 1..gen_steps {
+                        let last_u32 = *gen_toks.last().unwrap();
+                        if eos_ids.contains(&last_u32) { break; }
+                        let dres = engine.decode_single(0, cur_len, last_u32 as i32, sampling)?;
+                        cur_len += 1;
+                        gen_toks.push(dres.accepted_tokens[0] as u32);
+                    }
+                    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                    let dec_toks = (gen_toks.len().saturating_sub(1)).max(1);
+                    let dec_tps = dec_toks as f64 / (dec_ms / 1000.0).max(1e-6);
+                    let gen_txt = tok.decode(&gen_toks, false);
+
+                    println!(
+                        "[HY4 AUDIT {pname:15}] eval={ev_ms:.1}ms | got={got_t1}({:?}) vs R16={} R44={} | \
+                         vs_W4A16(cos={cos16:.6} maxE={err16:.3} kl20={kl16:.5}) | \
+                         vs_W4A4(cos={cos44:.6} maxE={err44:.3} kl20={kl44:.5}) | \
+                         pf={pf_ms:.1}ms dec={dec_tps:.1} tok/s | gen={gen_txt:?}",
+                        tok.decode(&[got_t1 as u32], false),
+                        r16_ids[0],
+                        r44_ids[0],
+                    );
+                }
+                println!(
+                    "HY4 GOLDEN AUDIT SUMMARY: top1_vs_R1_W4A16={r1_w4a16_t1}/{} | top1_vs_R1_W4A4={r1_w4a4_t1}/{} | top5_vs_R1_W4A4={r1_w4a4_t5}/{}",
+                    prompts.len(), prompts.len(), prompts.len()
+                );
+                return Ok(());
+            }
             let resolved_key = if let Some(ref rk) = ref_key {
                 rk.as_str()
             } else if data.get("cases").is_some() {
@@ -669,6 +862,7 @@ async fn main() -> Result<()> {
             cfg.device_id = device_id;
             cfg.max_running_requests = 4;
             cfg.model_arch = match arch {
+                ModelArch::Hy4Flash => 3,
                 ModelArch::MuseGlimmer => 2,
                 ModelArch::Qwen4 => 1,
             };
@@ -712,6 +906,90 @@ async fn main() -> Result<()> {
             );
 
             let data: Value = serde_json::from_str(&std::fs::read_to_string(&golden)?)?;
+            if arch == ModelArch::Hy4Flash && data.get("prompts").is_some() {
+                let prompts = data["prompts"].as_array().context("missing prompts array")?;
+                let eos_ids = tok.eos_token_ids();
+                let sampling = MagnonSamplingParams {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: -1,
+                    seed: 0,
+                    return_logprobs: 0,
+                    top_logprobs_num: 0,
+                    ignore_eos: 0,
+                };
+                let target_n = max_tokens.max(128);
+                let mut grand_steps = 0usize;
+                let mut grand_toks = 0usize;
+                let mut grand_dec_s = 0.0f64;
+
+                for item in prompts {
+                    let pname = item["name"].as_str().unwrap_or("?");
+                    let ids: Vec<i32> = item["token_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap() as i32)
+                        .collect();
+
+                    engine.reset_req_slot(0)?;
+                    let t_pf = std::time::Instant::now();
+                    let res0 = engine.prefill_single(0, &ids, 0, true, sampling)?;
+                    let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut gen_ids: Vec<u32> = vec![res0.accepted_tokens[0] as u32];
+                    let mut cur_len = ids.len() as i32;
+                    let mut steps = 0usize;
+                    let mut step_accs: Vec<usize> = Vec::new();
+
+                    let t_dec = std::time::Instant::now();
+                    while gen_ids.len() < target_n {
+                        let last_u32 = *gen_ids.last().unwrap();
+                        if eos_ids.contains(&last_u32) {
+                            break;
+                        }
+                        let dres = engine.decode_single(0, cur_len, last_u32 as i32, sampling)?;
+                        let n_acc = (dres.num_accepted as usize).clamp(1, 8);
+                        steps += 1;
+                        step_accs.push(n_acc);
+                        cur_len += n_acc as i32;
+                        let mut hit_eos = false;
+                        for k in 0..n_acc {
+                            let tid = dres.accepted_tokens[k] as u32;
+                            gen_ids.push(tid);
+                            if eos_ids.contains(&tid) || gen_ids.len() >= target_n {
+                                hit_eos = true;
+                                break;
+                            }
+                        }
+                        if hit_eos {
+                            break;
+                        }
+                    }
+                    let dec_s = t_dec.elapsed().as_secs_f64();
+                    let dec_toks = gen_ids.len().saturating_sub(1);
+                    grand_steps += steps;
+                    grand_toks += dec_toks;
+                    grand_dec_s += dec_s;
+                    let mean_al = if steps > 0 { dec_toks as f64 / steps as f64 } else { 0.0 };
+                    let tps = if dec_s > 0.0 && dec_toks > 0 { dec_toks as f64 / dec_s } else { 0.0 };
+                    let txt = tok.decode(&gen_ids, false);
+                    let preview: String = txt.chars().take(160).collect();
+                    println!(
+                        "[HY4 DFLY2.1 {pname:15}] pf={pf_ms:.1}ms | steps={steps:2} toks={dec_toks:3} AL={mean_al:.2} | \
+                         dec={tps:.1} tok/s ({:.2}ms/step) | accs={:?} | text={preview:?}",
+                        if steps > 0 { (dec_s * 1000.0) / steps as f64 } else { 0.0 },
+                        &step_accs[..step_accs.len().min(12)],
+                    );
+                }
+                let g_al = if grand_steps > 0 { grand_toks as f64 / grand_steps as f64 } else { 0.0 };
+                let g_tps = if grand_dec_s > 0.0 { grand_toks as f64 / grand_dec_s } else { 0.0 };
+                println!(
+                    "HY4 DFLY2.1 SUMMARY: steps={grand_steps} toks={grand_toks} mean_AL={g_al:.2} | aggregate_decode={g_tps:.1} tok/s ({:.2}ms/step)",
+                    if grand_steps > 0 { (grand_dec_s * 1000.0) / grand_steps as f64 } else { 0.0 }
+                );
+                return Ok(());
+            }
             let resolved_key = if let Some(ref rk) = ref_key {
                 rk.as_str()
             } else if data.get("cases").is_some() {
@@ -827,7 +1105,102 @@ async fn main() -> Result<()> {
             golden,
             device_id,
             dflash2,
+            patches_in,
+            embeds_out,
+            grid,
+            iters,
         } => {
+            let arch = detect_model_arch(&model_dir);
+            if arch == ModelArch::Hy4Flash {
+                let mut cfg = MagnonEngineConfig::default();
+                cfg.device_id = device_id;
+                cfg.max_running_requests = 4;
+                cfg.model_arch = magnon_ffi::MagnonModelArch::Hy4Flash as i32;
+                cfg.kv_dtype = 1;
+                cfg.enable_dflash2 = if dflash2 { 1 } else { 0 };
+                cfg.enable_vision = 1;
+
+                let mut engine = EngineHandle::create(&cfg)?;
+                let rep = load_weights(
+                    Some(&model_dir),
+                    draft_dir.as_deref(),
+                    pack_path.as_deref(),
+                    dflash2,
+                    &mut engine,
+                    PleLoadMode::Skip, // Skip 118GB CPU Engram when auditing ViT standalone!
+                )?;
+                info!("Loaded Hy4 Vision Tower in {:.2}s", rep.total_ms / 1000.0);
+
+                let parts: Vec<usize> = grid
+                    .split(',')
+                    .map(|s| s.trim().parse::<usize>().context("invalid --grid (expected T,H,W)"))
+                    .collect::<Result<Vec<_>>>()?;
+                if parts.len() != 3 {
+                    bail!("--grid must be T,H,W (e.g. 1,64,64)");
+                }
+                let (gt, gh, gw) = (parts[0], parts[1], parts[2]);
+                let num_patches = gt * gh * gw;
+                let patches_bf16: Vec<u16> = if let Some(ref ppath) = patches_in {
+                    let raw = std::fs::read(ppath)?;
+                    if raw.len() != num_patches * 768 * 2 {
+                        bail!(
+                            "patches_in byte size {} != expected {} (T={} H={} W={})",
+                            raw.len(),
+                            num_patches * 768 * 2,
+                            gt, gh, gw
+                        );
+                    }
+                    raw.chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect()
+                } else {
+                    // Deterministic synthetic 2D gradient RGB image resized to (gh*16, gw*16)
+                    let h = (gh * 16) as u32;
+                    let w = (gw * 16) as u32;
+                    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                    for y in 0..h {
+                        for x in 0..w {
+                            rgb.push(((x * 255) / w.max(1)) as u8);
+                            rgb.push(((y * 255) / h.max(1)) as u8);
+                            rgb.push((((x + y) * 127) / (w + h).max(1)) as u8);
+                        }
+                    }
+                    let prep = magnon_vision::preprocess_hy4_rgb_raw(w, h, rgb)?;
+                    let mut out = Vec::with_capacity(num_patches * 768);
+                    for _ in 0..gt {
+                        out.extend_from_slice(&prep.patches_bf16);
+                    }
+                    out
+                };
+
+                // Warmup 1 call (builds cuBLASLt plans)
+                let (mut embeds, mut out_n) =
+                    engine.encode_vision(&patches_bf16, num_patches, gt, gh, gw)?;
+                let n_iters = iters.max(1);
+                let t0 = std::time::Instant::now();
+                for _ in 0..n_iters {
+                    let r = engine.encode_vision(&patches_bf16, num_patches, gt, gh, gw)?;
+                    embeds = r.0;
+                    out_n = r.1;
+                }
+                let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (n_iters as f64);
+                println!(
+                    "[HY4 AUDIT VISION] grid=({gt},{gh},{gw}) patches={num_patches} -> out_tokens={out_n} (len={}) | avg={avg_ms:.3} ms ({:.1} img/s, iters={n_iters})",
+                    embeds.len(),
+                    1000.0 / avg_ms.max(1e-6),
+                );
+                if let Some(ref opath) = embeds_out {
+                    let mut bytes = Vec::with_capacity(embeds.len() * 2);
+                    for &u in &embeds {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    std::fs::write(opath, &bytes)?;
+                    println!("Wrote {} BF16 elements ({} bytes) to {}", embeds.len(), bytes.len(), opath.display());
+                }
+                return Ok(());
+            }
+
+            let golden = golden.context("--golden is required for Qwen4 audit-vision")?;
             let tok = Qwen4Tokenizer::from_model_dir(&model_dir)?;
             let mut cfg = MagnonEngineConfig::default();
             cfg.device_id = device_id;
@@ -1003,9 +1376,14 @@ async fn main() -> Result<()> {
             cfg.model_arch = match arch {
                 ModelArch::Qwen4 => magnon_ffi::MagnonModelArch::Qwen435BNvfp4 as i32,
                 ModelArch::MuseGlimmer => magnon_ffi::MagnonModelArch::MuseGlimmer30B as i32,
+                ModelArch::Hy4Flash => magnon_ffi::MagnonModelArch::Hy4Flash as i32,
             };
             cfg.max_running_requests = max_running_requests.clamp(1, 64);
-            cfg.max_mamba_cache_size = max_mamba_cache_size.max(cfg.max_running_requests);
+            cfg.max_mamba_cache_size = if arch == ModelArch::Hy4Flash {
+                max_mamba_cache_size.max(cfg.max_running_requests).min(40)
+            } else {
+                max_mamba_cache_size.max(cfg.max_running_requests)
+            };
             cfg.kv_dtype = if kv_dtype.eq_ignore_ascii_case("bf16") {
                 1
             } else if kv_dtype.eq_ignore_ascii_case("nvfp4_swa_fp8") || kv_dtype.eq_ignore_ascii_case("fp8_swa") {
@@ -1014,6 +1392,7 @@ async fn main() -> Result<()> {
                 3
             } else if kv_dtype.eq_ignore_ascii_case("auto") {
                 match arch {
+                    ModelArch::Hy4Flash => 1,    // Pure BF16 MLA KV (~422K tokens, matches kv_scale_policy=forbidden & DFly2.1!)
                     ModelArch::MuseGlimmer => 2, // Proven optimal Blackwell recipe: NVFP4 Global + FP8-E4M3 SWA!
                     ModelArch::Qwen4 => 0,
                 }
@@ -1037,6 +1416,8 @@ async fn main() -> Result<()> {
             )?;
             engine.warmup_graphs()?;
 
+            let st = engine.get_stats()?;
+
             // Resolve L2 Host RAM HiCache budget (lazy mmap: 0 startup latency, 0 GPU VRAM!)
             let eff_hc_gb = std::env::var("MAGNON_HICACHE_HOST_GB")
                 .ok()
@@ -1045,7 +1426,7 @@ async fn main() -> Result<()> {
             cfg.host_hicache_bytes = if eff_hc_gb >= 0.0 {
                 (eff_hc_gb * (1024.0 * 1024.0 * 1024.0)) as u64
             } else {
-                // Auto-size from host total RAM minus PLE (~20.5 GiB) & OS headroom, capped at 16 GiB
+                // Auto-size from host total RAM minus resident Host PLE/Engram & 22 GiB OS headroom, capped at 16 GiB
                 let total_ram_kb = std::fs::read_to_string("/proc/meminfo")
                     .ok()
                     .and_then(|s| {
@@ -1056,16 +1437,14 @@ async fn main() -> Result<()> {
                     })
                     .unwrap_or(0);
                 let total_gb = total_ram_kb as f64 / (1024.0 * 1024.0);
-                // Leave ~20.5 GiB for PLE + ~22 GiB for OS / page cache / process headroom
-                let auto_gb = ((total_gb - 42.0).floor()).clamp(0.0, 16.0);
+                let resident_host_gb = st.host_ple_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let auto_gb = ((total_gb - resident_host_gb - 22.0).floor()).clamp(0.0, 16.0);
                 if auto_gb >= 1.0 {
                     (auto_gb * (1024.0 * 1024.0 * 1024.0)) as u64
                 } else {
                     0
                 }
             };
-
-            let st = engine.get_stats()?;
             let kv_label = match cfg.kv_dtype {
                 0 => "FP4_BLOCK16",
                 1 => "BF16",
@@ -1088,9 +1467,14 @@ async fn main() -> Result<()> {
                 "Default sampling (generation_config.json): temperature={}, top_p={}, top_k={}",
                 default_sampling.temperature, default_sampling.top_p, default_sampling.top_k
             );
+            let resolved_model_name = served_model_name.unwrap_or_else(|| match arch {
+                ModelArch::Hy4Flash => "Hy4.1-flash-NVFP4".to_string(),
+                ModelArch::MuseGlimmer => "Muse-Glimmer-1.5-30B-NVFP4".to_string(),
+                ModelArch::Qwen4 => "Qwen4-35B-A3B-NVFP4".to_string(),
+            });
             let scheduler = magnon_scheduler::SchedulerHandle::spawn(engine, cfg)?;
             let state = std::sync::Arc::new(magnon_server::ServerState {
-                served_model_name,
+                served_model_name: resolved_model_name,
                 tokenizer: tok,
                 scheduler,
                 default_sampling,

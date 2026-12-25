@@ -22,6 +22,7 @@ pub const QWEN4_EOS_IM_END: u32 = 248044;
 pub const QWEN4_EOS_ENDOFTEXT: u32 = 248046;
 pub const MUSE_EOS_END_OF_TEXT: u32 = 200001;
 pub const MUSE_EOS_EOT: u32 = 200008;
+pub const HY4_EOS_END: u32 = 120025;
 
 /// Model-agnostic runtime specification queried from the loaded C++ `IModelRuntime`.
 #[derive(Debug, Clone)]
@@ -30,6 +31,7 @@ pub struct ModelRuntimeSpec {
     pub max_spec_tokens: usize,
     pub eos_token_ids: Vec<u32>,
     pub image_pad_id: u32,
+    pub video_pad_id: u32,
     pub vision_hidden_size: usize,
 }
 
@@ -40,19 +42,35 @@ impl Default for ModelRuntimeSpec {
             max_spec_tokens: 8,
             eos_token_ids: vec![QWEN4_EOS_IM_END, QWEN4_EOS_ENDOFTEXT],
             image_pad_id: 248056,
+            video_pad_id: u32::MAX,
             vision_hidden_size: 2048,
         }
     }
 }
 
 impl ModelRuntimeSpec {
+    #[inline]
+    pub fn is_vision_pad(&self, id: u32) -> bool {
+        id == self.image_pad_id || id == self.video_pad_id
+    }
+
     pub fn from_c_spec(c: magnon_ffi::MagnonModelSpec) -> Self {
-        if c.model_arch == magnon_ffi::MagnonModelArch::MuseGlimmer30B as i32 {
+        if c.model_arch == magnon_ffi::MagnonModelArch::Hy4Flash as i32 {
+            Self {
+                kv_page_size: (c.kv_page_size.clamp(4, MAX_KV_PAGE_SIZE as i32)) as usize,
+                max_spec_tokens: (c.max_spec_tokens.clamp(1, magnon_ffi::MAGNON_MAX_SPEC_TOKENS as i32)) as usize,
+                eos_token_ids: vec![HY4_EOS_END],
+                image_pad_id: 120_120,
+                video_pad_id: 120_124,
+                vision_hidden_size: c.vision_hidden_size.max(1) as usize,
+            }
+        } else if c.model_arch == magnon_ffi::MagnonModelArch::MuseGlimmer30B as i32 {
             Self {
                 kv_page_size: (c.kv_page_size.clamp(4, MAX_KV_PAGE_SIZE as i32)) as usize,
                 max_spec_tokens: (c.max_spec_tokens.clamp(1, magnon_ffi::MAGNON_MAX_SPEC_TOKENS as i32)) as usize,
                 eos_token_ids: vec![MUSE_EOS_END_OF_TEXT, MUSE_EOS_EOT],
                 image_pad_id: 200_092,
+                video_pad_id: u32::MAX,
                 vision_hidden_size: c.vision_hidden_size.max(1) as usize,
             }
         } else {
@@ -61,6 +79,7 @@ impl ModelRuntimeSpec {
                 max_spec_tokens: (c.max_spec_tokens.clamp(1, magnon_ffi::MAGNON_MAX_SPEC_TOKENS as i32)) as usize,
                 eos_token_ids: vec![QWEN4_EOS_IM_END, QWEN4_EOS_ENDOFTEXT],
                 image_pad_id: 248_056,
+                video_pad_id: u32::MAX,
                 vision_hidden_size: c.vision_hidden_size.max(1) as usize,
             }
         }
@@ -89,6 +108,7 @@ pub struct VisionImageInput {
     pub image_hash: u64,
     pub patches_bf16: Arc<Vec<u16>>,
     pub num_patches: usize,
+    pub num_merged_tokens: usize,
     pub grid_t: usize,
     pub grid_h: usize,
     pub grid_w: usize,
@@ -504,42 +524,44 @@ impl RadixPrefixTree {
                     continue;
                 }
 
-                // Split existing edge at `common`
-                let split_id = self.nodes.len();
+                // Split existing edge at `common`:
+                // CRITICAL: keep `child_id` as the SUFFIX node so any in-flight ActiveRequest
+                // holding `ar.radix_node == child_id` still references its full pinned prefix
+                // and cleanly decrements both `child_id` and the new `prefix_id` on finish!
+                let prefix_id = self.nodes.len();
                 let rem_keys = self.nodes[child_id].page_keys.split_off(common);
-                let (rem_gpu_pages, rem_host_pages) = if child_in_l1 {
-                    (self.nodes[child_id].kv_pages.split_off(common), Vec::new())
+                let pref_keys = std::mem::replace(&mut self.nodes[child_id].page_keys, rem_keys);
+                let rem_first = self.nodes[child_id].page_keys[0];
+
+                let pref_gpu_pages = if child_in_l1 {
+                    let rem_g = self.nodes[child_id].kv_pages.split_off(common);
+                    std::mem::replace(&mut self.nodes[child_id].kv_pages, rem_g)
                 } else {
                     let rem_h = self.nodes[child_id].host_pages.split_off(common);
-                    freed_l2_pages.extend(std::mem::take(&mut self.nodes[child_id].host_pages));
-                    self.nodes[child_id].kv_pages = kv_pages[p_idx..p_idx + common].to_vec();
-                    (Vec::new(), rem_h)
+                    freed_l2_pages.extend(std::mem::replace(&mut self.nodes[child_id].host_pages, rem_h));
+                    kv_pages[p_idx..p_idx + common].to_vec()
                 };
-                let old_children = std::mem::take(&mut self.nodes[child_id].children);
-                let old_mamba = self.nodes[child_id].mamba_slot.take();
-                let old_host_mamba = self.nodes[child_id].host_mamba_slot.take();
-                let old_ref = self.nodes[child_id].ref_count;
-                let rem_first = rem_keys[0];
+                let child_ref = self.nodes[child_id].ref_count;
 
-                for &grandchild in old_children.values() {
-                    self.nodes[grandchild].parent = Some(split_id);
-                }
+                let mut pref_children = FxHashMap::default();
+                pref_children.insert(rem_first, child_id);
                 self.nodes.push(RadixNode {
-                    page_keys: rem_keys,
-                    kv_pages: rem_gpu_pages,
-                    host_pages: rem_host_pages,
-                    mamba_slot: old_mamba,
-                    host_mamba_slot: old_host_mamba,
-                    children: old_children,
-                    parent: Some(child_id),
-                    ref_count: old_ref,
+                    page_keys: pref_keys,
+                    kv_pages: pref_gpu_pages,
+                    host_pages: Vec::new(),
+                    mamba_slot: None,
+                    host_mamba_slot: None,
+                    children: pref_children,
+                    parent: Some(cur),
+                    ref_count: child_ref,
                     last_access: now,
                     alive: true,
                 });
-                self.nodes[child_id].children.insert(rem_first, split_id);
+                self.nodes[child_id].parent = Some(prefix_id);
+                self.nodes[cur].children.insert(first_key, prefix_id);
 
                 p_idx += common;
-                cur = child_id;
+                cur = prefix_id;
                 if p_idx == keys.len() {
                     self.nodes[cur].mamba_slot = Some(mamba_slot);
                 }
@@ -1516,14 +1538,18 @@ fn run_scheduler_loop(
             if is_multimodal {
                 let cached_vis_toks = req.prompt_tokens[..matched_toks]
                     .iter()
-                    .filter(|&&t| t == spec.image_pad_id)
+                    .filter(|&&t| spec.is_vision_pad(t))
                     .count();
                 let mut combined = Vec::new();
                 let mut ok = true;
                 let mut img_vis_cursor = 0usize;
                 let mut skipped_vis_toks = 0usize;
                 for img in &req.vision_images {
-                    let img_ntok = img.grid_t * (img.grid_h / 2) * (img.grid_w / 2);
+                    let img_ntok = if img.num_merged_tokens > 0 {
+                        img.num_merged_tokens
+                    } else {
+                        img.grid_t * (img.grid_h / 2) * (img.grid_w / 2)
+                    };
                     if img_vis_cursor + img_ntok <= cached_vis_toks {
                         // Entire image is already in matched Radix KV prefix -> 0 ms ViT!
                         img_vis_cursor += img_ntok;
@@ -1940,7 +1966,7 @@ fn run_scheduler_loop(
                         if ar.num_vision_tokens > ar.vis_consumed {
                             let cnt = ar.req.prompt_tokens[ar.prefill_pos..target_end]
                                 .iter()
-                                .filter(|&&t| t == spec.image_pad_id)
+                                .filter(|&&t| spec.is_vision_pad(t))
                                 .count();
                             if cnt > 0 {
                                 chunk_vis = cnt.min(ar.num_vision_tokens - ar.vis_consumed);
@@ -2228,5 +2254,39 @@ fn run_scheduler_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radix_concurrent_edge_split_zero_leak() {
+        let mut tree = RadixPrefixTree::with_page_size(16);
+        // Req A inserts 3 pages [P0, P1, P2_A] and stays pinned (ref_count=1)
+        let mut tok_a: Vec<u32> = (0..32).collect();
+        tok_a.extend(100..116);
+        let (node_a, dup_a, _, _, _) = tree.insert_and_lock(&tok_a, &[10, 11, 12], 0, 0);
+        assert!(dup_a.is_empty());
+
+        // Req B concurrently inserts [P0, P1, P2_B], splitting node_a while node_a is pinned!
+        let mut tok_b: Vec<u32> = (0..32).collect();
+        tok_b.extend(200..216);
+        let (node_b, dup_b, _, _, _) = tree.insert_and_lock(&tok_b, &[20, 21, 22], 1, 0);
+        assert_eq!(dup_b, vec![20, 21]);
+
+        // Both requests finish -> dec_ref on their held handles must bring EVERY node to ref_count=0!
+        tree.dec_ref(node_a);
+        tree.dec_ref(node_b);
+
+        let (p1, m1, p2, m2) = tree.flush_unreferenced();
+        assert_eq!(p1.len(), 4, "All 4 unique pages (10,11,12,22) must be reclaimed");
+        assert_eq!(m1.len(), 2, "Both mamba slots must be reclaimed");
+        assert!(p2.is_empty() && m2.is_empty());
+        assert!(
+            tree.nodes.iter().skip(1).all(|n| !n.alive),
+            "No leaked live nodes after flush_unreferenced"
+        );
     }
 }

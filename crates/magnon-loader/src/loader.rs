@@ -24,6 +24,7 @@ const MAX_GPU_SPAN_CHUNK: u64 = 64 * 1024;   // 64 KB per warp task -> full SM ~
 pub enum ModelArch {
     Qwen4,
     MuseGlimmer,
+    Hy4Flash,
 }
 
 /// Auto-detect model family from HuggingFace `config.json`.
@@ -31,12 +32,18 @@ pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> ModelArch {
     let cfg_path = model_dir.as_ref().join("config.json");
     if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if v.get("model_type").and_then(|x| x.as_str()) == Some("hy_v4_flash") {
+                return ModelArch::Hy4Flash;
+            }
             if v.get("model_type").and_then(|x| x.as_str()) == Some("muse_glimmer") {
                 return ModelArch::MuseGlimmer;
             }
             if let Some(archs) = v.get("architectures").and_then(|x| x.as_array()) {
                 for a in archs {
                     if let Some(s) = a.as_str() {
+                        if s.contains("HYV4Flash") {
+                            return ModelArch::Hy4Flash;
+                        }
                         if s.contains("MuseGlimmer") {
                             return ModelArch::MuseGlimmer;
                         }
@@ -974,11 +981,23 @@ fn stream_shard_to_gpu(
     stream_busy: &mut [bool; 2],
     buf_idx: &mut usize,
     gpu_spans_buf: &mut Vec<MagnonScatterSpan>,
+    prefer_direct: bool,
 ) -> Result<u64> {
     if spans.is_empty() {
         return Ok(0);
     }
     spans.sort_unstable_by_key(|s| s.file_start);
+
+    let is_nvme = is_nvme_backed(path);
+    let direct_file = if prefer_direct && is_nvme {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .ok()
+    } else {
+        None
+    };
 
     let file = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
     let fd = file.as_raw_fd();
@@ -1040,15 +1059,30 @@ fn stream_shard_to_gpu(
             if in_ram {
                 hit_chunks += 1;
             }
-            let is_nvme = is_nvme_backed(path);
-            read_exact_adaptive(
-                fd,
-                map_base,
-                file_len,
-                &mut staging[bi].as_mut_slice()[..chunk_len],
-                chunk_f0,
-                is_nvme,
-            )?;
+            let use_direct = !in_ram
+                && direct_file.is_some()
+                && (chunk_len & 4095) == 0
+                && (staging[bi].as_ptr() as usize & 4095) == 0;
+            if use_direct {
+                let dfd = direct_file.as_ref().unwrap().as_raw_fd();
+                read_exact_adaptive(
+                    dfd,
+                    std::ptr::null(),
+                    file_len,
+                    &mut staging[bi].as_mut_slice()[..chunk_len],
+                    chunk_f0,
+                    true,
+                )?;
+            } else {
+                read_exact_adaptive(
+                    fd,
+                    map_base,
+                    file_len,
+                    &mut staging[bi].as_mut_slice()[..chunk_len],
+                    chunk_f0,
+                    is_nvme,
+                )?;
+            }
 
             gpu_spans_buf.clear();
             let mut k = span_cursor;
@@ -1191,11 +1225,504 @@ pub fn load_safetensors_into_engine(
     }
 
     // ================= Model-Specific Weight Planning (Modular ModelWeightPlanner) =================
+    #[derive(Clone, Copy)]
+    struct Mxfp8UploadTask {
+        file_idx: usize,
+        file_start: u64,
+        rows: i64,
+        cols: i64,
+        dst_placement: MagnonPlacement,
+        dst_qdata_off: u64,
+        dst_scale_off: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Ue8m0SwizzleTask {
+        dst_placement: MagnonPlacement,
+        dst_scale_off: u64,
+        rows: i64,
+        cols: i64,
+    }
+
     let arch = detect_model_arch(model_dir);
     let mut ple_spans: Vec<PleSpan> = Vec::new();
     let mut ple_bytes_total = 0u64;
+    let mut mxfp8_tasks: Vec<Mxfp8UploadTask> = Vec::new();
+    let mut ue8m0_swizzle_tasks: Vec<Ue8m0SwizzleTask> = Vec::new();
 
-    if arch == ModelArch::MuseGlimmer {
+    if arch == ModelArch::Hy4Flash {
+        // ---- Hy4.1-flash-NVFP4 Scheme C-A (42L Hybrid MLA + LatentMoE + 4x CPU Engram + 5L DFly2.1) ----
+        // Auto-detects BOTH:
+        //   1. Pre-quantized standalone MXFP8 safetensors (`F8_E4M3` + `U8` `{name}_scale_ue8m0`):
+        //      streams qdata & linear scales directly in single-pass O_DIRECT + <1ms GPU 128x4 swizzle!
+        //   2. Original BF16 safetensors: online stream-quantize BF16 -> MXFP8-E4M3 + 128x4 swizzled UE8M0.
+        let plan_mxfp8 = |plan: &mut ArenaPlan,
+                          spans_by_file: &mut [Vec<SourceSpan>],
+                          tasks: &mut Vec<Mxfp8UploadTask>,
+                          swiz_tasks: &mut Vec<Ue8m0SwizzleTask>,
+                          idx: &SafetensorsIndex,
+                          srcs: &[&str],
+                          dst_prefix: &str,
+                          pl: MagnonPlacement|
+         -> Result<()> {
+            let mut total_rows = 0i64;
+            let mut cols = 0i64;
+            let mut is_prequant = false;
+            for (i, &s) in srcs.iter().enumerate() {
+                let m = idx.get(s)?;
+                if m.shape.len() != 2 {
+                    bail!("MXFP8 tensor {s} expected 2D, got {:?}", m.shape);
+                }
+                if i == 0 {
+                    is_prequant = m.dtype == MagnonDType::Fp8E4m3;
+                } else if (m.dtype == MagnonDType::Fp8E4m3) != is_prequant {
+                    bail!("MXFP8 concat {dst_prefix} mixed prequant/bf16 dtypes");
+                }
+                if cols == 0 {
+                    cols = m.shape[1];
+                } else if cols != m.shape[1] {
+                    bail!("MXFP8 concat {dst_prefix} col mismatch: {cols} vs {}", m.shape[1]);
+                }
+                if (m.shape[0] & 127) != 0 || (cols & 127) != 0 {
+                    bail!("MXFP8 tensor {s} [{}, {}] not 128-aligned", m.shape[0], cols);
+                }
+                total_rows += m.shape[0];
+            }
+            let q_bytes = (total_rows as u64) * (cols as u64);
+            let s_bytes = (total_rows as u64) * ((cols as u64) >> 5);
+            let q_off = plan.alloc(
+                format!("{dst_prefix}.qdata"),
+                MagnonDType::Fp8E4m3,
+                pl,
+                vec![total_rows, cols],
+                q_bytes,
+            );
+            let s_off = plan.alloc(
+                format!("{dst_prefix}.scale"),
+                MagnonDType::Ue8m0,
+                pl,
+                vec![total_rows, cols >> 5],
+                s_bytes,
+            );
+            let mut row_cursor = 0i64;
+            for &s in srcs {
+                let m = idx.get(s)?;
+                let r = m.shape[0];
+                let q_dst = q_off + (row_cursor as u64) * (cols as u64);
+                let s_dst = s_off + (row_cursor as u64) * ((cols as u64) >> 5);
+                if is_prequant {
+                    let s_name = format!("{s}_scale_ue8m0");
+                    let ms = idx.get(&s_name)?;
+                    let expect_q = (r as u64) * (cols as u64);
+                    let expect_s = (r as u64) * ((cols as u64) >> 5);
+                    if m.byte_size != expect_q || ms.byte_size != expect_s {
+                        bail!(
+                            "Pre-quantized MXFP8 size mismatch for {s}: q={}/{} s={}/{}",
+                            m.byte_size, expect_q, ms.byte_size, expect_s
+                        );
+                    }
+                    push_span(spans_by_file, m, pl, q_dst);
+                    push_span(spans_by_file, ms, pl, s_dst);
+                } else {
+                    tasks.push(Mxfp8UploadTask {
+                        file_idx: m.file_idx,
+                        file_start: m.data_offset,
+                        rows: r,
+                        cols,
+                        dst_placement: pl,
+                        dst_qdata_off: q_dst,
+                        dst_scale_off: s_dst,
+                    });
+                }
+                row_cursor += r;
+            }
+            if is_prequant {
+                swiz_tasks.push(Ue8m0SwizzleTask {
+                    dst_placement: pl,
+                    dst_scale_off: s_off,
+                    rows: total_rows,
+                    cols,
+                });
+            }
+            Ok(())
+        };
+
+        // Helper: allocate a CPU Host RAM (O_DIRECT) tensor inside host_ple_arena
+        let mut alloc_host = |src: &str, dst: &str| -> Result<()> {
+            let m = target.get(src)?;
+            let aoff = plan.alloc(
+                dst.to_owned(),
+                m.dtype,
+                MagnonPlacement::HostPinned,
+                m.shape.clone(),
+                m.byte_size,
+            );
+            ple_spans.push(PleSpan {
+                file_idx: m.file_idx,
+                file_start: m.data_offset,
+                byte_size: m.byte_size,
+                dst_off: aoff,
+            });
+            ple_bytes_total = ple_bytes_total.max(aoff + m.byte_size);
+            Ok(())
+        };
+
+        // 1. CPU Host RAM Resident Tables (118.71 GiB total, loaded via parallel O_DIRECT!)
+        alloc_host("model.embed_tokens.weight", "embed_tokens.weight")?;
+        alloc_host("model.layers.1.engram_layer.lookup_table", "engram.lookup_table")?;
+        for &el in &[1usize, 11, 21, 31] {
+            alloc_host(
+                &format!("model.layers.{el}.engram_layer.multi_head_embedding.embedding.weight"),
+                &format!("engram.L{el}.table"),
+            )?;
+        }
+
+        // 2. Global GPU Sensitive Weights (BF16/FP32)
+        for &(src, dst) in &[
+            ("lm_head.weight", "lm_head.weight"),
+            ("model.norm.weight", "final_norm.weight"),
+            ("model.hc_head.hc_head_fn", "hc_head.fn"),
+            ("model.hc_head.hc_head_scale", "hc_head.scale"),
+            ("model.hc_head.hc_head_base", "hc_head.base"),
+        ] {
+            plan_single(&mut plan, &mut target_spans, &target, src, dst, MagnonPlacement::GpuTarget)?;
+        }
+
+        const HY4_SWA_PAT: [u8; 42] = [
+            0, 0, 1, 1, 1, 0, 1, 1, 1, 0,
+            1, 1, 1, 0, 1, 1, 1, 0, 1, 1,
+            1, 0, 1, 1, 1, 0, 1, 1, 1, 0,
+            1, 1, 1, 0, 1, 1, 1, 0, 1, 1,
+            1, 0,
+        ];
+
+        // 3. Per-Layer 0..41 Weights
+        for l in 0..42usize {
+            let lp = format!("model.layers.{l}");
+            let op = format!("L{l}");
+            let is_swa = HY4_SWA_PAT[l] != 0;
+
+            for &(s_leaf, d_leaf) in &[
+                ("hc_attn_layer.hc_pre.hc_fn", "hc_attn.fn"),
+                ("hc_attn_layer.hc_pre.hc_scale", "hc_attn.scale"),
+                ("hc_attn_layer.hc_pre.hc_base", "hc_attn.base"),
+                ("hc_mlp_layer.hc_pre.hc_fn", "hc_mlp.fn"),
+                ("hc_mlp_layer.hc_pre.hc_scale", "hc_mlp.scale"),
+                ("hc_mlp_layer.hc_pre.hc_base", "hc_mlp.base"),
+                ("input_layernorm.weight", "in_ln.weight"),
+                ("post_attention_layernorm.weight", "post_attn_ln.weight"),
+                ("self_attn.q_a_layernorm.weight", "attn.q_a_ln.weight"),
+                ("self_attn.kv_a_layernorm.weight", "attn.kv_a_ln.weight"),
+                ("self_attn.kv_b_proj.weight", "attn.kv_b.weight"),
+                ("self_attn.post_proj_norm.weight", "attn.post_proj_ln.weight"),
+                ("self_attn.learnable_sink_param", "attn.sink"),
+            ] {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{lp}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+
+            // Fused q_a [1024, 3072] + kv_a [576, 3072] -> [1600, 3072] BF16
+            let qa_s = format!("{lp}.self_attn.q_a_proj.weight");
+            let kva_s = format!("{lp}.self_attn.kv_a_proj_with_mqa.weight");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&qa_s, &kva_s], &format!("{op}.attn.qkv_a.weight"),
+                MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[1600, 3072],
+            )?;
+
+            // Pre-quantized or online MXFP8 large attention linears (o_proj, linear_gate, q_b_proj)
+            let qb_s = format!("{lp}.self_attn.q_b_proj.weight");
+            let lg_s = format!("{lp}.self_attn.linear_gate.weight");
+            let op_s = format!("{lp}.self_attn.o_proj.weight");
+            plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&qb_s], &format!("{op}.attn.q_b"), MagnonPlacement::GpuTarget)?;
+            plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&lg_s], &format!("{op}.attn.linear_gate"), MagnonPlacement::GpuTarget)?;
+            plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&op_s], &format!("{op}.attn.o"), MagnonPlacement::GpuTarget)?;
+
+            // DSA Compressed Indexer (12 layers, BF16/FP32)
+            if !is_swa {
+                let ip = format!("{lp}.self_attn.compressed_indexer");
+                for &(s_leaf, d_leaf) in &[
+                    ("query_projection.weight", "idx.q_proj.weight"),
+                    ("token_key_norm.weight", "idx.tk_norm.weight"),
+                    ("key_value_projection.weight", "idx.kv_proj.weight"),
+                    ("key_gate_projection.weight", "idx.kg_proj.weight"),
+                    ("intra_group_ape", "idx.ape"),
+                    ("key_norm.weight", "idx.key_norm.weight"),
+                ] {
+                    plan_single(
+                        &mut plan, &mut target_spans, &target,
+                        &format!("{ip}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                        MagnonPlacement::GpuTarget,
+                    )?;
+                }
+                let tk_s = format!("{ip}.token_key_projection.weight");
+                let hw_s = format!("{ip}.head_weight_projection.weight");
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &[&tk_s, &hw_s], &format!("{op}.idx.khw_proj.weight"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[144, 3072],
+                )?;
+            }
+
+            // Engram GPU-side projections & norms (layers 1, 11, 21, 31)
+            if matches!(l, 1 | 11 | 21 | 31) {
+                let ep = format!("{lp}.engram_layer");
+                let lg_names: Vec<String> = (0..16).map(|h| format!("{ep}.lookup_per_head_norms.{h}.weight")).collect();
+                let lg_refs: Vec<&str> = lg_names.iter().map(|s| s.as_str()).collect();
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &lg_refs, &format!("{op}.eng.lookup_gamma"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[16, 96],
+                )?;
+                let kv_w_names: Vec<String> = (0..4).map(|c| format!("{ep}.key_projs.{c}.weight"))
+                    .chain(std::iter::once(format!("{ep}.value_proj.weight"))).collect();
+                let kv_w_refs: Vec<&str> = kv_w_names.iter().map(|s| s.as_str()).collect();
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &kv_w_refs, &format!("{op}.eng.kv_proj.weight"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[15360, 1536],
+                )?;
+                let kv_b_names: Vec<String> = (0..4).map(|c| format!("{ep}.key_projs.{c}.bias"))
+                    .chain(std::iter::once(format!("{ep}.value_proj.bias"))).collect();
+                let kv_b_refs: Vec<&str> = kv_b_names.iter().map(|s| s.as_str()).collect();
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &kv_b_refs, &format!("{op}.eng.kv_proj.bias"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[15360],
+                )?;
+                for &(pfx_k, dst_k) in &[
+                    ("norm_key", "eng.norm_key"),
+                    ("norm_query", "eng.norm_query"),
+                    ("unified_per_hc_scales", "eng.hc_scales"),
+                ] {
+                    let names: Vec<String> = (0..4).map(|c| {
+                        if pfx_k == "unified_per_hc_scales" {
+                            format!("{ep}.{pfx_k}.{c}")
+                        } else {
+                            format!("{ep}.{pfx_k}.{c}.weight")
+                        }
+                    }).collect();
+                    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                    plan_concat(
+                        &mut plan, &mut target_spans, &target,
+                        &refs, &format!("{op}.{dst_k}"),
+                        MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[4, 3072],
+                    )?;
+                }
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{ep}.unified_pre_gamma"), &format!("{op}.eng.pre_gamma"),
+                    MagnonPlacement::GpuTarget,
+                )?;
+            }
+
+            // MLP / LatentMoE
+            if l == 0 {
+                let g0 = format!("{lp}.mlp.gate_proj.weight");
+                let u0 = format!("{lp}.mlp.up_proj.weight");
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &[&g0, &u0], "L0.mlp.gu.weight",
+                    MagnonDType::Bf16, MagnonPlacement::GpuTarget, &[27648, 3072],
+                )?;
+                plan_single(&mut plan, &mut target_spans, &target, &format!("{lp}.mlp.down_proj.weight"), "L0.mlp.down.weight", MagnonPlacement::GpuTarget)?;
+                plan_single(&mut plan, &mut target_spans, &target, &format!("{lp}.mlp.post_fc2_norm.weight"), "L0.mlp.post_fc2_ln.weight", MagnonPlacement::GpuTarget)?;
+            } else {
+                for &(s_leaf, d_leaf) in &[
+                    ("mlp.gate.weight", "moe.gate.weight"),
+                    ("mlp.gate.e_score_correction_bias", "moe.gate.bias"),
+                    ("mlp.combine_output_norm.weight", "moe.combine_ln.weight"),
+                ] {
+                    plan_single(
+                        &mut plan, &mut target_spans, &target,
+                        &format!("{lp}.{s_leaf}"), &format!("{op}.{d_leaf}"),
+                        MagnonPlacement::GpuTarget,
+                    )?;
+                }
+                let ld_s = format!("{lp}.mlp.routed_expert_down_proj.weight");
+                let lu_s = format!("{lp}.mlp.routed_expert_up_proj.weight");
+                let sg_s = format!("{lp}.mlp.shared_experts.gate_proj.weight");
+                let su_s = format!("{lp}.mlp.shared_experts.up_proj.weight");
+                let sd_s = format!("{lp}.mlp.shared_experts.down_proj.weight");
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&ld_s], &format!("{op}.moe.lat_down"), MagnonPlacement::GpuTarget)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&lu_s], &format!("{op}.moe.lat_up"), MagnonPlacement::GpuTarget)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&sg_s, &su_s], &format!("{op}.moe.shared_gu"), MagnonPlacement::GpuTarget)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&sd_s], &format!("{op}.moe.shared_down"), MagnonPlacement::GpuTarget)?;
+
+                // Stacked 512 NVFP4 Routed Experts: w13 [512, 3072, 768], w2 [512, 1536, 768]
+                const HY4_E: usize = 512;
+                let w13_q_off = plan.alloc(format!("{op}.moe.w13.qdata"), MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuTarget, vec![512, 3072, 768], (HY4_E * 3072 * 768) as u64);
+                let w13_s_off = plan.alloc(format!("{op}.moe.w13.scale"), MagnonDType::Fp8E4m3, MagnonPlacement::GpuTarget, vec![512, 3072, 96], (HY4_E * 3072 * 96) as u64);
+                let w13_s2_off = plan.alloc(format!("{op}.moe.w13.scale2"), MagnonDType::Fp32, MagnonPlacement::GpuTarget, vec![512], (HY4_E * 4) as u64);
+                let w13_is_off = plan.alloc(format!("{op}.moe.w13.input_scale"), MagnonDType::Fp32, MagnonPlacement::GpuTarget, vec![512], (HY4_E * 4) as u64);
+                let w2_q_off = plan.alloc(format!("{op}.moe.w2.qdata"), MagnonDType::U8Nvfp4x2, MagnonPlacement::GpuTarget, vec![512, 1536, 768], (HY4_E * 1536 * 768) as u64);
+                let w2_s_off = plan.alloc(format!("{op}.moe.w2.scale"), MagnonDType::Fp8E4m3, MagnonPlacement::GpuTarget, vec![512, 1536, 96], (HY4_E * 1536 * 96) as u64);
+                let w2_s2_off = plan.alloc(format!("{op}.moe.w2.scale2"), MagnonDType::Fp32, MagnonPlacement::GpuTarget, vec![512], (HY4_E * 4) as u64);
+                let w2_is_off = plan.alloc(format!("{op}.moe.w2.input_scale"), MagnonDType::Fp32, MagnonPlacement::GpuTarget, vec![512], (HY4_E * 4) as u64);
+
+                for e in 0..HY4_E {
+                    let ep = format!("{lp}.mlp.experts.{e}");
+                    let gq = target.get(&format!("{ep}.gate_proj.weight"))?;
+                    let uq = target.get(&format!("{ep}.up_proj.weight"))?;
+                    let gs = target.get(&format!("{ep}.gate_proj.weight_scale"))?;
+                    let us = target.get(&format!("{ep}.up_proj.weight_scale"))?;
+                    let gs2 = target.get(&format!("{ep}.gate_proj.weight_scale_2"))?;
+                    let gis = target.get(&format!("{ep}.gate_proj.input_scale"))?;
+                    let dq = target.get(&format!("{ep}.down_proj.weight"))?;
+                    let ds = target.get(&format!("{ep}.down_proj.weight_scale"))?;
+                    let ds2 = target.get(&format!("{ep}.down_proj.weight_scale_2"))?;
+                    let dis = target.get(&format!("{ep}.down_proj.input_scale"))?;
+
+                    let e_q13 = (e as u64) * 3072 * 768;
+                    let e_s13 = (e as u64) * 3072 * 96;
+                    let e_q2  = (e as u64) * 1536 * 768;
+                    let e_s2  = (e as u64) * 1536 * 96;
+                    push_span(&mut target_spans, gq, MagnonPlacement::GpuTarget, w13_q_off + e_q13);
+                    push_span(&mut target_spans, uq, MagnonPlacement::GpuTarget, w13_q_off + e_q13 + 1536 * 768);
+                    push_span(&mut target_spans, gs, MagnonPlacement::GpuTarget, w13_s_off + e_s13);
+                    push_span(&mut target_spans, us, MagnonPlacement::GpuTarget, w13_s_off + e_s13 + 1536 * 96);
+                    push_span(&mut target_spans, gs2, MagnonPlacement::GpuTarget, w13_s2_off + (e as u64) * 4);
+                    push_span(&mut target_spans, gis, MagnonPlacement::GpuTarget, w13_is_off + (e as u64) * 4);
+                    push_span(&mut target_spans, dq, MagnonPlacement::GpuTarget, w2_q_off + e_q2);
+                    push_span(&mut target_spans, ds, MagnonPlacement::GpuTarget, w2_s_off + e_s2);
+                    push_span(&mut target_spans, ds2, MagnonPlacement::GpuTarget, w2_s2_off + (e as u64) * 4);
+                    push_span(&mut target_spans, dis, MagnonPlacement::GpuTarget, w2_is_off + (e as u64) * 4);
+                }
+            }
+        }
+
+        // 4. Bundled DFly2.1 5L Draft Weights (into GpuDraft arena, ~0.91 GiB!)
+        if target.tensors.contains_key("model.dfly_layers.final_norm.weight") {
+            let dp = "model.dfly_layers";
+            for &(s_leaf, d_leaf) in &[
+                ("mtp_fusion.enorm.weight", "dfly.fusion.enorm"),
+                ("mtp_fusion.hnorm.weight", "dfly.fusion.hnorm"),
+                ("mtp_fusion.eh_proj.weight", "dfly.fusion.eh_proj"),
+                ("mtp_fusion.gate", "dfly.fusion.gate0"),
+                ("mtp_fusion.gate1", "dfly.fusion.gate1"),
+                ("mtp_fusion.gate2", "dfly.fusion.gate2"),
+                ("final_norm.weight", "dfly.final_norm"),
+                ("logit_correction.hidden_norm.weight", "dfly.lc.hnorm"),
+                ("logit_correction.embed_norm.weight", "dfly.lc.enorm"),
+                ("logit_correction.down_proj.weight", "dfly.lc.down"),
+                ("logit_correction.out_proj.weight", "dfly.lc.out"),
+                ("logit_correction.slot_scale", "dfly.lc.slot_scale"),
+                ("confidence_head.proj.weight", "dfly.conf.weight"),
+                ("confidence_head.proj.bias", "dfly.conf.bias"),
+            ] {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    &format!("{dp}.{s_leaf}"), d_leaf, MagnonPlacement::GpuDraft,
+                )?;
+            }
+            let lcg = format!("{dp}.logit_correction.gate_proj.weight");
+            let lcu = format!("{dp}.logit_correction.up_proj.weight");
+            plan_concat(
+                &mut plan, &mut target_spans, &target,
+                &[&lcg, &lcu], "dfly.lc.gu",
+                MagnonDType::Bf16, MagnonPlacement::GpuDraft, &[6144, 6144],
+            )?;
+            for d in 0..5usize {
+                let dlp = format!("{dp}.{d}");
+                let dop = format!("dfly.L{d}");
+                for &(s_leaf, d_leaf) in &[
+                    ("input_layernorm.weight", "in_ln"),
+                    ("post_attention_layernorm.weight", "post_attn_ln"),
+                    ("self_attn.q_a_layernorm.weight", "attn.q_a_ln"),
+                    ("self_attn.kv_a_layernorm.weight", "attn.kv_a_ln"),
+                    ("self_attn.kv_b_proj.weight", "attn.kv_b"),
+                    ("self_attn.post_proj_norm.weight", "attn.post_proj_ln"),
+                    ("self_attn.learnable_sink_param", "attn.sink"),
+                ] {
+                    plan_single(
+                        &mut plan, &mut target_spans, &target,
+                        &format!("{dlp}.{s_leaf}"), &format!("{dop}.{d_leaf}"),
+                        MagnonPlacement::GpuDraft,
+                    )?;
+                }
+                let dqa = format!("{dlp}.self_attn.q_a_proj.weight");
+                let dkva = format!("{dlp}.self_attn.kv_a_proj_with_mqa.weight");
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &[&dqa, &dkva], &format!("{dop}.attn.qkv_a"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuDraft, &[1600, 3072],
+                )?;
+                let dqb = format!("{dlp}.self_attn.q_b_proj.weight");
+                let dlg = format!("{dlp}.self_attn.linear_gate.weight");
+                let do_ = format!("{dlp}.self_attn.o_proj.weight");
+                let dmg = format!("{dlp}.mlp.gate_proj.weight");
+                let dmu = format!("{dlp}.mlp.up_proj.weight");
+                let dmd = format!("{dlp}.mlp.down_proj.weight");
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&dqb], &format!("{dop}.attn.q_b"), MagnonPlacement::GpuDraft)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&dlg], &format!("{dop}.attn.linear_gate"), MagnonPlacement::GpuDraft)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&do_], &format!("{dop}.attn.o"), MagnonPlacement::GpuDraft)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&dmg, &dmu], &format!("{dop}.mlp.gu"), MagnonPlacement::GpuDraft)?;
+                plan_mxfp8(&mut plan, &mut target_spans, &mut mxfp8_tasks, &mut ue8m0_swizzle_tasks, &target, &[&dmd], &format!("{dop}.mlp.down"), MagnonPlacement::GpuDraft)?;
+            }
+        }
+
+        // 5. 27L SigLIP2 BF16 Vision Tower + Perceive 2x2 Merger (pure BF16 in GpuVision, ~0.87 GiB)
+        let load_hy4_vision = std::env::var("MAGNON_NO_VISION").ok().as_deref() != Some("1");
+        if load_hy4_vision && target.tensors.contains_key("vit.embeddings.patch_embedding.weight") {
+            for &(src, dst) in &[
+                ("vit.embeddings.patch_embedding.weight", "vit.embeddings.patch_w"),
+                ("vit.embeddings.patch_embedding.bias", "vit.embeddings.patch_b"),
+                ("vit.embeddings.position_embedding.weight", "vit.embeddings.pos_embed"),
+                ("vit.perceive.norm.weight", "vit.perceive.norm_w"),
+                ("vit.perceive.proj.0.weight", "vit.perceive.proj0_w"),
+                ("vit.perceive.proj.0.bias", "vit.perceive.proj0_b"),
+                ("vit.perceive.proj.2.weight", "vit.perceive.proj2_w"),
+                ("vit.perceive.proj.2.bias", "vit.perceive.proj2_b"),
+                ("vit.perceive.image_newline", "vit.perceive.image_newline"),
+            ] {
+                plan_single(
+                    &mut plan, &mut target_spans, &target,
+                    src, dst, MagnonPlacement::GpuVision,
+                )?;
+            }
+            for vl in 0..27usize {
+                let vlp = format!("vit.layers.{vl}");
+                let vop = format!("vit.L{vl}");
+                for &(s_leaf, d_leaf) in &[
+                    ("input_layernorm.weight", "in_ln.w"),
+                    ("input_layernorm.bias", "in_ln.b"),
+                    ("post_attention_layernorm.weight", "post_ln.w"),
+                    ("post_attention_layernorm.bias", "post_ln.b"),
+                    ("self_attn.o_proj.weight", "attn.o.w"),
+                    ("self_attn.o_proj.bias", "attn.o.b"),
+                    ("mlp.dense_h_to_4h.weight", "mlp.fc1.w"),
+                    ("mlp.dense_h_to_4h.bias", "mlp.fc1.b"),
+                    ("mlp.dense_4h_to_h.weight", "mlp.fc2.w"),
+                    ("mlp.dense_4h_to_h.bias", "mlp.fc2.b"),
+                ] {
+                    plan_single(
+                        &mut plan, &mut target_spans, &target,
+                        &format!("{vlp}.{s_leaf}"), &format!("{vop}.{d_leaf}"),
+                        MagnonPlacement::GpuVision,
+                    )?;
+                }
+                let qw = format!("{vlp}.self_attn.q_proj.weight");
+                let kw = format!("{vlp}.self_attn.k_proj.weight");
+                let vw = format!("{vlp}.self_attn.v_proj.weight");
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &[&qw, &kw, &vw], &format!("{vop}.attn.qkv.w"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuVision, &[3456, 1152],
+                )?;
+                let qb = format!("{vlp}.self_attn.q_proj.bias");
+                let kb = format!("{vlp}.self_attn.k_proj.bias");
+                let vb = format!("{vlp}.self_attn.v_proj.bias");
+                plan_concat(
+                    &mut plan, &mut target_spans, &target,
+                    &[&qb, &kb, &vb], &format!("{vop}.attn.qkv.b"),
+                    MagnonDType::Bf16, MagnonPlacement::GpuVision, &[3456],
+                )?;
+            }
+        }
+    } else if arch == ModelArch::MuseGlimmer {
         // ---- Muse-Glimmer-1.5-30B-NVFP4 Target (52L Dense, Zero-Copy Fused QKVG & Gate+Up) ----
         for &(src, dst) in &[
             ("model.language_model.embed_tokens.weight", "embed_tokens.qdata"),
@@ -1842,15 +2369,18 @@ pub fn load_safetensors_into_engine(
     };
 
     // Check if ALL GPU shards are already hot in Page Cache (< 0.5 ms).
-    // - Warm start: partition PLE right now and overlap O_DIRECT PLE disk DMA with RAM->PCIe GPU scatter!
-    // - Cold start: stream GPU strictly linearly first, then partition PLE using exact post-GPU MemFree!
-    let gpu_is_warm = ple_raw.is_some() && check_gpu_shards_warm(&target.files, &target_spans);
-    let (hot_ple_spans, direct_ple_spans) = if gpu_is_warm {
+    // For Hy4Flash (118.7 GiB CPU Engram tables on 188 GiB RAM), ALWAYS use parallel O_DIRECT
+    // overlapping with GPU scatter to avoid Linux Page Cache bloat / kswapd thrashing!
+    let force_parallel_direct_ple = arch == ModelArch::Hy4Flash && ple_raw.is_some() && !ple_spans.is_empty();
+    let gpu_is_warm = !force_parallel_direct_ple && ple_raw.is_some() && check_gpu_shards_warm(&target.files, &target_spans);
+    let (hot_ple_spans, direct_ple_spans) = if force_parallel_direct_ple {
+        (Vec::new(), ple_spans.clone())
+    } else if gpu_is_warm {
         partition_ple_spans(&target.files, &ple_spans, ple_bytes_total, "warm-pre-gpu")
     } else {
         (Vec::new(), Vec::new())
     };
-    let overlap_direct_ple = gpu_is_warm && !direct_ple_spans.is_empty();
+    let overlap_direct_ple = (force_parallel_direct_ple || gpu_is_warm) && !direct_ple_spans.is_empty();
 
     let t_gpu = Instant::now();
     let mut gpu_load_ms = 0.0f64;
@@ -1963,9 +2493,85 @@ pub fn load_safetensors_into_engine(
             let raw_send = ple_raw.unwrap();
             let files_ref = &target.files;
             let direct_ref = &direct_ple_spans;
+            let is_hy4 = arch == ModelArch::Hy4Flash;
             Some(scope.spawn(move || -> Result<u64> {
                 let (ptr, len) = raw_send.parts();
-                load_direct_ple_spans(files_ref, direct_ref, ptr, len)
+                if is_hy4 {
+                    // Parallel multi-queue O_DIRECT across the 4 Engram shards (zero page cache pollution!)
+                    let mut by_file: Vec<Vec<PleSpan>> = (0..files_ref.len()).map(|_| Vec::new()).collect();
+                    for &ps in direct_ref {
+                        by_file[ps.file_idx].push(ps);
+                    }
+                    let base_addr = ptr as usize;
+                    // Parallel pre-fault 4K pages across 28 cores before NVMe DMA
+                    direct_ref.par_iter().for_each(|ps| {
+                        let start = ps.dst_off as usize;
+                        let slen = ps.byte_size as usize;
+                        let p = (base_addr + start) as *mut u8;
+                        let mut off = 0usize;
+                        while off < slen {
+                            unsafe { *p.add(off) = 0; }
+                            off += 4096;
+                        }
+                    });
+                    let total_loaded: Result<Vec<u64>> = by_file
+                        .into_par_iter()
+                        .enumerate()
+                        .filter(|(_, v)| !v.is_empty())
+                        .map(|(file_idx, mut fspans)| -> Result<u64> {
+                            fspans.sort_unstable_by_key(|s| s.file_start);
+                            let path = &files_ref[file_idx];
+                            let mut abuf = AlignedBuffer::alloc(DIRECT_CHUNK_BYTES + 8192)?;
+                            let mut sub_loaded = 0u64;
+                            match OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
+                                Ok(df) => {
+                                    let dfd = df.as_raw_fd();
+                                    for ps in &fspans {
+                                        let dst_start = ps.dst_off as usize;
+                                        let total_len = ps.byte_size as usize;
+                                        if dst_start + total_len > len {
+                                            bail!("Engram O_DIRECT span out of bounds");
+                                        }
+                                        let dst_slice = unsafe {
+                                            std::slice::from_raw_parts_mut((base_addr + dst_start) as *mut u8, total_len)
+                                        };
+                                        read_exact_direct(dfd, &mut abuf, dst_slice, ps.file_start)?;
+                                        sub_loaded += ps.byte_size;
+                                    }
+                                }
+                                Err(_) => {
+                                    let pf = File::open(path)?;
+                                    let pfd = pf.as_raw_fd();
+                                    for ps in &fspans {
+                                        let dst_start = ps.dst_off as usize;
+                                        let total_len = ps.byte_size as usize;
+                                        let dst_slice = unsafe {
+                                            std::slice::from_raw_parts_mut((base_addr + dst_start) as *mut u8, total_len)
+                                        };
+                                        let mut done = 0usize;
+                                        while done < total_len {
+                                            let r = unsafe {
+                                                libc::pread(
+                                                    pfd,
+                                                    dst_slice.as_mut_ptr().add(done) as *mut libc::c_void,
+                                                    total_len - done,
+                                                    (ps.file_start + done as u64) as libc::off_t,
+                                                )
+                                            };
+                                            if r <= 0 { bail!("Engram fallback pread failed"); }
+                                            done += r as usize;
+                                        }
+                                        sub_loaded += ps.byte_size;
+                                    }
+                                }
+                            }
+                            Ok(sub_loaded)
+                        })
+                        .collect();
+                    Ok(total_loaded?.into_iter().sum())
+                } else {
+                    load_direct_ple_spans(files_ref, direct_ref, ptr, len)
+                }
             }))
         } else {
             None
@@ -1989,7 +2595,105 @@ pub fn load_safetensors_into_engine(
                     &mut stream_busy,
                     &mut buf_idx,
                     &mut gpu_spans_buf,
+                    arch == ModelArch::Hy4Flash,
                 )?;
+                if arch == ModelArch::Hy4Flash && !target_spans[file_idx].is_empty() {
+                    if let Ok(f) = File::open(path) {
+                        unsafe {
+                            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                        }
+                    }
+                }
+            }
+            // Pre-quantized MXFP8 fast path: swizzle linear UE8M0 scales -> 128x4 in-place on GPU (<1ms total!)
+            if !ue8m0_swizzle_tasks.is_empty() {
+                if stream_busy[0] {
+                    engine.sync_copy_stream(0)?;
+                    stream_busy[0] = false;
+                }
+                if stream_busy[1] {
+                    engine.sync_copy_stream(1)?;
+                    stream_busy[1] = false;
+                }
+                for sw in &ue8m0_swizzle_tasks {
+                    engine.swizzle_ue8m0_inplace_async(
+                        sw.dst_placement as u32,
+                        sw.dst_scale_off,
+                        sw.rows,
+                        sw.cols,
+                        0,
+                    )?;
+                }
+                stream_busy[0] = true;
+            }
+            // Stream-quantize BF16 -> Block-32 MXFP8 directly inside the same 64 MiB double-buffer!
+            if !mxfp8_tasks.is_empty() {
+                mxfp8_tasks.sort_unstable_by_key(|t| (t.file_idx, t.file_start));
+                let mut cur_file_idx = usize::MAX;
+                let mut cur_file: Option<File> = None;
+                let mut abuf = AlignedBuffer::alloc(DIRECT_CHUNK_BYTES + 8192)?;
+                let mut cur_direct = false;
+                for task in &mxfp8_tasks {
+                    if task.file_idx != cur_file_idx {
+                        cur_file_idx = task.file_idx;
+                        let path = &target.files[cur_file_idx];
+                        match OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
+                            Ok(df) => {
+                                cur_file = Some(df);
+                                cur_direct = true;
+                            }
+                            Err(_) => {
+                                cur_file = Some(File::open(path)?);
+                                cur_direct = false;
+                            }
+                        }
+                    }
+                    let fd = cur_file.as_ref().unwrap().as_raw_fd();
+                    // Stripe in 128-row multiples so every stripe fits cleanly in 64 MiB bounce!
+                    let row_bytes = (task.cols as usize) * 2;
+                    let max_rows_per_chunk = ((CHUNK_BYTES / row_bytes) & !127usize).max(128) as i64;
+                    let mut row_done = 0i64;
+                    while row_done < task.rows {
+                        let r_chunk = (task.rows - row_done).min(max_rows_per_chunk);
+                        let bytes = (r_chunk as usize) * row_bytes;
+                        let file_off = task.file_start + (row_done as u64) * (row_bytes as u64);
+                        if stream_busy[buf_idx] {
+                            engine.sync_copy_stream(buf_idx as i32)?;
+                            stream_busy[buf_idx] = false;
+                        }
+                        let dst_slice = &mut staging[buf_idx].as_mut_slice()[..bytes];
+                        if cur_direct {
+                            read_exact_direct(fd, &mut abuf, dst_slice, file_off)?;
+                        } else {
+                            let mut got = 0usize;
+                            while got < bytes {
+                                let n = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        dst_slice.as_mut_ptr().add(got) as *mut libc::c_void,
+                                        bytes - got,
+                                        (file_off + got as u64) as libc::off_t,
+                                    )
+                                };
+                                if n <= 0 { bail!("MXFP8 pread failed"); }
+                                got += n as usize;
+                            }
+                        }
+                        engine.upload_bf16_as_mxfp8_async(
+                            task.dst_placement as u32,
+                            task.dst_qdata_off + (row_done as u64) * (task.cols as u64),
+                            task.dst_scale_off + (row_done as u64) * ((task.cols as u64) >> 5),
+                            staging[buf_idx].as_ptr(),
+                            r_chunk,
+                            task.cols,
+                            buf_idx as i32,
+                        )?;
+                        stream_busy[buf_idx] = true;
+                        buf_idx ^= 1;
+                        gpu_bytes_read += bytes as u64;
+                        row_done += r_chunk;
+                    }
+                }
             }
             if let Some(ref dr) = draft {
                 for (file_idx, path) in dr.files.iter().enumerate() {
@@ -2001,6 +2705,7 @@ pub fn load_safetensors_into_engine(
                         &mut stream_busy,
                         &mut buf_idx,
                         &mut gpu_spans_buf,
+                        false,
                     )?;
                 }
             }

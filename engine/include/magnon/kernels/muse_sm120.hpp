@@ -330,6 +330,35 @@ void muse_sample_batch_sm120(
     cudaStream_t stream
 );
 
+void bf16_to_f32_sm120(const __nv_bfloat16* src, float* dst, int64_t n, cudaStream_t stream);
+
+// Stream-quantize BF16 [M, K] -> MXFP8-E4M3 [M, K] + 128x4 swizzled UE8M0 [round_up(M,128), round_up(K/32,4)]
+void quantize_bf16_to_mxfp8_sm120(
+    const __nv_bfloat16* x_bf16,
+    uint8_t*             out_q_fp8,
+    uint8_t*             out_sf_swiz,
+    int64_t M, int64_t K,
+    cudaStream_t stream
+);
+
+// Export-quantize BF16 [M, K] -> MXFP8-E4M3 [M, K] + linear row-major UE8M0 [M, K/32] (bit-exact with above!)
+void quantize_bf16_to_mxfp8_linear_sm120(
+    const __nv_bfloat16* x_bf16,
+    uint8_t*             out_q_fp8,
+    uint8_t*             out_sf_lin,
+    int64_t M, int64_t K,
+    cudaStream_t stream
+);
+
+// Fast GPU swizzle of linear row-major UE8M0 [rows, cols/32] -> 128x4 Blackwell layout [rows, cols/32]
+// Requires rows % 128 == 0 and (cols / 32) % 4 == 0
+void swizzle_ue8m0_linear_to_128x4_sm120(
+    const uint8_t* src_lin,
+    uint8_t*       dst_swiz,
+    int64_t rows, int64_t cols,
+    cudaStream_t stream
+);
+
 // ============================================================================
 // 3. Muse-Glimmer GQA-16 Tensor Core Attention (muse_attn_sm120.cu)
 //    Fuses `sigmoid(gate) * attn_out` directly on output store!

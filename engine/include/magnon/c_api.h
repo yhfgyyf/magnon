@@ -27,6 +27,7 @@ typedef enum MagnonModelArch {
     MAGNON_ARCH_AUTO             = 0,  // Auto-detect from registered tensor names
     MAGNON_ARCH_QWEN4_35B_NVFP4  = 1,  // Qwen4-35B-A3B-NVFP4 + DFlash2-FP8 + 27L ViT
     MAGNON_ARCH_MUSE_GLIMMER_30B = 2,  // Muse-Glimmer-1.5-30B-NVFP4 + DFlash2-NVFP4 + 50L ViT
+    MAGNON_ARCH_HYV4_FLASH       = 3,  // Hy4.1-flash-NVFP4 (42L Hybrid MLA+LatentMoE+Engram + DFly2.1)
 } MagnonModelArch;
 
 typedef enum MagnonKvDType {
@@ -233,6 +234,43 @@ MagnonStatus magnon_engine_scatter_chunk_async(
 
 // Sync both copy streams and immediately release temporary GPU scatter buffers (0 steady-state VRAM!).
 MagnonStatus magnon_engine_end_scatter(MagnonEngine* engine);
+
+// Stream-quantize BF16 [rows, cols] from pinned host staging -> GPU bounce ->
+// Block-32 MXFP8-E4M3 [rows, cols] + 128x4 swizzled UE8M0 [rows, cols/32] directly into GPU arena.
+// Requires rows % 128 == 0 and (cols / 32) % 4 == 0 (0 padding bytes, 0 extra steady-state VRAM).
+MagnonStatus magnon_engine_upload_bf16_as_mxfp8_async(
+    MagnonEngine* engine,
+    uint32_t dst_placement,
+    uint64_t dst_qdata_off,
+    uint64_t dst_scale_off,
+    const void* host_pinned_bf16,
+    int64_t rows,
+    int64_t cols,
+    int32_t stream_idx
+);
+
+// In-place GPU swizzle of pre-loaded linear UE8M0 scales [rows, cols/32] -> 128x4 Blackwell layout
+// using temporary scatter_bounce[stream_idx] (call BEFORE magnon_engine_end_scatter!).
+MagnonStatus magnon_engine_swizzle_ue8m0_inplace_async(
+    MagnonEngine* engine,
+    uint32_t dst_placement,
+    uint64_t dst_scale_off,
+    int64_t rows,
+    int64_t cols,
+    int32_t stream_idx
+);
+
+// Standalone GPU helper for `magnon export-quant`:
+// Quantizes host BF16 [rows, cols] -> host FP8-E4M3 [rows, cols] + host linear UE8M0 [rows, cols/32]
+// using the exact SM120 quantize_bf16_to_mxfp8_linear_sm120 kernel (bit-exact with online quantization).
+MagnonStatus magnon_quantize_bf16_to_mxfp8_linear(
+    int32_t device_id,
+    const void* host_bf16,
+    void* host_out_fp8,
+    void* host_out_ue8m0_lin,
+    int64_t rows,
+    int64_t cols
+);
 
 // Synchronize copy stream `stream_idx` before reusing its double-buffered pinned staging buffer
 MagnonStatus magnon_engine_sync_copy_stream(MagnonEngine* engine, int32_t stream_idx);

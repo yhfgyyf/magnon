@@ -24,7 +24,8 @@ use magnon_tokenizer::{
     ChatMessage, ChatTemplateOptions, ModelTokenizer, ParsedToolCall,
 };
 use magnon_vision::{
-    build_mrope_positions, build_multimodal_radix_keys, preprocess_image_urls_cached,
+    HY4_VIDEO_PAD_ID, build_hy4_mrope_positions, build_mrope_positions,
+    build_multimodal_radix_keys, preprocess_hy4_image_urls_cached, preprocess_image_urls_cached,
     preprocess_muse_image_urls_cached,
 };
 use serde::Deserialize;
@@ -161,10 +162,18 @@ fn extract_image_urls(messages: &[ChatMessage]) -> Vec<String> {
     for msg in messages {
         if let Some(Value::Array(parts)) = &msg.content {
             for part in parts {
-                if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+                if ty == "image_url" || part.get("image_url").is_some() {
                     if let Some(url) = part
                         .get("image_url")
                         .and_then(|iu| iu.get("url").and_then(Value::as_str).or_else(|| iu.as_str()))
+                    {
+                        urls.push(url.to_owned());
+                    }
+                } else if ty == "image" || part.get("image").is_some() {
+                    if let Some(url) = part
+                        .get("image")
+                        .and_then(|im| im.get("url").and_then(Value::as_str).or_else(|| im.as_str()))
                     {
                         urls.push(url.to_owned());
                     }
@@ -280,6 +289,7 @@ async fn expand_vision_tokens(
     urls: Vec<String>,
     image_pad_id: u32,
     is_muse: bool,
+    is_hy4: bool,
 ) -> anyhow::Result<(
     Vec<u32>,
     Option<Vec<u32>>,
@@ -290,7 +300,9 @@ async fn expand_vision_tokens(
         return Ok((raw_ids, None, None, Vec::new()));
     }
     tokio::task::spawn_blocking(move || {
-        let preps = if is_muse {
+        let preps = if is_hy4 {
+            preprocess_hy4_image_urls_cached(&urls)?
+        } else if is_muse {
             preprocess_muse_image_urls_cached(&urls)?
         } else {
             preprocess_image_urls_cached(&urls)?
@@ -300,13 +312,18 @@ async fn expand_vision_tokens(
         let mut merged_counts = Vec::with_capacity(preps.len());
         let mut image_hashes = Vec::with_capacity(preps.len());
         for prep in preps {
-            grids.push((prep.grid_t, prep.grid_h / 2, prep.grid_w / 2));
+            if is_hy4 {
+                grids.push((prep.grid_t, prep.grid_h / 2, prep.grid_w / 2 + 1));
+            } else {
+                grids.push((prep.grid_t, prep.grid_h / 2, prep.grid_w / 2));
+            }
             merged_counts.push(prep.num_merged_tokens);
             image_hashes.push(prep.image_hash);
             images.push(VisionImageInput {
                 image_hash: prep.image_hash,
                 patches_bf16: prep.patches_bf16,
                 num_patches: prep.num_patches,
+                num_merged_tokens: prep.num_merged_tokens,
                 grid_t: prep.grid_t,
                 grid_h: prep.grid_h,
                 grid_w: prep.grid_w,
@@ -335,7 +352,9 @@ async fn expand_vision_tokens(
                 expanded.push(id);
             }
         }
-        let pos3d = if is_muse {
+        let pos3d = if is_hy4 {
+            Some(build_hy4_mrope_positions(&expanded, image_pad_id, HY4_VIDEO_PAD_ID, &grids))
+        } else if is_muse {
             None // Muse-Glimmer text decoder uses 1D RoPE
         } else {
             Some(build_mrope_positions(&expanded, image_pad_id, &grids))
@@ -535,7 +554,7 @@ async fn chat_completions(
 
     let img_urls = extract_image_urls(&req.messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer(), st.tokenizer.is_hy4_flash()).await {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -571,7 +590,7 @@ async fn chat_completions(
         u64::from_le_bytes(u.as_bytes()[..8].try_into().unwrap())
     });
     let stops = parse_stop_strings(&req.stop);
-    let thinking_enabled = effective_effort != "off";
+    let thinking_enabled = effective_effort != "off" && effective_effort != "no_think";
     let has_tools = req.tools.as_ref().map_or(false, |t| !t.is_empty());
 
     let gen_req = GenerationRequest {
@@ -1899,7 +1918,7 @@ async fn responses_api(
 
     let img_urls = extract_image_urls(&messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer(), st.tokenizer.is_hy4_flash()).await {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -1985,7 +2004,7 @@ async fn responses_api(
         }
     };
 
-    let thinking_enabled = effective_effort != "off";
+    let thinking_enabled = effective_effort != "off" && effective_effort != "no_think";
     if req.stream.unwrap_or(false) {
         let tok = st.tokenizer.clone();
         let (sse_tx, sse_rx) =
@@ -3424,7 +3443,7 @@ async fn anthropic_count_tokens(
     };
     let img_urls = extract_image_urls(&messages);
     let (prompt_tokens, _, _, _) =
-        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer(), st.tokenizer.is_hy4_flash()).await {
         Ok(v) => v,
         Err(e) => {
             return anthropic_error(
@@ -3488,7 +3507,7 @@ async fn anthropic_messages(
 
     let img_urls = extract_image_urls(&messages);
     let (prompt_tokens, radix_keys, positions_3d, vision_images) =
-        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer()).await {
+        match expand_vision_tokens(raw_ids, img_urls, st.tokenizer.image_pad_id(), st.tokenizer.is_muse_glimmer(), st.tokenizer.is_hy4_flash()).await {
             Ok(v) => v,
             Err(e) => {
                 return anthropic_error(
@@ -3524,7 +3543,7 @@ async fn anthropic_messages(
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    let thinking_enabled = effective_effort != "off";
+    let thinking_enabled = effective_effort != "off" && effective_effort != "no_think";
 
     let gen_req = GenerationRequest {
         req_id: msg_id.clone(),

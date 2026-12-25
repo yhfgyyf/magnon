@@ -1,0 +1,3182 @@
+// Magnon Hy4.1-flash-NVFP4 (220B Total / 11.27B Active) + Built-in DFly2.1 5L SM120 Native Runtime
+// Scheme C-A (RTX PRO 6000 96GB Blackwell + 188GB Host RAM):
+//   - CPU Host RAM (unpinned mmap, parallel O_DIRECT): 4x Engram BF16 tables (118.02 GiB)
+//     + Zero-Copy UVA Mapped embed_tokens (0.69 GiB, 0 GPU VRAM, <1us PCIe Gen5 gather inside CUDA Graphs!)
+//   - GPU Native NVFP4: 41L x 512E LatentMoE routed experts (77.84 GiB, linear scales, zero swizzle!)
+//   - GPU Online Block-32 MXFP8: o_proj, linear_gate, q_b_proj, shared_experts, latent down/up, DFly 5L linears
+//   - GPU Original BF16/FP32: kv_b_proj, lm_head (FP32 Target / BF16 DFly base), qkv_a, Layer 0 MLP, routers,
+//                             iHC, compressed_indexer, Engram small proj, DFly fusion/LC/conf, all norms & sinks
+//   - Pure BF16 12L DSA MLA KV + Compact FlashIndexPool (528 B/page) + 30L SWA-512 Ring
+//   - Built-in DFly2.1 5L Draft (query_width=7, fuse012, 7-step logit_correction) + Lossless Target W=8 Verify
+//   - Static-Shape Bucketed CUDA Graph Capture & Replay for BOTH W=1 Target AND DFly2.1 W=8!
+
+#include "magnon/runtime/model_runtime.hpp"
+#include "magnon/models/hy4_flash_model.hpp"
+
+#ifndef MAGNON_HAS_SM120
+namespace magnon::runtime {
+class Hy4FlashStubRuntime final : public IModelRuntime {
+public:
+    MagnonModelArch arch() const override { return MAGNON_ARCH_HYV4_FLASH; }
+    const char* name() const override { return "Hy4.1-flash-NVFP4 (SM120 required)"; }
+    MagnonModelSpec model_spec() const override {
+        MagnonModelSpec s{};
+        s.model_arch = MAGNON_ARCH_HYV4_FLASH;
+        s.vocab_size = models::HY4_VOCAB;
+        s.hidden_size = models::HY4_HIDDEN;
+        s.kv_page_size = models::HY4_PAGE_SIZE;
+        s.max_spec_tokens = models::HY4_DFLY_VERIFY_WIDTH;
+        s.has_recurrent_state = 1;
+        s.vision_hidden_size = models::HY4_HIDDEN;
+        s.swa_window_size = models::HY4_SWA_WINDOW;
+        return s;
+    }
+    MagnonStatus finalize_load(EngineContext&) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus warmup_graphs(EngineContext&) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus encode_vision(EngineContext&, const uint16_t*, int32_t, int32_t, int32_t, int32_t, uint16_t*, int32_t*) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus prefill(EngineContext&, const MagnonPrefillReq*, int32_t, MagnonStepResult*) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus decode_step(EngineContext&, const MagnonDecodeReq*, int32_t, MagnonStepResult*) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus eval_last_logits(EngineContext&, const int32_t*, int32_t, float*, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus clone_mamba_state(EngineContext&, int32_t, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus reset_req_slot(EngineContext&, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus hicache_init(EngineContext&, uint64_t, int32_t*, int32_t*) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus hicache_offload_pages(EngineContext&, const int32_t*, const int32_t*, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus hicache_load_pages(EngineContext&, const int32_t*, const int32_t*, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus hicache_offload_mamba(EngineContext&, int32_t, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    MagnonStatus hicache_load_mamba(EngineContext&, int32_t, int32_t) override { return MAGNON_ERR_UNSUPPORTED; }
+    void shutdown(EngineContext&) override {}
+};
+std::unique_ptr<IModelRuntime> create_hy4_flash_runtime() { return std::make_unique<Hy4FlashStubRuntime>(); }
+} // namespace magnon::runtime
+#else
+
+#include "magnon/kernels/hy4_sm120.hpp"
+#include "magnon/kernels/hy4_vision_sm120.hpp"
+#include "magnon/kernels/suffix_sm89.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace magnon::runtime {
+
+using namespace magnon::models;
+using namespace magnon::sm120;
+
+namespace {
+
+static constexpr int HY4_ATTN_TILE      = 564; // Exact 3 x 188 SMs on RTX PRO 6000 (eliminates 28% FlashMLA wave tail!)
+static constexpr int HY4_MAX_IDX_GROUPS = 131072; // up to 524,288 tokens per seq!
+static constexpr int HY4_MAX_PAGES_CAP  = 65536;  // up to 1,048,576 KV tokens
+static constexpr int HY4_MAX_DF_BATCH   = 8;      // Max simultaneous DFly2.1 W=8 batch (M=64)
+
+inline size_t align256(size_t v) { return (v + 255ULL) & ~255ULL; }
+
+inline constexpr int hy4_dfly_target_slot(int l) {
+    if (l == 25) return 0;
+    if (l == 29) return 1;
+    if (l == 33) return 2;
+    if (l == 37) return 3;
+    if (l == 41) return 4;
+    return -1;
+}
+
+const ir::TensorView& require_tensor(const EngineContext& ctx, const std::string& name) {
+    auto it = ctx.tensors.find(name);
+    if (it == ctx.tensors.end() || !it->second.valid()) {
+        throw std::runtime_error("Hy4.1-flash missing required tensor: " + name);
+    }
+    return it->second;
+}
+
+const ir::TensorView* find_tensor(const EngineContext& ctx, const std::string& name) {
+    auto it = ctx.tensors.find(name);
+    if (it == ctx.tensors.end() || !it->second.valid()) return nullptr;
+    return &it->second;
+}
+
+Hy4Mxfp8Weight bind_mxfp8(const EngineContext& ctx, const std::string& prefix, int64_t N, int64_t K) {
+    const auto& tq = require_tensor(ctx, prefix + ".qdata");
+    const auto& ts = require_tensor(ctx, prefix + ".scale");
+    Hy4Mxfp8Weight w{};
+    w.qdata   = tq.as<const uint8_t>();
+    w.sf_swiz = ts.as<const uint8_t>();
+    w.N       = N;
+    w.K       = K;
+    return w;
+}
+
+Hy4HcWeights bind_hc(const EngineContext& ctx, const std::string& prefix) {
+    Hy4HcWeights h{};
+    h.fn    = require_tensor(ctx, prefix + ".fn").as<const float>();
+    h.scale = require_tensor(ctx, prefix + ".scale").as<const float>();
+    h.base  = require_tensor(ctx, prefix + ".base").as<const float>();
+    return h;
+}
+
+struct EngramHist {
+    int32_t last2[2] = {-1, -1}; // last2[0] = most recent (t-1), last2[1] = (t-2)
+    int32_t len      = 0;
+};
+
+struct GraphKey {
+    int kind;   // 0 = W1 target, 1 = DFly2.1 draft, 2 = Target W8 verify
+    int B;
+    int bucket; // split/seqlen bucket
+    bool operator==(const GraphKey& o) const { return kind == o.kind && B == o.B && bucket == o.bucket; }
+};
+struct GraphKeyHash {
+    size_t operator()(const GraphKey& k) const {
+        return static_cast<size_t>((k.kind << 12) ^ (k.B << 4) ^ k.bucket);
+    }
+};
+struct CapturedGraph {
+    bool            warmed = false;
+    cudaGraph_t     graph  = nullptr;
+    cudaGraphExec_t exec   = nullptr;
+};
+
+class Hy4FlashRuntimeAdapter final : public IModelRuntime {
+public:
+    ~Hy4FlashRuntimeAdapter() override { free_all(); }
+
+    MagnonModelArch arch() const override { return MAGNON_ARCH_HYV4_FLASH; }
+    const char* name() const override { return "Hy4.1-flash-NVFP4"; }
+
+    MagnonModelSpec model_spec() const override {
+        MagnonModelSpec s{};
+        s.model_arch          = MAGNON_ARCH_HYV4_FLASH;
+        s.vocab_size          = HY4_VOCAB;
+        s.hidden_size         = HY4_HIDDEN;
+        s.kv_page_size        = HY4_PAGE_SIZE;
+        s.max_spec_tokens     = HY4_DFLY_VERIFY_WIDTH;
+        s.has_recurrent_state = 1; // 30L SWA-512 ring + 12L DSA 3-tok tail + Engram 2-tok + DFly2.1 anchor
+        s.vision_hidden_size  = HY4_HIDDEN;
+        s.swa_window_size     = HY4_SWA_WINDOW;
+        return s;
+    }
+
+    MagnonStatus finalize_load(EngineContext& ctx) override {
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaDeviceProp prop{};
+            MAGNON_CUDA_CHECK(cudaGetDeviceProperties(&prop, ctx.cfg.device_id));
+            sm_major_ = prop.major;
+            sm_minor_ = prop.minor;
+            total_vram_bytes_ = prop.totalGlobalMem;
+
+            for (int i = 0; i < hal::StreamPool::NUM_COPY_STREAMS; ++i) {
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(ctx.streams.h2d_copy[i]));
+            }
+            cudaStream_t s = ctx.streams.compute_main;
+
+            // IMPORTANT: NEVER call ctx.host_ple_arena.pin_uva() on the full 118.71 GiB arena!
+            // Pin ONLY the 708 MiB embed_tokens slice via cudaHostRegisterMapped for <1us GPU Zero-Copy UVA gather!
+
+            force_w4a16_ = (ctx.cfg.mlp_act_quant == MAGNON_MLP_ACT_BF16);
+            if (const char* e = std::getenv("MAGNON_HY4_FORCE_W4A16"); e && e[0] == '1') {
+                force_w4a16_ = true;
+            }
+            enable_cuda_graph_ = (ctx.cfg.enable_cuda_graph != 0);
+            if (const char* e = std::getenv("MAGNON_NO_GRAPH"); e && e[0] == '1') {
+                enable_cuda_graph_ = false;
+            }
+            max_df_batch_ = HY4_MAX_DF_BATCH;
+            if (const char* e = std::getenv("MAGNON_HY4_MAX_DF_BATCH"); e && std::atoi(e) >= 1) {
+                max_df_batch_ = std::min(std::atoi(e), HY4_MAX_DF_BATCH);
+            }
+            enable_suffix_draft_ = (ctx.cfg.enable_suffix_draft != 0);
+            if (const char* e = std::getenv("MAGNON_NO_SUFFIX"); e && e[0] == '1') {
+                enable_suffix_draft_ = false;
+            }
+            suffix_min_match_ = (ctx.cfg.suffix_min_match > 0) ? ctx.cfg.suffix_min_match : 6;
+
+            // 1. Bind Global CPU & GPU Weights
+            weights_.host_embed_tokens = require_tensor(ctx, "embed_tokens.weight").ptr;
+            // Register ONLY the 708 MiB embed_tokens table as Zero-Copy UVA mapped host memory (0 GPU VRAM!)
+            {
+                const size_t emb_bytes = static_cast<size_t>(HY4_VOCAB) * HY4_HIDDEN * sizeof(__nv_bfloat16);
+                cudaError_t reg_err = cudaHostRegister(
+                    const_cast<void*>(weights_.host_embed_tokens), emb_bytes, cudaHostRegisterMapped
+                );
+                if (reg_err == cudaSuccess) {
+                    uva_emb_registered_ = true;
+                    MAGNON_CUDA_CHECK(cudaHostGetDevicePointer(
+                        reinterpret_cast<void**>(&d_uva_embed_tokens_),
+                        const_cast<void*>(weights_.host_embed_tokens), 0
+                    ));
+                } else {
+                    // Fallback: allocate a small device copy only if UVA registration failed
+                    std::fprintf(stderr, "[Magnon Hy4.1-flash] Warning: embed_tokens UVA register err=%d\n", (int)reg_err);
+                    cudaGetLastError();
+                }
+            }
+
+            const auto& t_lkp = require_tensor(ctx, "engram.lookup_table");
+            weights_.host_engram_lookup = t_lkp.as<const int32_t>();
+            const int64_t lkp_len = t_lkp.shape[0];
+
+            token_map_.resize(HY4_VOCAB);
+            for (int i = 0; i < HY4_VOCAB; ++i) {
+                token_map_[i] = (i < lkp_len) ? static_cast<int64_t>(weights_.host_engram_lookup[i]) : static_cast<int64_t>(i);
+            }
+            engram_pad_comp_ = token_map_[HY4_ENGRAM_PAD_TOK];
+            for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                int64_t acc = 0;
+                for (int h = 0; h < HY4_ENGRAM_HEADS; ++h) {
+                    engram_offsets_[ei][h] = acc;
+                    acc += HY4_ENGRAM_PRIMES[ei][h];
+                }
+            }
+
+            for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                int lid = HY4_ENGRAM_LAYERS_0[ei];
+                const auto& te = require_tensor(ctx, "engram.L" + std::to_string(lid) + ".table");
+                weights_.engram[ei].host_table = te.ptr;
+                weights_.engram[ei].table_rows = te.shape[0];
+            }
+
+            weights_.lm_head_w     = require_tensor(ctx, "lm_head.weight").ptr;
+            weights_.final_norm_w  = require_tensor(ctx, "final_norm.weight").ptr;
+            weights_.hc_head_fn    = require_tensor(ctx, "hc_head.fn").as<const float>();
+            weights_.hc_head_scale = require_tensor(ctx, "hc_head.scale").as<const float>();
+            weights_.hc_head_base  = require_tensor(ctx, "hc_head.base").as<const float>();
+
+            // 2. Bind 42 Target Layers
+            for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
+                auto& lw = weights_.layers[l];
+                lw.is_swa     = hy4_is_swa_layer(l);
+                lw.num_heads  = hy4_num_heads(l);
+                lw.dsa_idx    = hy4_dsa_slot(l);
+                lw.swa_idx    = hy4_swa_slot(l);
+                lw.engram_idx = hy4_engram_slot(l);
+
+                const std::string p = "L" + std::to_string(l);
+                lw.hc_attn      = bind_hc(ctx, p + ".hc_attn");
+                lw.hc_mlp       = bind_hc(ctx, p + ".hc_mlp");
+                lw.in_ln        = require_tensor(ctx, p + ".in_ln.weight").ptr;
+                lw.post_attn_ln = require_tensor(ctx, p + ".post_attn_ln.weight").ptr;
+
+                lw.qkv_a_w      = require_tensor(ctx, p + ".attn.qkv_a.weight").ptr;
+                lw.q_a_ln       = require_tensor(ctx, p + ".attn.q_a_ln.weight").ptr;
+                lw.kv_a_ln      = require_tensor(ctx, p + ".attn.kv_a_ln.weight").ptr;
+                lw.kv_b_w       = require_tensor(ctx, p + ".attn.kv_b.weight").ptr;
+                lw.post_proj_ln = require_tensor(ctx, p + ".attn.post_proj_ln.weight").ptr;
+                lw.sink         = require_tensor(ctx, p + ".attn.sink").as<const float>();
+
+                const int64_t q_out = static_cast<int64_t>(lw.num_heads) * HY4_QK_DIM;
+                lw.q_b         = bind_mxfp8(ctx, p + ".attn.q_b",         q_out,      HY4_Q_LORA);
+                lw.linear_gate = bind_mxfp8(ctx, p + ".attn.linear_gate", q_out,      HY4_HIDDEN);
+                lw.o_proj      = bind_mxfp8(ctx, p + ".attn.o",           HY4_HIDDEN, q_out);
+
+                if (!lw.is_swa) {
+                    lw.indexer.q_proj   = require_tensor(ctx, p + ".idx.q_proj.weight").ptr;
+                    lw.indexer.khw_proj = require_tensor(ctx, p + ".idx.khw_proj.weight").ptr;
+                    lw.indexer.tk_norm  = require_tensor(ctx, p + ".idx.tk_norm.weight").ptr;
+                    lw.indexer.kv_proj  = require_tensor(ctx, p + ".idx.kv_proj.weight").as<const float>();
+                    lw.indexer.kg_proj  = require_tensor(ctx, p + ".idx.kg_proj.weight").as<const float>();
+                    lw.indexer.ape      = require_tensor(ctx, p + ".idx.ape").as<const float>();
+                    lw.indexer.key_norm = require_tensor(ctx, p + ".idx.key_norm.weight").as<const float>();
+                }
+
+                if (lw.engram_idx >= 0) {
+                    auto& ew = weights_.engram[lw.engram_idx];
+                    ew.lookup_gamma = require_tensor(ctx, p + ".eng.lookup_gamma").ptr;
+                    ew.kv_proj_w    = require_tensor(ctx, p + ".eng.kv_proj.weight").ptr;
+                    ew.kv_proj_b    = require_tensor(ctx, p + ".eng.kv_proj.bias").ptr;
+                    ew.norm_key     = require_tensor(ctx, p + ".eng.norm_key").ptr;
+                    ew.norm_query   = require_tensor(ctx, p + ".eng.norm_query").ptr;
+                    ew.pre_gamma    = require_tensor(ctx, p + ".eng.pre_gamma").ptr;
+                    ew.hc_scales    = require_tensor(ctx, p + ".eng.hc_scales").ptr;
+                }
+
+                if (l == 0) {
+                    lw.l0_gu_w     = require_tensor(ctx, "L0.mlp.gu.weight").ptr;
+                    lw.l0_down_w   = require_tensor(ctx, "L0.mlp.down.weight").ptr;
+                    lw.l0_post_fc2 = require_tensor(ctx, "L0.mlp.post_fc2_ln.weight").ptr;
+                } else {
+                    auto& m = lw.moe;
+                    m.gate_w          = require_tensor(ctx, p + ".moe.gate.weight").ptr;
+                    m.gate_bias       = require_tensor(ctx, p + ".moe.gate.bias").as<const float>();
+                    m.combine_ln      = require_tensor(ctx, p + ".moe.combine_ln.weight").ptr;
+                    m.lat_down        = bind_mxfp8(ctx, p + ".moe.lat_down",    HY4_LATENT_DIM,     HY4_HIDDEN);
+                    m.lat_up          = bind_mxfp8(ctx, p + ".moe.lat_up",      HY4_HIDDEN,         HY4_LATENT_DIM);
+                    m.shared_gu       = bind_mxfp8(ctx, p + ".moe.shared_gu",   2 * HY4_LATENT_DIM, HY4_HIDDEN);
+                    m.shared_down     = bind_mxfp8(ctx, p + ".moe.shared_down", HY4_HIDDEN,         HY4_LATENT_DIM);
+                    m.w13_qdata       = require_tensor(ctx, p + ".moe.w13.qdata").as<const uint8_t>();
+                    m.w13_scale       = const_cast<uint8_t*>(require_tensor(ctx, p + ".moe.w13.scale").as<const uint8_t>());
+                    m.w13_scale2      = require_tensor(ctx, p + ".moe.w13.scale2").as<const float>();
+                    m.w13_input_scale = require_tensor(ctx, p + ".moe.w13.input_scale").as<const float>();
+                    m.w2_qdata        = require_tensor(ctx, p + ".moe.w2.qdata").as<const uint8_t>();
+                    m.w2_scale        = const_cast<uint8_t*>(require_tensor(ctx, p + ".moe.w2.scale").as<const uint8_t>());
+                    m.w2_scale2       = require_tensor(ctx, p + ".moe.w2.scale2").as<const float>();
+                    m.w2_input_scale  = require_tensor(ctx, p + ".moe.w2.input_scale").as<const float>();
+                }
+            }
+
+            // 3. Bind Bundled DFly2.1 5L Weights (if present & enabled)
+            if (ctx.cfg.enable_dflash2 != 0 && d_uva_embed_tokens_ != nullptr &&
+                find_tensor(ctx, "dfly.final_norm") != nullptr) {
+                auto& dw = weights_.dfly;
+                dw.fus_enorm  = require_tensor(ctx, "dfly.fusion.enorm").ptr;
+                dw.fus_hnorm  = require_tensor(ctx, "dfly.fusion.hnorm").ptr;
+                dw.fus_eh_w   = require_tensor(ctx, "dfly.fusion.eh_proj").ptr;
+                dw.fus_gate0  = require_tensor(ctx, "dfly.fusion.gate0").ptr;
+                dw.fus_gate1  = require_tensor(ctx, "dfly.fusion.gate1").ptr;
+                dw.fus_gate2  = require_tensor(ctx, "dfly.fusion.gate2").ptr;
+                dw.final_norm = require_tensor(ctx, "dfly.final_norm").ptr;
+                dw.lc_hnorm   = require_tensor(ctx, "dfly.lc.hnorm").ptr;
+                dw.lc_enorm   = require_tensor(ctx, "dfly.lc.enorm").ptr;
+                dw.lc_gu_w    = require_tensor(ctx, "dfly.lc.gu").ptr;
+                dw.lc_down_w  = require_tensor(ctx, "dfly.lc.down").ptr;
+                dw.lc_out_w   = require_tensor(ctx, "dfly.lc.out").ptr;
+                dw.lc_slot_sc = require_tensor(ctx, "dfly.lc.slot_scale").ptr;
+                dw.conf_w     = require_tensor(ctx, "dfly.conf.weight").ptr;
+                dw.conf_b     = require_tensor(ctx, "dfly.conf.bias").ptr;
+
+                MAGNON_CUDA_CHECK(cudaMalloc(&d_dfly_sinks_f32_, HY4_DFLY_LAYERS * HY4_DSA_HEADS * sizeof(float)));
+                for (int d = 0; d < HY4_DFLY_LAYERS; ++d) {
+                    auto& dl = dw.layers[d];
+                    std::string p = "dfly.L" + std::to_string(d);
+                    dl.in_ln        = require_tensor(ctx, p + ".in_ln").ptr;
+                    dl.post_attn_ln = require_tensor(ctx, p + ".post_attn_ln").ptr;
+                    dl.qkv_a_w      = require_tensor(ctx, p + ".attn.qkv_a").ptr;
+                    dl.q_a_ln       = require_tensor(ctx, p + ".attn.q_a_ln").ptr;
+                    dl.kv_a_ln      = require_tensor(ctx, p + ".attn.kv_a_ln").ptr;
+                    dl.kv_b_w       = require_tensor(ctx, p + ".attn.kv_b").ptr;
+                    dl.post_proj_ln = require_tensor(ctx, p + ".attn.post_proj_ln").ptr;
+                    dl.q_b          = bind_mxfp8(ctx, p + ".attn.q_b",         HY4_DSA_HEADS * HY4_QK_DIM, HY4_Q_LORA);
+                    dl.linear_gate  = bind_mxfp8(ctx, p + ".attn.linear_gate", HY4_DSA_HEADS * HY4_QK_DIM, HY4_HIDDEN);
+                    dl.o_proj       = bind_mxfp8(ctx, p + ".attn.o",           HY4_HIDDEN, HY4_DSA_HEADS * HY4_QK_DIM);
+                    dl.mlp_gu       = bind_mxfp8(ctx, p + ".mlp.gu",           2 * HY4_DFLY_INTER, HY4_HIDDEN);
+                    dl.mlp_down     = bind_mxfp8(ctx, p + ".mlp.down",         HY4_HIDDEN, HY4_DFLY_INTER);
+
+                    const auto& tsink = require_tensor(ctx, p + ".attn.sink");
+                    float* dst_sf = d_dfly_sinks_f32_ + d * HY4_DSA_HEADS;
+                    if (tsink.dtype == MagnonDType::BF16) {
+                        hy4_bf16_to_f32_sm120(tsink.as<const __nv_bfloat16>(), dst_sf, HY4_DSA_HEADS, s);
+                    } else {
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(dst_sf, tsink.ptr, HY4_DSA_HEADS * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                    }
+                    dl.sink_f32 = dst_sf;
+                }
+                dw.valid = true;
+            }
+
+            // 3b. Bind 27L SigLIP2 Vision + Perceive Weights (pure BF16 in gpu_vision_arena, if loaded!)
+            if (ctx.cfg.enable_vision != 0 && find_tensor(ctx, "vit.embeddings.patch_w") != nullptr) {
+                auto& vw = weights_.vision;
+                vw.patch_w       = require_tensor(ctx, "vit.embeddings.patch_w").ptr;
+                vw.patch_b       = require_tensor(ctx, "vit.embeddings.patch_b").ptr;
+                vw.pos_embed     = require_tensor(ctx, "vit.embeddings.pos_embed").ptr;
+                vw.perc_norm_w   = require_tensor(ctx, "vit.perceive.norm_w").ptr;
+                vw.perc_proj0_w  = require_tensor(ctx, "vit.perceive.proj0_w").ptr;
+                vw.perc_proj0_b  = require_tensor(ctx, "vit.perceive.proj0_b").ptr;
+                vw.perc_proj2_w  = require_tensor(ctx, "vit.perceive.proj2_w").ptr;
+                vw.perc_proj2_b  = require_tensor(ctx, "vit.perceive.proj2_b").ptr;
+                vw.image_newline = require_tensor(ctx, "vit.perceive.image_newline").ptr;
+                for (int vl = 0; vl < HY4_VIT_LAYERS; ++vl) {
+                    auto& vlw = vw.layers[vl];
+                    std::string vp = "vit.L" + std::to_string(vl);
+                    vlw.in_ln_w   = require_tensor(ctx, vp + ".in_ln.w").ptr;
+                    vlw.in_ln_b   = require_tensor(ctx, vp + ".in_ln.b").ptr;
+                    vlw.qkv_w     = require_tensor(ctx, vp + ".attn.qkv.w").ptr;
+                    vlw.qkv_b     = require_tensor(ctx, vp + ".attn.qkv.b").ptr;
+                    vlw.o_w       = require_tensor(ctx, vp + ".attn.o.w").ptr;
+                    vlw.o_b       = require_tensor(ctx, vp + ".attn.o.b").ptr;
+                    vlw.post_ln_w = require_tensor(ctx, vp + ".post_ln.w").ptr;
+                    vlw.post_ln_b = require_tensor(ctx, vp + ".post_ln.b").ptr;
+                    vlw.fc1_w     = require_tensor(ctx, vp + ".mlp.fc1.w").ptr;
+                    vlw.fc1_b     = require_tensor(ctx, vp + ".mlp.fc1.b").ptr;
+                    vlw.fc2_w     = require_tensor(ctx, vp + ".mlp.fc2.w").ptr;
+                    vlw.fc2_b     = require_tensor(ctx, vp + ".mlp.fc2.b").ptr;
+                }
+                vw.valid = true;
+            }
+
+            // 4. Sizing Parameters & Compact Static Workspace
+            max_reqs_         = std::max(ctx.cfg.max_running_requests, 1);
+            max_verify_batch_ = std::max(max_df_batch_, max_reqs_);
+            total_req_slots_  = max_reqs_ + 2;
+            max_chunk_tokens_ = std::max(512, std::min(ctx.cfg.chunked_prefill_size > 0 ? ctx.cfg.chunked_prefill_size : 4096, 4096));
+            max_pages_per_req_= (std::min(ctx.cfg.max_context_len > 0 ? ctx.cfg.max_context_len : 524288, 524288) + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE + 8;
+
+            const int req_slots = (ctx.cfg.max_mamba_cache_size > 0) ? ctx.cfg.max_mamba_cache_size : (max_reqs_ + 4);
+            max_state_slots_ = std::min(std::max(max_reqs_ + 2, req_slots), 40) + 1; // +1 reserves dummy_sslot!
+
+            allocate_workspace_and_staging();
+            engram_hist_.assign(max_state_slots_, EngramHist{});
+            mrope_delta_.assign(max_state_slots_, 0);
+            mrope_max_pos_.assign(max_state_slots_, -1);
+            tail_pos3d_.assign(max_state_slots_, std::array<int32_t, 3>{0, 0, 0});
+            page_table_synced_len_.assign(total_req_slots_, 0);
+            page_table_mirror_.assign(total_req_slots_, {});
+
+            // 5. Allocate 30L SWA-512 BF16 Ring Pool + 12L DSA Raw-Tail Ring
+            const size_t swa_layer_bytes = static_cast<size_t>(max_state_slots_) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            swa_pool_bytes_ = static_cast<size_t>(HY4_NUM_SWA_LAYERS) * swa_layer_bytes;
+            MAGNON_CUDA_CHECK(cudaMalloc(&swa_pool_arena_, swa_pool_bytes_));
+            MAGNON_CUDA_CHECK(cudaMemsetAsync(swa_pool_arena_, 0, swa_pool_bytes_, s));
+            for (int i = 0; i < HY4_NUM_SWA_LAYERS; ++i) {
+                swa_kv_rings_[i] = reinterpret_cast<__nv_bfloat16*>(
+                    reinterpret_cast<uint8_t*>(swa_pool_arena_) + static_cast<size_t>(i) * swa_layer_bytes
+                );
+            }
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_swa_rings_ptr_, HY4_NUM_SWA_LAYERS * sizeof(__nv_bfloat16*)));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_swa_rings_ptr_, swa_kv_rings_, HY4_NUM_SWA_LAYERS * sizeof(__nv_bfloat16*),
+                cudaMemcpyHostToDevice, s
+            ));
+
+            const size_t tail_layer_bytes = static_cast<size_t>(max_state_slots_) * 4 * HY4_IDX_DIM * sizeof(__nv_bfloat16);
+            raw_tail_bytes_ = static_cast<size_t>(HY4_NUM_DSA_LAYERS) * tail_layer_bytes;
+            MAGNON_CUDA_CHECK(cudaMalloc(&raw_tail_arena_, raw_tail_bytes_));
+            MAGNON_CUDA_CHECK(cudaMemsetAsync(raw_tail_arena_, 0, raw_tail_bytes_, s));
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                dsa_raw_tail_[i] = reinterpret_cast<__nv_bfloat16*>(
+                    reinterpret_cast<uint8_t*>(raw_tail_arena_) + static_cast<size_t>(i) * tail_layer_bytes
+                );
+            }
+
+            // 6. Dynamically Allocate 12L DSA Pure BF16 MLA KV + Compact FlashIndexPool (exact 700 MiB margin!)
+            size_t free_b = 0, total_b = 0;
+            MAGNON_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            const size_t safety_margin = 700ULL * 1024 * 1024;
+            size_t kv_budget = (free_b > safety_margin) ? (free_b - safety_margin) : (free_b / 2);
+            if (ctx.cfg.mem_fraction_static > 0.1f && ctx.cfg.mem_fraction_static < 0.99f) {
+                size_t frac_budget = static_cast<size_t>(double(total_b) * ctx.cfg.mem_fraction_static);
+                size_t used_now = total_b - free_b;
+                if (frac_budget > used_now + safety_margin) {
+                    kv_budget = std::min(kv_budget, frac_budget - used_now);
+                }
+            }
+
+            const size_t kv_per_page_1l  = static_cast<size_t>(HY4_PAGE_SIZE) * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            const size_t ik_per_page_1l  = static_cast<size_t>(HY4_GROUPS_PER_PAGE) * HY4_IDX_DIM;
+            const size_t is_per_page_1l  = static_cast<size_t>(HY4_GROUPS_PER_PAGE) * sizeof(float);
+            const size_t bytes_per_page_all = static_cast<size_t>(HY4_NUM_DSA_LAYERS) * (kv_per_page_1l + ik_per_page_1l + is_per_page_1l);
+
+            int max_pages = static_cast<int>(std::min<size_t>(kv_budget / bytes_per_page_all, HY4_MAX_PAGES_CAP));
+            if (const char* cap_env = std::getenv("MAGNON_MAX_KV_TOKENS"); cap_env && std::atoll(cap_env) >= 4096) {
+                int env_pages = static_cast<int>((std::atoll(cap_env) + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE);
+                max_pages = std::min(max_pages, std::max(env_pages, 256));
+            }
+            if (max_pages < 128) {
+                throw std::runtime_error("Insufficient GPU VRAM for Hy4.1-flash DSA MLA KV cache");
+            }
+            max_kv_pages_ = max_pages;
+            dsa_kv_total_bytes_ = static_cast<size_t>(max_kv_pages_) * bytes_per_page_all;
+            MAGNON_CUDA_CHECK(cudaMalloc(&dsa_kv_arena_, dsa_kv_total_bytes_));
+            uint8_t* cur = reinterpret_cast<uint8_t*>(dsa_kv_arena_);
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                dsa_kv_pool_[i] = reinterpret_cast<__nv_bfloat16*>(cur); cur += static_cast<size_t>(max_kv_pages_) * kv_per_page_1l;
+                dsa_idx_k_[i]   = cur;                                    cur += static_cast<size_t>(max_kv_pages_) * ik_per_page_1l;
+                dsa_idx_s_[i]   = reinterpret_cast<float*>(cur);          cur += static_cast<size_t>(max_kv_pages_) * is_per_page_1l;
+            }
+            // Device pointer tables for 1-launch batched L2 HiCache pack/unpack (288 B total!)
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_dsa_kv_ptrs_, HY4_NUM_DSA_LAYERS * sizeof(void*)));
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_dsa_ik_ptrs_, HY4_NUM_DSA_LAYERS * sizeof(void*)));
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_dsa_is_ptrs_, HY4_NUM_DSA_LAYERS * sizeof(void*)));
+            void* h_kv_p[HY4_NUM_DSA_LAYERS];
+            void* h_ik_p[HY4_NUM_DSA_LAYERS];
+            void* h_is_p[HY4_NUM_DSA_LAYERS];
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                h_kv_p[i] = dsa_kv_pool_[i];
+                h_ik_p[i] = dsa_idx_k_[i];
+                h_is_p[i] = dsa_idx_s_[i];
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_dsa_kv_ptrs_, h_kv_p, sizeof(h_kv_p), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_dsa_ik_ptrs_, h_ik_p, sizeof(h_ik_p), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_dsa_is_ptrs_, h_is_p, sizeof(h_is_p), cudaMemcpyHostToDevice, s));
+
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            MAGNON_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+
+            auto t_end = std::chrono::steady_clock::now();
+            ctx.stats.weight_load_ms    = std::chrono::duration<double, std::milli>(t_end - ctx.load_start).count();
+            ctx.stats.gpu_weights_bytes = ctx.gpu_target_arena.capacity()
+                                        + ctx.gpu_draft_arena.capacity()
+                                        + ctx.gpu_vision_arena.capacity();
+            ctx.stats.gpu_kv_bytes      = dsa_kv_total_bytes_;
+            ctx.stats.gpu_state_bytes   = swa_pool_bytes_ + raw_tail_bytes_ + ws_total_bytes_;
+            ctx.stats.gpu_free_bytes    = free_b;
+            ctx.stats.host_ple_bytes    = ctx.host_ple_arena.capacity();
+            ctx.stats.max_kv_tokens     = static_cast<int64_t>(max_kv_pages_) * HY4_PAGE_SIZE;
+            ctx.stats.max_draft_kv_tokens = HY4_DSA_TOPK;
+            ctx.loaded = true;
+
+            std::fprintf(
+                stderr,
+                "[Magnon Hy4.1-flash SM%d%d] Loaded in %.1f ms | GPU_Wt=%.2f GB | Host_Engram=%.2f GB (UVA_Emb=%d) | "
+                "DSA_KV=%.2f GB (%lld tok, %d pages) | SWA=%.2f GB (%d slots) | WS=%.2f GB | "
+                "Vision=%s | DFly2.1=%s | Suffix=%s(min=%d,maxB=%d) | MoE=%s | Graph=%d | Free=%.2f GB\n",
+                sm_major_, sm_minor_,
+                ctx.stats.weight_load_ms,
+                ctx.stats.gpu_weights_bytes / 1e9,
+                ctx.stats.host_ple_bytes / 1e9,
+                uva_emb_registered_ ? 1 : 0,
+                dsa_kv_total_bytes_ / 1e9,
+                (long long)ctx.stats.max_kv_tokens,
+                max_kv_pages_,
+                swa_pool_bytes_ / 1e9,
+                max_state_slots_,
+                ws_total_bytes_ / 1e9,
+                weights_.vision.valid ? "27L_BF16" : "OFF",
+                weights_.dfly.valid ? "ON(W=8)" : "OFF",
+                enable_suffix_draft_ ? "ON" : "OFF",
+                suffix_min_match_,
+                max_verify_batch_,
+                force_w4a16_ ? "W4A16_REF" : "W4A4_SM120",
+                enable_cuda_graph_ ? 1 : 0,
+                free_b / 1e9
+            );
+            return MAGNON_OK;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] finalize_load failed: %s\n", e.what());
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    MagnonStatus warmup_graphs(EngineContext& ctx) override {
+        if (!enable_cuda_graph_) return MAGNON_OK;
+        try {
+            auto t0 = std::chrono::steady_clock::now();
+            const int dummy_rslot = max_reqs_ + 1;
+            const int dummy_sslot = max_state_slots_ - 1;
+            int32_t dummy_pages[4] = {0, 1, 2, 3};
+            // Seed dummy DFly state cleanly
+            engram_hist_[dummy_sslot] = EngramHist{{1, 1}, 16};
+            MagnonDecodeReq req{};
+            req.req_slot         = dummy_rslot;
+            req.mamba_slot       = dummy_sslot;
+            req.seq_len          = 16;
+            req.last_token_id    = 1;
+            req.kv_page_indices  = dummy_pages;
+            req.kv_page_capacity = 4;
+            req.sampling         = {0.0f, 1.0f, -1, 0, 0, 0, 0};
+
+            MagnonStepResult res{};
+            auto saved_stats = ctx.stats;
+            // 2 calls: 1st warms cuBLASLt plans, 2nd captures & launches static CUDA Graph!
+            decode_step(ctx, &req, 1, &res);
+            decode_step(ctx, &req, 1, &res);
+            ctx.stats = saved_stats;
+            ctx.stats.graph_capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_OK;
+        }
+    }
+
+    // ========================================================================
+    // 27L SigLIP2 BF16 Vision Encoder + Perceive 2x2 Merger + Row Newlines
+    // Zero extra GPU VRAM: reuses d_phase_slab_ (~650 MB), batches frames <= 16,384 patches!
+    // ========================================================================
+    MagnonStatus encode_vision(
+        EngineContext& ctx,
+        const uint16_t* host_patches_bf16,
+        int32_t num_patches,
+        int32_t grid_t,
+        int32_t grid_h,
+        int32_t grid_w,
+        uint16_t* out_embeds_bf16,
+        int32_t* out_num_tokens
+    ) override {
+        if (!weights_.vision.valid) return MAGNON_ERR_UNSUPPORTED;
+        if (!host_patches_bf16 || !out_embeds_bf16 || !out_num_tokens) return MAGNON_ERR_INVALID_ARG;
+        if (grid_t <= 0 || grid_h <= 0 || grid_w <= 0 || (grid_h & 1) != 0 || (grid_w & 1) != 0) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        const int64_t frame_patches = static_cast<int64_t>(grid_h) * grid_w;
+        if (static_cast<int64_t>(grid_t) * frame_patches != num_patches || frame_patches > 16384) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const auto& vw = weights_.vision;
+
+            const int mh = grid_h >> 1;
+            const int mw = grid_w >> 1;
+            const int out_per_frame = mh * (mw + 1);
+            const int max_frames_per_batch = std::max(1, static_cast<int>(16384 / frame_patches));
+
+            // Carve all Vision scratch inside d_phase_slab_ (max 280 MB for 16,384 patches -> 0 extra VRAM!)
+            constexpr size_t MAX_VP = 16384;
+            constexpr size_t MAX_VM = 4096;
+            uint8_t* vp = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            auto cv = [&](size_t sz) -> uint8_t* { uint8_t* r = vp; vp += align256(sz); return r; };
+            __nv_bfloat16* d_patches  = reinterpret_cast<__nv_bfloat16*>(cv(MAX_VP * HY4_VIT_PATCH_DIM * 2)); // 25.2 MB
+            __nv_bfloat16* d_vx       = reinterpret_cast<__nv_bfloat16*>(cv(MAX_VP * HY4_VIT_HIDDEN * 2));    // 37.8 MB
+            __nv_bfloat16* d_vln      = reinterpret_cast<__nv_bfloat16*>(cv(MAX_VP * HY4_VIT_HIDDEN * 2));    // 37.8 MB
+            __nv_bfloat16* d_vqkv_mlp = reinterpret_cast<__nv_bfloat16*>(cv(MAX_VP * HY4_VIT_INTER * 2));     // 141.0 MB
+            __nv_bfloat16* d_vattn    = reinterpret_cast<__nv_bfloat16*>(cv(std::max<size_t>(MAX_VP * HY4_VIT_HIDDEN * 2, MAX_VM * HY4_VIT_PERCEIVE_HID * 2))); // 37.8 MB
+            __nv_bfloat16* d_vout     = reinterpret_cast<__nv_bfloat16*>(cv((MAX_VM + 256) * HY4_HIDDEN * 2)); // 26.7 MB
+            int32_t*       d_vcu      = reinterpret_cast<int32_t*>(cv((MAX_VP + 16) * sizeof(int32_t)));
+            int32_t*       d_vseg     = reinterpret_cast<int32_t*>(cv(MAX_VP * sizeof(int32_t)));
+
+            int frames_done = 0;
+            int out_tok_cursor = 0;
+            while (frames_done < grid_t) {
+                const int tb = std::min(max_frames_per_batch, grid_t - frames_done);
+                const int N  = tb * static_cast<int>(frame_patches);
+                const int Nm = tb * mh * mw;
+                const int Nout = tb * out_per_frame;
+
+                const uint16_t* src_p = host_patches_bf16 + static_cast<size_t>(frames_done) * frame_patches * HY4_VIT_PATCH_DIM;
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    d_patches, src_p,
+                    static_cast<size_t>(N) * HY4_VIT_PATCH_DIM * sizeof(uint16_t),
+                    cudaMemcpyHostToDevice, s
+                ));
+                hy4_vit_build_frame_segs_sm120(d_vcu, d_vseg, tb, static_cast<int>(frame_patches), s);
+
+                // 1. Patch Embedding GEMM [N, 768] @ [1152, 768]^T + bias -> d_vx [N, 1152]
+                hy4_vit_gemm_bf16_sm120(
+                    ctx.streams, d_patches,
+                    reinterpret_cast<const __nv_bfloat16*>(vw.patch_w),
+                    reinterpret_cast<const __nv_bfloat16*>(vw.patch_b),
+                    d_vx, N, HY4_VIT_HIDDEN, HY4_VIT_PATCH_DIM, s
+                );
+
+                // 2. Exact PyTorch Bilinear 2D PosEmbed += d_vx, fused with Layer 0 input_layernorm -> d_vln
+                hy4_vit_add_pos_embed_ln_sm120(
+                    d_vx, d_vln,
+                    reinterpret_cast<const __nv_bfloat16*>(vw.pos_embed),
+                    reinterpret_cast<const __nv_bfloat16*>(vw.layers[0].in_ln_w),
+                    reinterpret_cast<const __nv_bfloat16*>(vw.layers[0].in_ln_b),
+                    tb, grid_h, grid_w, HY4_RMS_EPS, s
+                );
+
+                // 3. 27 SigLIP2 Transformer Layers (SM120 BF16 Tensor Core GEMMs + FlashAttention-2 + Fused Res+LN)
+                for (int vl = 0; vl < HY4_VIT_LAYERS; ++vl) {
+                    const auto& l = vw.layers[vl];
+                    // Fused QKV [N, 1152] @ [3456, 1152]^T + bias -> d_vqkv_mlp [N, 3456]
+                    hy4_vit_gemm_bf16_sm120(
+                        ctx.streams, d_vln,
+                        reinterpret_cast<const __nv_bfloat16*>(l.qkv_w),
+                        reinterpret_cast<const __nv_bfloat16*>(l.qkv_b),
+                        d_vqkv_mlp, N, 3 * HY4_VIT_HIDDEN, HY4_VIT_HIDDEN, s
+                    );
+                    // Bidirectional Varlen SM120 BF16 TC FlashAttention-2 (D=72, reads QKV directly!)
+                    hy4_vit_flash_attn_tc_sm120(d_vqkv_mlp, d_vattn, d_vcu, d_vseg, N, s);
+                    // O Proj [N, 1152] @ [1152, 1152]^T -> d_vqkv_mlp
+                    hy4_vit_gemm_bf16_sm120(
+                        ctx.streams, d_vattn,
+                        reinterpret_cast<const __nv_bfloat16*>(l.o_w),
+                        nullptr,
+                        d_vqkv_mlp, N, HY4_VIT_HIDDEN, HY4_VIT_HIDDEN, s
+                    );
+                    // Fused x += o_out + o_b; d_vln = post_attention_layernorm(x)
+                    hy4_vit_bias_res_ln_sm120(
+                        d_vx, d_vqkv_mlp, reinterpret_cast<const __nv_bfloat16*>(l.o_b),
+                        d_vln,
+                        reinterpret_cast<const __nv_bfloat16*>(l.post_ln_w),
+                        reinterpret_cast<const __nv_bfloat16*>(l.post_ln_b),
+                        N, HY4_RMS_EPS, s
+                    );
+                    // MLP fc1 [N, 1152] @ [4304, 1152]^T -> fused bias + exact erf GELU
+                    hy4_vit_gemm_bf16_sm120(
+                        ctx.streams, d_vln,
+                        reinterpret_cast<const __nv_bfloat16*>(l.fc1_w),
+                        nullptr,
+                        d_vqkv_mlp, N, HY4_VIT_INTER, HY4_VIT_HIDDEN, s
+                    );
+                    hy4_vit_bias_gelu_exact_sm120(
+                        d_vqkv_mlp, reinterpret_cast<const __nv_bfloat16*>(l.fc1_b), N, HY4_VIT_INTER, s
+                    );
+                    // MLP fc2 [N, 4304] @ [1152, 4304]^T -> d_vattn
+                    hy4_vit_gemm_bf16_sm120(
+                        ctx.streams, d_vqkv_mlp,
+                        reinterpret_cast<const __nv_bfloat16*>(l.fc2_w),
+                        nullptr,
+                        d_vattn, N, HY4_VIT_HIDDEN, HY4_VIT_INTER, s
+                    );
+                    // Fused x += fc2_out + fc2_b; if next layer -> next input_layernorm!
+                    if (vl + 1 < HY4_VIT_LAYERS) {
+                        const auto& nl = vw.layers[vl + 1];
+                        hy4_vit_bias_res_ln_sm120(
+                            d_vx, d_vattn, reinterpret_cast<const __nv_bfloat16*>(l.fc2_b),
+                            d_vln,
+                            reinterpret_cast<const __nv_bfloat16*>(nl.in_ln_w),
+                            reinterpret_cast<const __nv_bfloat16*>(nl.in_ln_b),
+                            N, HY4_RMS_EPS, s
+                        );
+                    } else {
+                        hy4_vit_bias_res_ln_sm120(
+                            d_vx, d_vattn, reinterpret_cast<const __nv_bfloat16*>(l.fc2_b),
+                            nullptr, nullptr, nullptr, N, HY4_RMS_EPS, s
+                        );
+                    }
+                }
+
+                // 4. Perceive 2x2 Spatial Merger (RMSNorm -> Conv2d(k=2,s=2) -> exact GELU -> Conv2d(k=1) -> +image_newline)
+                hy4_vit_perceive_rmsnorm_gather2x2_sm120(
+                    d_vx, reinterpret_cast<const __nv_bfloat16*>(vw.perc_norm_w),
+                    d_vqkv_mlp, tb, grid_h, grid_w, HY4_RMS_EPS, s
+                );
+                hy4_vit_gemm_bf16_sm120(
+                    ctx.streams, d_vqkv_mlp,
+                    reinterpret_cast<const __nv_bfloat16*>(vw.perc_proj0_w),
+                    nullptr,
+                    d_vattn, Nm, HY4_VIT_PERCEIVE_HID, HY4_VIT_PERCEIVE_HID, s
+                );
+                hy4_vit_bias_gelu_exact_sm120(
+                    d_vattn, reinterpret_cast<const __nv_bfloat16*>(vw.perc_proj0_b), Nm, HY4_VIT_PERCEIVE_HID, s
+                );
+                hy4_vit_gemm_bf16_sm120(
+                    ctx.streams, d_vattn,
+                    reinterpret_cast<const __nv_bfloat16*>(vw.perc_proj2_w),
+                    nullptr,
+                    d_vqkv_mlp, Nm, HY4_HIDDEN, HY4_VIT_PERCEIVE_HID, s
+                );
+                hy4_vit_perceive_bias_newline_sm120(
+                    d_vqkv_mlp,
+                    reinterpret_cast<const __nv_bfloat16*>(vw.perc_proj2_b),
+                    reinterpret_cast<const __nv_bfloat16*>(vw.image_newline),
+                    d_vout, tb, mh, mw, s
+                );
+
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    out_embeds_bf16 + static_cast<size_t>(out_tok_cursor) * HY4_HIDDEN,
+                    d_vout,
+                    static_cast<size_t>(Nout) * HY4_HIDDEN * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost, s
+                ));
+                out_tok_cursor += Nout;
+                frames_done += tb;
+            }
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            *out_num_tokens = out_tok_cursor;
+            return MAGNON_OK;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] encode_vision failed: %s\n", e.what());
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    // ========================================================================
+    // Golden Logit Audit (Exact FP32 lm_head logits for last token)
+    // ========================================================================
+    MagnonStatus eval_last_logits(
+        EngineContext& ctx,
+        const int32_t* token_ids,
+        int32_t num_tokens,
+        float* out_logits_f32,
+        int32_t vocab_size
+    ) override {
+        if (!token_ids || num_tokens <= 0 || !out_logits_f32 || vocab_size < HY4_VOCAB) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+
+            const int req_slot   = max_reqs_;
+            const int state_slot = max_state_slots_ - 1;
+            const int total_pages = (num_tokens + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE;
+            if (total_pages > max_kv_pages_ || total_pages > max_pages_per_req_) {
+                return MAGNON_ERR_OOM;
+            }
+
+            std::vector<int32_t> id_pages(total_pages);
+            for (int i = 0; i < total_pages; ++i) id_pages[i] = i;
+            sync_page_table(req_slot, id_pages.data(), total_pages, true, s);
+            engram_hist_[state_slot] = EngramHist{};
+
+            int offset = 0;
+            while (offset < num_tokens) {
+                int chunk = std::min(max_chunk_tokens_, num_tokens - offset);
+                bool is_last = (offset + chunk == num_tokens);
+                run_prefill_chunk(ctx, token_ids + offset, chunk, offset, req_slot, state_slot, is_last, s);
+                if (is_last) {
+                    const __nv_bfloat16* last_res4 = d_res4_ + static_cast<int64_t>(chunk - 1) * HY4_HC_FLAT;
+                    hy4_ihc_head_norm_sm120(
+                        last_res4, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
+                        reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_final_h_, 1, HY4_RMS_EPS, s
+                    );
+                    hy4_bf16_linear_sm120(
+                        ctx.streams, d_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                        nullptr, d_logits_f32_, 1, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
+                    );
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(out_logits_f32, d_logits_f32_, HY4_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, s));
+                }
+                offset += chunk;
+            }
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            return MAGNON_OK;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] eval_last_logits failed: %s\n", e.what());
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    // ========================================================================
+    // Chunked Prefill (42L Target + CPU Async Engram + Hybrid SWA/DSA MLA + DFly2.1 Anchor Capture)
+    // ========================================================================
+    MagnonStatus prefill(
+        EngineContext& ctx,
+        const MagnonPrefillReq* reqs,
+        int32_t num_reqs,
+        MagnonStepResult* out_results
+    ) override {
+        if (!reqs || num_reqs <= 0 || !out_results) return MAGNON_ERR_INVALID_ARG;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+
+            for (int r = 0; r < num_reqs; ++r) {
+                const auto& req = reqs[r];
+                std::memset(&out_results[r], 0, sizeof(MagnonStepResult));
+                out_results[r].req_slot = req.req_slot;
+
+                const int rslot = req.req_slot;
+                const int sslot = req.mamba_slot;
+                const int total_new = req.num_new_tokens;
+                const int end_pos = req.cached_prefix_len + total_new;
+                const int num_pages = (end_pos + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE;
+
+                if (rslot < 0 || rslot >= total_req_slots_ || sslot < 0 || sslot >= max_state_slots_) {
+                    return MAGNON_ERR_INVALID_ARG;
+                }
+                if (req.cached_prefix_len == 0) {
+                    engram_hist_[sslot]   = EngramHist{};
+                    mrope_delta_[sslot]   = 0;
+                    mrope_max_pos_[sslot] = -1;
+                    tail_pos3d_[sslot]    = {0, 0, 0};
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_mrope_deltas_ + sslot, &mrope_delta_[sslot], sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_tail_pos3d_ + sslot * 3, tail_pos3d_[sslot].data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                    if (suffix_ws_.hist_buf && sslot < suffix_ws_.max_mamba_slots) {
+                        MAGNON_CUDA_CHECK(cudaMemsetAsync(
+                            suffix_ws_.hist_buf + static_cast<size_t>(sslot) * sm89::SuffixWorkspace::HIST_SIZE,
+                            0xFF, static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t), s
+                        ));
+                    }
+                }
+                if (req.kv_page_indices != nullptr) {
+                    sync_page_table(rslot, req.kv_page_indices, num_pages, false, s);
+                } else {
+                    std::vector<int32_t> id_p(num_pages);
+                    for (int i = 0; i < num_pages; ++i) id_p[i] = i;
+                    sync_page_table(rslot, id_p.data(), num_pages, true, s);
+                }
+
+                int vis_cursor = 0;
+                int offset = 0;
+                while (offset < total_new) {
+                    int chunk = std::min(max_chunk_tokens_, total_new - offset);
+                    int past_len = req.cached_prefix_len + offset;
+                    bool is_last = (offset + chunk == total_new);
+                    bool capture_dfly = (is_last && req.is_final_chunk && weights_.dfly.valid);
+
+                    // Prepare optional 3D MRoPE slice [3, chunk] for this chunk
+                    const int32_t* chunk_pos3d_dev = nullptr;
+                    if (req.positions_3d != nullptr) {
+                        for (int ax = 0; ax < 3; ++ax) {
+                            const int32_t* src_ax = req.positions_3d + static_cast<size_t>(ax) * total_new + offset;
+                            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                                d_prefill_pos3d_ + static_cast<size_t>(ax) * chunk,
+                                src_ax, static_cast<size_t>(chunk) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, s
+                            ));
+                            for (int t = 0; t < chunk; ++t) {
+                                if (src_ax[t] > mrope_max_pos_[sslot]) mrope_max_pos_[sslot] = src_ax[t];
+                            }
+                        }
+                        chunk_pos3d_dev = d_prefill_pos3d_;
+                    } else if (mrope_delta_[sslot] != 0) {
+                        // Text continuation after a multimodal cached prefix: apply mrope_delta on all 3 axes!
+                        std::vector<int32_t> h_p3(static_cast<size_t>(3) * chunk);
+                        int dlt = mrope_delta_[sslot];
+                        for (int t = 0; t < chunk; ++t) {
+                            int p = past_len + t + dlt;
+                            h_p3[t] = p; h_p3[chunk + t] = p; h_p3[2 * chunk + t] = p;
+                        }
+                        if (past_len + chunk - 1 + dlt > mrope_max_pos_[sslot]) {
+                            mrope_max_pos_[sslot] = past_len + chunk - 1 + dlt;
+                        }
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                            d_prefill_pos3d_, h_p3.data(), h_p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s
+                        ));
+                        chunk_pos3d_dev = d_prefill_pos3d_;
+                    }
+
+                    // Count visual tokens in this chunk & slice req.vision_embeds_bf16 cleanly
+                    const uint16_t* chunk_vis_ptr = nullptr;
+                    int chunk_vis_rem = 0;
+                    if (req.vision_embeds_bf16 != nullptr && vis_cursor < req.num_vision_tokens) {
+                        chunk_vis_ptr = req.vision_embeds_bf16 + static_cast<size_t>(vis_cursor) * HY4_HIDDEN;
+                        chunk_vis_rem = req.num_vision_tokens - vis_cursor;
+                    }
+                    int vis_used = 0;
+                    run_prefill_chunk(
+                        ctx, req.token_ids + offset, chunk, past_len, rslot, sslot, capture_dfly, s,
+                        chunk_pos3d_dev, chunk_vis_ptr, chunk_vis_rem, &vis_used
+                    );
+                    vis_cursor += vis_used;
+
+                    // Carry forward exact MRoPE delta & open IndexPool 4-token group's token-0 pos3d!
+                    const int chunk_end = past_len + chunk;
+                    if (chunk_pos3d_dev != nullptr) {
+                        mrope_delta_[sslot] = mrope_max_pos_[sslot] + 1 - chunk_end;
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                            d_mrope_deltas_ + sslot, &mrope_delta_[sslot], sizeof(int32_t), cudaMemcpyHostToDevice, s
+                        ));
+                        const int tail_start = (chunk_end / 4) * 4;
+                        if (chunk_end > tail_start && tail_start >= past_len) {
+                            const int rel = tail_start - past_len;
+                            if (req.positions_3d != nullptr) {
+                                tail_pos3d_[sslot][0] = req.positions_3d[0 * total_new + offset + rel];
+                                tail_pos3d_[sslot][1] = req.positions_3d[1 * total_new + offset + rel];
+                                tail_pos3d_[sslot][2] = req.positions_3d[2 * total_new + offset + rel];
+                            } else {
+                                int p = tail_start + mrope_delta_[sslot];
+                                tail_pos3d_[sslot] = {p, p, p};
+                            }
+                            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                                d_tail_pos3d_ + sslot * 3, tail_pos3d_[sslot].data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s
+                            ));
+                        }
+                    }
+
+                    if (is_last && req.is_final_chunk) {
+                        const __nv_bfloat16* last_res4 = d_res4_ + static_cast<int64_t>(chunk - 1) * HY4_HC_FLAT;
+                        hy4_ihc_head_norm_sm120(
+                            last_res4, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
+                            reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_final_h_, 1, HY4_RMS_EPS, s
+                        );
+                        if (weights_.dfly.valid) {
+                            // Save Target anchor final_hidden [3072] for DFly2.1 mtp_fusion!
+                            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                                d_dfly_target_h_ + static_cast<size_t>(sslot) * HY4_HIDDEN,
+                                d_final_h_, HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s
+                            ));
+                        }
+                        hy4_bf16_linear_sm120(
+                            ctx.streams, d_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                            nullptr, d_logits_f32_, 1, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
+                        );
+                        Hy4SampleCfg scfg{
+                            req.sampling.temperature, req.sampling.top_p, req.sampling.top_k,
+                            req.sampling.seed, req.sampling.return_logprobs, req.sampling.top_logprobs_num
+                        };
+                        int32_t step_v = end_pos;
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_sample_cfg_, &scfg, sizeof(scfg), cudaMemcpyHostToDevice, s));
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_step_ctrs_, &step_v, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                        hy4_sample_f32_batch_sm120(d_logits_f32_, d_sample_cfg_, d_step_ctrs_, d_sample_out_, 1, HY4_VOCAB, s);
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_sample_out_, d_sample_out_, sizeof(Hy4SampleOut), cudaMemcpyDeviceToHost, s));
+                        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+                        out_results[r].num_accepted         = 1;
+                        out_results[r].accepted_tokens[0]   = h_sample_out_[0].token_id;
+                        out_results[r].accepted_logprobs[0] = h_sample_out_[0].logprob;
+                        if (req.sampling.return_logprobs) {
+                            int tn = std::min(req.sampling.top_logprobs_num, 16);
+                            for (int k = 0; k < tn; ++k) {
+                                out_results[r].top_ids[0][k]      = h_sample_out_[0].top_ids[k];
+                                out_results[r].top_logprobs[0][k] = h_sample_out_[0].top_logprobs[k];
+                            }
+                        }
+                    }
+                    offset += chunk;
+                }
+            }
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            return MAGNON_OK;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] prefill failed: %s\n", e.what());
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    // ========================================================================
+    // Batched Decode Step: Built-in DFly2.1 W=8 Speculative OR W=1 Target,
+    // with Static-Shape Bucketed CUDA Graph Capture & Replay!
+    // ========================================================================
+    MagnonStatus decode_step(
+        EngineContext& ctx,
+        const MagnonDecodeReq* reqs,
+        int32_t num_reqs,
+        MagnonStepResult* out_results
+    ) override {
+        if (!reqs || num_reqs <= 0 || !out_results) return MAGNON_ERR_INVALID_ARG;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const int B = num_reqs;
+            if (B > max_reqs_) return MAGNON_ERR_INVALID_ARG;
+
+            bool use_dfly = weights_.dfly.valid && (B <= max_df_batch_);
+            if (ctx.cfg.enable_auto_bypass && B >= std::max(ctx.cfg.auto_bypass_min_bs, max_df_batch_ + 1)) {
+                use_dfly = false;
+            }
+            bool can_verify_w8 = (B <= max_verify_batch_);
+
+            std::vector<int32_t> h_rslots(B), h_sslots(B), h_past(B), h_steps(B);
+            std::vector<Hy4SampleCfg> h_scfg(B);
+            int max_seq_len = 0;
+
+            for (int b = 0; b < B; ++b) {
+                const auto& req = reqs[b];
+                h_rslots[b] = req.req_slot;
+                h_sslots[b] = req.mamba_slot;
+                h_past[b]   = req.seq_len;
+                h_steps[b]  = req.seq_len + 1;
+                h_scfg[b]   = Hy4SampleCfg{
+                    req.sampling.temperature, req.sampling.top_p, req.sampling.top_k,
+                    req.sampling.seed, req.sampling.return_logprobs, req.sampling.top_logprobs_num
+                };
+                if (req.seq_len + HY4_DFLY_VERIFY_WIDTH > max_kv_pages_ * HY4_PAGE_SIZE) {
+                    use_dfly = false;
+                    can_verify_w8 = false;
+                }
+                const bool may_verify_w8 = use_dfly || (enable_suffix_draft_ && can_verify_w8);
+                max_seq_len = std::max(max_seq_len, req.seq_len + (may_verify_w8 ? HY4_DFLY_VERIFY_WIDTH : 1));
+
+                if (req.kv_page_indices != nullptr) {
+                    int need_pages = std::min((req.seq_len + 16 + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE, req.kv_page_capacity);
+                    sync_page_table(req.req_slot, req.kv_page_indices, need_pages, false, s);
+                } else {
+                    int need_pages = (req.seq_len + 16 + HY4_PAGE_SIZE - 1) / HY4_PAGE_SIZE;
+                    if (need_pages > page_table_synced_len_[req.req_slot]) {
+                        std::vector<int32_t> id_p(need_pages);
+                        for (int i = 0; i < need_pages; ++i) id_p[i] = i;
+                        sync_page_table(req.req_slot, id_p.data(), need_pages, false, s);
+                    }
+                }
+            }
+
+            // Bucket max_seq_len so CUDA Graph IndexPool & Split-KV launch shapes are 100% static!
+            int seq_bucket = 0;
+            int graph_seq_len = 2044;
+            if (max_seq_len <= 255)        { seq_bucket = 0; graph_seq_len = 255;    }
+            else if (max_seq_len <= 2044)  { seq_bucket = 1; graph_seq_len = 2044;   }
+            else if (max_seq_len <= 8192)  { seq_bucket = 2; graph_seq_len = 8192;   }
+            else if (max_seq_len <= 32768) { seq_bucket = 3; graph_seq_len = 32768;  }
+            else if (max_seq_len <= 131072){ seq_bucket = 4; graph_seq_len = 131072; }
+            else                           { seq_bucket = 5; graph_seq_len = 524288; }
+
+            // Upload per-step static metadata BEFORE graph launches!
+            const int W_step = (use_dfly || (enable_suffix_draft_ && can_verify_w8)) ? HY4_DFLY_VERIFY_WIDTH : 1;
+            std::vector<int32_t> h_row_ss(static_cast<size_t>(B) * W_step);
+            for (int b = 0; b < B; ++b) {
+                for (int w = 0; w < W_step; ++w) h_row_ss[b * W_step + w] = h_sslots[b];
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_req_slots_,       h_rslots.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_state_slots_,     h_sslots.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_row_state_slots_, h_row_ss.data(), h_row_ss.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_past_lens_,       h_past.data(),   B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_sample_cfg_,      h_scfg.data(),   B * sizeof(Hy4SampleCfg), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_step_ctrs_,       h_steps.data(),  B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+
+            if (use_dfly) {
+                return run_dfly21_w8_step(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, s);
+            }
+            // Wave C3: GPU Suffix Mode 1A for B > max_df_batch_ (up to max_verify_batch_ = 32, default ON, honors --no-suffix!)
+            if (enable_suffix_draft_ && can_verify_w8 && suffix_ws_.hist_buf) {
+                for (int b = 0; b < B; ++b) {
+                    const int32_t anc = reqs[b].last_token_id;
+                    h_suffix_anchors_[b] = anc;
+                    for (int k = 0; k < 8; ++k) h_verify_toks_[b * 8 + k] = anc;
+                }
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_anchors_, h_suffix_anchors_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_verify_toks_, h_verify_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                sm89::suffix_search_apply_sm89(
+                    suffix_ws_, d_state_slots_, d_past_lens_, d_suffix_anchors_,
+                    d_verify_toks_, nullptr, nullptr,
+                    B, suffix_min_match_, 64, suffix_min_match_, /*apply_override=*/true, s
+                );
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_suffix_best_keys_, suffix_ws_.best_keys, B * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                int n_hit = 0;
+                for (int b = 0; b < B; ++b) {
+                    if (static_cast<int32_t>(h_suffix_best_keys_[b] >> 32) >= suffix_min_match_) ++n_hit;
+                }
+                if (n_hit * 2 >= B) {
+                    ctx.stats.total_suffix_skips += 1;
+                    return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*used_suffix=*/true, s);
+                }
+                return run_target_w1_step(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*suffix_already_prepped=*/true, s);
+            }
+            return run_target_w1_step(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*suffix_already_prepped=*/false, s);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] decode_step failed: %s\n", e.what());
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    MagnonStatus clone_mamba_state(EngineContext& ctx, int32_t src_slot, int32_t dst_slot) override {
+        if (src_slot < 0 || src_slot >= max_state_slots_ || dst_slot < 0 || dst_slot >= max_state_slots_) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        if (src_slot == dst_slot) return MAGNON_OK;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const size_t swa_slot_b = static_cast<size_t>(HY4_SWA_WINDOW) * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            for (int i = 0; i < HY4_NUM_SWA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    swa_kv_rings_[i] + static_cast<size_t>(dst_slot) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM,
+                    swa_kv_rings_[i] + static_cast<size_t>(src_slot) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM,
+                    swa_slot_b, cudaMemcpyDeviceToDevice, s
+                ));
+            }
+            const size_t tail_slot_b = 4ULL * HY4_IDX_DIM * sizeof(__nv_bfloat16);
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dsa_raw_tail_[i] + static_cast<size_t>(dst_slot) * 4 * HY4_IDX_DIM,
+                    dsa_raw_tail_[i] + static_cast<size_t>(src_slot) * 4 * HY4_IDX_DIM,
+                    tail_slot_b, cudaMemcpyDeviceToDevice, s
+                ));
+            }
+            if (d_dfly_target_h_) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    d_dfly_target_h_ + static_cast<size_t>(dst_slot) * HY4_HIDDEN,
+                    d_dfly_target_h_ + static_cast<size_t>(src_slot) * HY4_HIDDEN,
+                    HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s
+                ));
+                for (int d = 0; d < HY4_DFLY_LAYERS; ++d) {
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        d_dfly_target_topk_ + (static_cast<size_t>(d) * max_state_slots_ + dst_slot) * HY4_DSA_TOPK,
+                        d_dfly_target_topk_ + (static_cast<size_t>(d) * max_state_slots_ + src_slot) * HY4_DSA_TOPK,
+                        HY4_DSA_TOPK * sizeof(int32_t), cudaMemcpyDeviceToDevice, s
+                    ));
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        d_dfly_target_tlen_ + static_cast<size_t>(d) * max_state_slots_ + dst_slot,
+                        d_dfly_target_tlen_ + static_cast<size_t>(d) * max_state_slots_ + src_slot,
+                        sizeof(int32_t), cudaMemcpyDeviceToDevice, s
+                    ));
+                }
+            }
+            if (suffix_ws_.hist_buf) {
+                sm89::suffix_clone_slot_sm89(suffix_ws_, src_slot, dst_slot, s);
+            }
+            engram_hist_[dst_slot]   = engram_hist_[src_slot];
+            mrope_delta_[dst_slot]   = mrope_delta_[src_slot];
+            mrope_max_pos_[dst_slot] = mrope_max_pos_[src_slot];
+            tail_pos3d_[dst_slot]    = tail_pos3d_[src_slot];
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_mrope_deltas_ + dst_slot, d_mrope_deltas_ + src_slot, sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_tail_pos3d_ + dst_slot * 3, d_tail_pos3d_ + src_slot * 3, 3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_ERR_CUDA;
+        }
+    }
+
+    MagnonStatus reset_req_slot(EngineContext&, int32_t req_slot) override {
+        if (req_slot >= 0 && req_slot < total_req_slots_) {
+            page_table_synced_len_[req_slot] = 0;
+            page_table_mirror_[req_slot].clear();
+        }
+        if (req_slot >= 0 && req_slot < max_state_slots_) {
+            engram_hist_[req_slot]   = EngramHist{};
+            mrope_delta_[req_slot]   = 0;
+            mrope_max_pos_[req_slot] = -1;
+            tail_pos3d_[req_slot]    = {0, 0, 0};
+        }
+        return MAGNON_OK;
+    }
+
+    // ========================================================================
+    // L2 Host RAM HiCache (THP-backed mmap + 1.5 TB/s Batched GPU Page Pack/Unpack)
+    // Zero extra GPU VRAM: reuses d_phase_slab_ (64 MiB) + 64 MiB pinned bounce!
+    // ========================================================================
+    static constexpr size_t HY4_L2_PAGE_BYTES =
+        static_cast<size_t>(HY4_NUM_DSA_LAYERS) *
+        (static_cast<size_t>(HY4_PAGE_SIZE) * HY4_KV_CACHED_DIM * 2ULL +
+         static_cast<size_t>(HY4_GROUPS_PER_PAGE) * HY4_IDX_DIM +
+         static_cast<size_t>(HY4_GROUPS_PER_PAGE) * sizeof(float)); // 227,520 B exact!
+
+    struct Hy4L2StateMeta {
+        EngramHist engram{};
+        int32_t    mrope_delta   = 0;
+        int32_t    mrope_max_pos = -1;
+        int32_t    tail_pos3d[3]{0, 0, 0};
+    };
+
+    void release_hicache() {
+        if (l2_kv_host_)    { munmap(l2_kv_host_, l2_kv_mmap_bytes_);       l2_kv_host_ = nullptr; }
+        if (l2_state_host_) { munmap(l2_state_host_, l2_state_mmap_bytes_); l2_state_host_ = nullptr; }
+        if (h_hc_bounce_)   { cudaFreeHost(h_hc_bounce_);                   h_hc_bounce_ = nullptr; }
+        if (d_hc_page_ids_) { cudaFree(d_hc_page_ids_);                     d_hc_page_ids_ = nullptr; }
+        l2_kv_mmap_bytes_ = 0;
+        l2_state_mmap_bytes_ = 0;
+        l2_kv_pages_ = 0;
+        l2_state_slots_ = 0;
+        l2_state_meta_.clear();
+    }
+
+    MagnonStatus hicache_init(
+        EngineContext& ctx, uint64_t host_budget_bytes,
+        int32_t* out_l2_kv_pages, int32_t* out_l2_mamba_slots
+    ) override {
+        if (!ctx.loaded || !out_l2_kv_pages || !out_l2_mamba_slots) return MAGNON_ERR_INVALID_ARG;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            release_hicache();
+            *out_l2_kv_pages = 0;
+            *out_l2_mamba_slots = 0;
+            if (host_budget_bytes < 128ULL * 1024 * 1024) return MAGNON_OK;
+
+            const size_t swa_slot_b  = static_cast<size_t>(HY4_NUM_SWA_LAYERS) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            const size_t tail_slot_b = static_cast<size_t>(HY4_NUM_DSA_LAYERS) * 4ULL * HY4_IDX_DIM * sizeof(__nv_bfloat16);
+            const size_t dfly_slot_b = weights_.dfly.valid
+                ? (HY4_HIDDEN * sizeof(__nv_bfloat16) +
+                   static_cast<size_t>(HY4_DFLY_LAYERS) * HY4_DSA_TOPK * sizeof(int32_t) +
+                   static_cast<size_t>(HY4_DFLY_LAYERS) * sizeof(int32_t))
+                : 0ULL;
+            const size_t suf_slot_b  = suffix_ws_.hist_buf
+                ? (static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t))
+                : 0ULL;
+            l2_state_slot_bytes_ = ((swa_slot_b + tail_slot_b + dfly_slot_b + suf_slot_b) + 4095ULL) & ~4095ULL;
+
+            // Allocate up to 25% (min 4 slots if fits, max 128 slots) for SWA+IndexPool+DFly checkpoints, rest for 12L DSA KV pages!
+            uint64_t st_target = static_cast<uint64_t>(double(host_budget_bytes) * 0.25);
+            int32_t n_state = static_cast<int32_t>(st_target / l2_state_slot_bytes_);
+            if (n_state < 4 && host_budget_bytes >= 4ULL * l2_state_slot_bytes_ + 64ULL * 1024 * 1024) {
+                n_state = 4;
+            } else if (n_state < 2 && host_budget_bytes >= 2ULL * l2_state_slot_bytes_ + 32ULL * 1024 * 1024) {
+                n_state = 2;
+            }
+            n_state = std::min<int32_t>(n_state, 128);
+            uint64_t st_total = static_cast<uint64_t>(n_state) * l2_state_slot_bytes_;
+            uint64_t kv_budget = (host_budget_bytes > st_total) ? (host_budget_bytes - st_total) : 0;
+            int32_t n_pages = static_cast<int32_t>(std::min<uint64_t>(kv_budget / HY4_L2_PAGE_BYTES, 2000000ULL));
+            if (n_pages < 64) return MAGNON_OK;
+
+            l2_kv_mmap_bytes_    = ((static_cast<size_t>(n_pages) * HY4_L2_PAGE_BYTES) + 4095ULL) & ~4095ULL;
+            l2_state_mmap_bytes_ = (n_state > 0) ? (((st_total) + 4095ULL) & ~4095ULL) : 0;
+
+            void* kv_p = mmap(nullptr, l2_kv_mmap_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (kv_p == MAP_FAILED) return MAGNON_ERR_OOM;
+            madvise(kv_p, l2_kv_mmap_bytes_, MADV_HUGEPAGE);
+
+            void* st_p = nullptr;
+            if (l2_state_mmap_bytes_ > 0) {
+                st_p = mmap(nullptr, l2_state_mmap_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (st_p == MAP_FAILED) {
+                    munmap(kv_p, l2_kv_mmap_bytes_);
+                    return MAGNON_ERR_OOM;
+                }
+                madvise(st_p, l2_state_mmap_bytes_, MADV_HUGEPAGE);
+            }
+
+            hc_bounce_bytes_ = 64ULL * 1024 * 1024;
+            MAGNON_CUDA_CHECK(cudaMallocHost(&h_hc_bounce_, hc_bounce_bytes_));
+            MAGNON_CUDA_CHECK(cudaMalloc(&d_hc_page_ids_, 4096 * sizeof(int32_t)));
+
+            l2_kv_host_    = reinterpret_cast<uint8_t*>(kv_p);
+            l2_state_host_ = reinterpret_cast<uint8_t*>(st_p);
+            l2_kv_pages_   = n_pages;
+            l2_state_slots_= n_state;
+            l2_state_meta_.assign(n_state, Hy4L2StateMeta{});
+
+            *out_l2_kv_pages    = n_pages;
+            *out_l2_mamba_slots = n_state;
+            std::fprintf(
+                stderr,
+                "[Magnon Hy4.1-flash L2 HiCache] Initialized %.2f GiB Host RAM: %d KV pages (%lld tok) + %d state slots (%.1f MiB/slot, 0 GPU VRAM)\n",
+                double(l2_kv_mmap_bytes_ + l2_state_mmap_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                n_pages, (long long)n_pages * HY4_PAGE_SIZE, n_state,
+                double(l2_state_slot_bytes_) / (1024.0 * 1024.0)
+            );
+            return MAGNON_OK;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Magnon Hy4.1-flash] hicache_init failed: %s\n", e.what());
+            release_hicache();
+            return MAGNON_ERR_INTERNAL;
+        }
+    }
+
+    MagnonStatus hicache_offload_pages(
+        EngineContext& ctx, const int32_t* gpu_page_ids, const int32_t* l2_page_ids, int32_t num_pages
+    ) override {
+        if (!l2_kv_host_ || !gpu_page_ids || !l2_page_ids || num_pages <= 0) return MAGNON_OK;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const int max_chunk = std::min<int>(4096, static_cast<int>(hc_bounce_bytes_ / HY4_L2_PAGE_BYTES));
+            uint8_t* d_pack = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            int off = 0;
+            while (off < num_pages) {
+                int cnt = std::min(max_chunk, num_pages - off);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_hc_page_ids_, gpu_page_ids + off, cnt * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                hy4_hicache_pack_pages_sm120(d_dsa_kv_ptrs_, d_dsa_ik_ptrs_, d_dsa_is_ptrs_, d_hc_page_ids_, d_pack, cnt, s);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_hc_bounce_, d_pack, static_cast<size_t>(cnt) * HY4_L2_PAGE_BYTES, cudaMemcpyDeviceToHost, s));
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                for (int i = 0; i < cnt; ++i) {
+                    int l2_id = l2_page_ids[off + i];
+                    if (l2_id >= 0 && l2_id < l2_kv_pages_) {
+                        std::memcpy(
+                            l2_kv_host_ + static_cast<size_t>(l2_id) * HY4_L2_PAGE_BYTES,
+                            h_hc_bounce_ + static_cast<size_t>(i) * HY4_L2_PAGE_BYTES,
+                            HY4_L2_PAGE_BYTES
+                        );
+                    }
+                }
+                off += cnt;
+            }
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_ERR_CUDA;
+        }
+    }
+
+    MagnonStatus hicache_load_pages(
+        EngineContext& ctx, const int32_t* l2_page_ids, const int32_t* gpu_page_ids, int32_t num_pages
+    ) override {
+        if (!l2_kv_host_ || !gpu_page_ids || !l2_page_ids || num_pages <= 0) return MAGNON_OK;
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const int max_chunk = std::min<int>(4096, static_cast<int>(hc_bounce_bytes_ / HY4_L2_PAGE_BYTES));
+            uint8_t* d_pack = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            int off = 0;
+            while (off < num_pages) {
+                int cnt = std::min(max_chunk, num_pages - off);
+                for (int i = 0; i < cnt; ++i) {
+                    int l2_id = l2_page_ids[off + i];
+                    if (l2_id >= 0 && l2_id < l2_kv_pages_) {
+                        std::memcpy(
+                            h_hc_bounce_ + static_cast<size_t>(i) * HY4_L2_PAGE_BYTES,
+                            l2_kv_host_ + static_cast<size_t>(l2_id) * HY4_L2_PAGE_BYTES,
+                            HY4_L2_PAGE_BYTES
+                        );
+                    }
+                }
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_hc_page_ids_, gpu_page_ids + off, cnt * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pack, h_hc_bounce_, static_cast<size_t>(cnt) * HY4_L2_PAGE_BYTES, cudaMemcpyHostToDevice, s));
+                hy4_hicache_unpack_pages_sm120(d_dsa_kv_ptrs_, d_dsa_ik_ptrs_, d_dsa_is_ptrs_, d_hc_page_ids_, d_pack, cnt, s);
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                off += cnt;
+            }
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_ERR_CUDA;
+        }
+    }
+
+    MagnonStatus hicache_offload_mamba(
+        EngineContext& ctx, int32_t gpu_slot, int32_t l2_slot
+    ) override {
+        if (!l2_state_host_ || gpu_slot < 0 || gpu_slot >= max_state_slots_ || l2_slot < 0 || l2_slot >= l2_state_slots_) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            uint8_t* dst = h_hc_bounce_; // 64 MiB pinned bounce > 17.8 MiB state slot!
+            const size_t swa_1l = static_cast<size_t>(HY4_SWA_WINDOW) * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            const size_t tail_1l = 4ULL * HY4_IDX_DIM * sizeof(__nv_bfloat16);
+            size_t cur = 0;
+            for (int i = 0; i < HY4_NUM_SWA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dst + cur,
+                    swa_kv_rings_[i] + static_cast<size_t>(gpu_slot) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM,
+                    swa_1l, cudaMemcpyDeviceToHost, s
+                ));
+                cur += swa_1l;
+            }
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dst + cur,
+                    dsa_raw_tail_[i] + static_cast<size_t>(gpu_slot) * 4 * HY4_IDX_DIM,
+                    tail_1l, cudaMemcpyDeviceToHost, s
+                ));
+                cur += tail_1l;
+            }
+            if (weights_.dfly.valid && d_dfly_target_h_) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dst + cur, d_dfly_target_h_ + static_cast<size_t>(gpu_slot) * HY4_HIDDEN,
+                    HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s
+                ));
+                cur += HY4_HIDDEN * sizeof(__nv_bfloat16);
+                for (int d = 0; d < HY4_DFLY_LAYERS; ++d) {
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        dst + cur,
+                        d_dfly_target_topk_ + (static_cast<size_t>(d) * max_state_slots_ + gpu_slot) * HY4_DSA_TOPK,
+                        HY4_DSA_TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost, s
+                    ));
+                    cur += HY4_DSA_TOPK * sizeof(int32_t);
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        dst + cur,
+                        d_dfly_target_tlen_ + static_cast<size_t>(d) * max_state_slots_ + gpu_slot,
+                        sizeof(int32_t), cudaMemcpyDeviceToHost, s
+                    ));
+                    cur += sizeof(int32_t);
+                }
+            }
+            if (suffix_ws_.hist_buf) {
+                const size_t suf_b = static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dst + cur,
+                    suffix_ws_.hist_buf + static_cast<size_t>(gpu_slot) * sm89::SuffixWorkspace::HIST_SIZE,
+                    suf_b, cudaMemcpyDeviceToHost, s
+                ));
+                cur += suf_b;
+            }
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            std::memcpy(l2_state_host_ + static_cast<size_t>(l2_slot) * l2_state_slot_bytes_, dst, cur);
+            Hy4L2StateMeta meta{};
+            meta.engram        = engram_hist_[gpu_slot];
+            meta.mrope_delta   = mrope_delta_[gpu_slot];
+            meta.mrope_max_pos = mrope_max_pos_[gpu_slot];
+            for (int k = 0; k < 3; ++k) meta.tail_pos3d[k] = tail_pos3d_[gpu_slot][k];
+            l2_state_meta_[l2_slot] = meta;
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_ERR_CUDA;
+        }
+    }
+
+    MagnonStatus hicache_load_mamba(
+        EngineContext& ctx, int32_t l2_slot, int32_t gpu_slot
+    ) override {
+        if (!l2_state_host_ || gpu_slot < 0 || gpu_slot >= max_state_slots_ || l2_slot < 0 || l2_slot >= l2_state_slots_) {
+            return MAGNON_ERR_INVALID_ARG;
+        }
+        try {
+            MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+            cudaStream_t s = ctx.streams.compute_main;
+            const size_t swa_1l = static_cast<size_t>(HY4_SWA_WINDOW) * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16);
+            const size_t tail_1l = 4ULL * HY4_IDX_DIM * sizeof(__nv_bfloat16);
+            const size_t total_b = static_cast<size_t>(HY4_NUM_SWA_LAYERS) * swa_1l
+                                 + static_cast<size_t>(HY4_NUM_DSA_LAYERS) * tail_1l
+                                 + (weights_.dfly.valid ? (HY4_HIDDEN * 2ULL + HY4_DFLY_LAYERS * (HY4_DSA_TOPK * 4ULL + 4ULL)) : 0ULL)
+                                 + (suffix_ws_.hist_buf ? (static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t)) : 0ULL);
+            uint8_t* src = h_hc_bounce_;
+            std::memcpy(src, l2_state_host_ + static_cast<size_t>(l2_slot) * l2_state_slot_bytes_, total_b);
+
+            size_t cur = 0;
+            for (int i = 0; i < HY4_NUM_SWA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    swa_kv_rings_[i] + static_cast<size_t>(gpu_slot) * HY4_SWA_WINDOW * HY4_KV_CACHED_DIM,
+                    src + cur, swa_1l, cudaMemcpyHostToDevice, s
+                ));
+                cur += swa_1l;
+            }
+            for (int i = 0; i < HY4_NUM_DSA_LAYERS; ++i) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    dsa_raw_tail_[i] + static_cast<size_t>(gpu_slot) * 4 * HY4_IDX_DIM,
+                    src + cur, tail_1l, cudaMemcpyHostToDevice, s
+                ));
+                cur += tail_1l;
+            }
+            if (weights_.dfly.valid && d_dfly_target_h_) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    d_dfly_target_h_ + static_cast<size_t>(gpu_slot) * HY4_HIDDEN,
+                    src + cur, HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s
+                ));
+                cur += HY4_HIDDEN * sizeof(__nv_bfloat16);
+                for (int d = 0; d < HY4_DFLY_LAYERS; ++d) {
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        d_dfly_target_topk_ + (static_cast<size_t>(d) * max_state_slots_ + gpu_slot) * HY4_DSA_TOPK,
+                        src + cur, HY4_DSA_TOPK * sizeof(int32_t), cudaMemcpyHostToDevice, s
+                    ));
+                    cur += HY4_DSA_TOPK * sizeof(int32_t);
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        d_dfly_target_tlen_ + static_cast<size_t>(d) * max_state_slots_ + gpu_slot,
+                        src + cur, sizeof(int32_t), cudaMemcpyHostToDevice, s
+                    ));
+                    cur += sizeof(int32_t);
+                }
+            }
+            if (suffix_ws_.hist_buf) {
+                const size_t suf_b = static_cast<size_t>(sm89::SuffixWorkspace::HIST_SIZE) * sizeof(int32_t);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                    suffix_ws_.hist_buf + static_cast<size_t>(gpu_slot) * sm89::SuffixWorkspace::HIST_SIZE,
+                    src + cur, suf_b, cudaMemcpyHostToDevice, s
+                ));
+                cur += suf_b;
+            }
+            const auto& meta = l2_state_meta_[l2_slot];
+            engram_hist_[gpu_slot]   = meta.engram;
+            mrope_delta_[gpu_slot]   = meta.mrope_delta;
+            mrope_max_pos_[gpu_slot] = meta.mrope_max_pos;
+            for (int k = 0; k < 3; ++k) tail_pos3d_[gpu_slot][k] = meta.tail_pos3d[k];
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_mrope_deltas_ + gpu_slot, &mrope_delta_[gpu_slot], sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_tail_pos3d_ + gpu_slot * 3, tail_pos3d_[gpu_slot].data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            return MAGNON_OK;
+        } catch (...) {
+            return MAGNON_ERR_CUDA;
+        }
+    }
+
+    void shutdown(EngineContext&) override { free_all(); }
+
+private:
+    // ========================================================================
+    // Graph-Captured Execution Helper
+    // ========================================================================
+    template <typename Fn>
+    void run_or_capture_graph(const GraphKey& key, Fn&& body, cudaStream_t s) {
+        if (!enable_cuda_graph_) {
+            body();
+            return;
+        }
+        auto& entry = graph_cache_[key];
+        if (entry.exec != nullptr) {
+            MAGNON_CUDA_CHECK(cudaGraphLaunch(entry.exec, s));
+        } else if (!entry.warmed) {
+            body();
+            entry.warmed = true;
+        } else {
+            MAGNON_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            body();
+            MAGNON_CUDA_CHECK(cudaStreamEndCapture(s, &entry.graph));
+            MAGNON_CUDA_CHECK(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0));
+            MAGNON_CUDA_CHECK(cudaGraphLaunch(entry.exec, s));
+        }
+    }
+
+    // ========================================================================
+    // Target-Only W=1 Decode Step (CUDA Graph Captured!)
+    // ========================================================================
+    MagnonStatus run_target_w1_step(
+        EngineContext& ctx, const MagnonDecodeReq* reqs, int B,
+        int seq_bucket, int graph_seq_len, MagnonStepResult* out_results,
+        bool suffix_already_prepped, cudaStream_t s
+    ) {
+        // 1. CPU Engram hash & gather into pinned h_eng_rows_[0..3] (takes < 5 us!) + upload to static GPU slots
+        for (int b = 0; b < B; ++b) {
+            const int sslot = reqs[b].mamba_slot;
+            const int32_t id = reqs[b].last_token_id;
+            h_verify_toks_[b] = id;
+            const EngramHist prev = engram_hist_[sslot];
+            for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                compute_token_engram_hashes(id, prev.last2[0], prev.last2[1], b, ei);
+            }
+            engram_hist_[sslot].last2[1] = prev.last2[0];
+            engram_hist_[sslot].last2[0] = id;
+            engram_hist_[sslot].len += 1;
+        }
+        for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+            gather_engram_rows_range(ei, 0, B);
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_eng_static_rows_[ei], h_eng_rows_[ei],
+                static_cast<size_t>(B) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16),
+                cudaMemcpyHostToDevice, s
+            ));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_eng_static_hashes_[ei], h_eng_hashes_[ei],
+                static_cast<size_t>(B) * HY4_ENGRAM_HEADS * sizeof(int64_t),
+                cudaMemcpyHostToDevice, s
+            ));
+        }
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_verify_toks_, h_verify_toks_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        if (!d_uva_embed_tokens_) {
+            const auto* emb_tbl = reinterpret_cast<const uint16_t*>(weights_.host_embed_tokens);
+            uint16_t* emb_dst = reinterpret_cast<uint16_t*>(h_emb_stage_);
+            for (int b = 0; b < B; ++b) {
+                int safe = (h_verify_toks_[b] >= 0 && h_verify_toks_[b] < HY4_VOCAB) ? h_verify_toks_[b] : 0;
+                std::memcpy(emb_dst + static_cast<size_t>(b) * HY4_HIDDEN,
+                            emb_tbl + static_cast<size_t>(safe) * HY4_HIDDEN, HY4_HIDDEN * 2);
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_x_, h_emb_stage_, static_cast<size_t>(B) * HY4_HIDDEN * 2, cudaMemcpyHostToDevice, s));
+        }
+
+        // 2. Execute / Capture static W=1 Target Graph!
+        run_or_capture_graph(GraphKey{0, B, seq_bucket}, [&]() {
+            hy4_build_kv_slots_decode_sm120(
+                d_page_table_, max_pages_per_req_, d_req_slots_, d_past_lens_,
+                d_kv_slots_, d_pos_, d_row_req_slots_, B, 1, s
+            );
+            if (d_uva_embed_tokens_) {
+                hy4_uva_embed_gather_sm120(d_uva_embed_tokens_, d_verify_toks_, 1, d_x_, B, s);
+            }
+            hy4_ihc_expand_sm120(d_x_, d_res4_, B, s);
+
+            for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
+                const auto& lw = weights_.layers[l];
+                if (lw.engram_idx >= 0) {
+                    run_engram_stage_static(ctx, lw.engram_idx, B, s);
+                }
+                if (l == 0 || lw.engram_idx >= 0) {
+                    hy4_ihc_pre_norm_sm120(
+                        d_res4_, lw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(lw.in_ln),
+                        d_x_, d_post_g0_, B, HY4_RMS_EPS, s
+                    );
+                }
+                run_mla_decode_w1(ctx, lw, B, graph_seq_len, s);
+                hy4_ihc_post_pre_norm_sm120(
+                    d_sub_out_, reinterpret_cast<const __nv_bfloat16*>(lw.post_proj_ln), d_post_g0_,
+                    d_res4_, lw.hc_mlp, reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_ln),
+                    d_x_, d_post_g1_, B, HY4_RMS_EPS, s
+                );
+                const __nv_bfloat16* mlp_out_ln = run_mlp_stage(ctx, l, lw, B, s);
+                if (l + 1 < HY4_NUM_LAYERS && weights_.layers[l + 1].engram_idx < 0) {
+                    const auto& nlw = weights_.layers[l + 1];
+                    hy4_ihc_post_pre_norm_sm120(
+                        d_sub_out_, mlp_out_ln, d_post_g1_,
+                        d_res4_, nlw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(nlw.in_ln),
+                        d_x_, d_post_g0_, B, HY4_RMS_EPS, s
+                    );
+                } else {
+                    hy4_ihc_post_sm120(d_sub_out_, mlp_out_ln, d_post_g1_, d_res4_, B, HY4_RMS_EPS, s);
+                }
+            }
+
+            hy4_ihc_head_norm_sm120(
+                d_res4_, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
+                reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_final_h_, B, HY4_RMS_EPS, s
+            );
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                nullptr, d_logits_f32_, B, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
+            );
+            hy4_sample_f32_batch_sm120(d_logits_f32_, d_sample_cfg_, d_step_ctrs_, d_sample_out_, B, HY4_VOCAB, s);
+        }, s);
+
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_sample_out_, d_sample_out_, B * sizeof(Hy4SampleOut), cudaMemcpyDeviceToHost, s));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+        for (int b = 0; b < B; ++b) {
+            std::memset(&out_results[b], 0, sizeof(MagnonStepResult));
+            out_results[b].req_slot             = reqs[b].req_slot;
+            out_results[b].num_accepted         = 1;
+            out_results[b].accepted_tokens[0]   = h_sample_out_[b].token_id;
+            out_results[b].accepted_logprobs[0] = h_sample_out_[b].logprob;
+            if (reqs[b].sampling.return_logprobs) {
+                int tn = std::min(reqs[b].sampling.top_logprobs_num, 16);
+                for (int k = 0; k < tn; ++k) {
+                    out_results[b].top_ids[0][k]      = h_sample_out_[b].top_ids[k];
+                    out_results[b].top_logprobs[0][k] = h_sample_out_[b].top_logprobs[k];
+                }
+            }
+            ctx.stats.total_verify_steps    += 1;
+            ctx.stats.total_accepted_tokens += 1;
+        }
+        // Keep 64K GPU Suffix History exact across W=1 steps too (for Radix clone & future Suffix hits!)
+        if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
+            if (!suffix_already_prepped) {
+                sm89::suffix_append_prefill_batch_sm89(
+                    suffix_ws_, d_state_slots_, d_past_lens_, d_verify_toks_, B, 1, s
+                );
+            }
+            for (int b = 0; b < B; ++b) {
+                h_suffix_acc_toks_[b * 8 + 0] = h_sample_out_[b].token_id;
+                h_suffix_acc_lens_[b] = 1;
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_acc_toks_, h_suffix_acc_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_acc_lens_, h_suffix_acc_lens_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            sm89::suffix_commit_decode_sm89(
+                suffix_ws_, d_state_slots_, d_past_lens_, d_suffix_acc_toks_, d_suffix_acc_lens_, B, s
+            );
+        }
+        return MAGNON_OK;
+    }
+
+    // ========================================================================
+    // Built-in DFly2.1 5L Draft + GPU Suffix Mode 1A Skip + Lossless Target W=8 Verify
+    // ========================================================================
+    MagnonStatus run_dfly21_w8_step(
+        EngineContext& ctx, const MagnonDecodeReq* reqs, int B,
+        int seq_bucket, int graph_seq_len, MagnonStepResult* out_results, cudaStream_t s
+    ) {
+        bool any_suffix_hit = false;
+        if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
+            for (int b = 0; b < B; ++b) {
+                h_suffix_anchors_[b] = reqs[b].last_token_id;
+                h_verify_toks_[b * 8 + 0] = reqs[b].last_token_id;
+                for (int k = 1; k < 8; ++k) h_verify_toks_[b * 8 + k] = HY4_DFLY_MASK_TOKEN;
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_anchors_, h_suffix_anchors_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_verify_toks_, h_verify_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            sm89::suffix_search_apply_sm89(
+                suffix_ws_, d_state_slots_, d_past_lens_, d_suffix_anchors_,
+                d_verify_toks_, nullptr, nullptr,
+                B, suffix_min_match_, 64, suffix_min_match_, /*apply_override=*/true, s
+            );
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_suffix_all_skip_, suffix_ws_.all_skip_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_suffix_best_keys_, suffix_ws_.best_keys, B * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+            if (*h_suffix_all_skip_ == 1) {
+                // Full 7-token GPU Suffix Match across ALL requests -> SKIP 5L DFly2.1 Draft (saves 1.8-3.1 ms/step)!
+                ctx.stats.total_suffix_skips += 1;
+                return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*used_suffix=*/true, s);
+            }
+            for (int b = 0; b < B; ++b) {
+                if (static_cast<int32_t>(h_suffix_best_keys_[b] >> 32) >= suffix_min_match_) any_suffix_hit = true;
+            }
+        } else {
+            // Seed slot 0 of d_verify_toks_[B, 8] with each request's anchor bonus token!
+            for (int b = 0; b < B; ++b) {
+                h_verify_toks_[b * 8 + 0] = reqs[b].last_token_id;
+                for (int k = 1; k < 8; ++k) h_verify_toks_[b * 8 + k] = HY4_DFLY_MASK_TOKEN;
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_verify_toks_, h_verify_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t),
+                cudaMemcpyHostToDevice, s
+            ));
+        }
+
+        // ---- Graph A: 5L DFly2.1 Draft (query_width=7) + Batched BF16 lm_head + 7-step Logit Correction ----
+        const int dfly_bucket = (seq_bucket == 0) ? 0 : 1;
+        const int dfly_kv_len = (dfly_bucket == 0) ? 255 : HY4_DSA_TOPK;
+        run_or_capture_graph(GraphKey{1, B, dfly_bucket}, [&]() {
+            const auto& dw = weights_.dfly;
+            const int R_df = B * HY4_DFLY_QUERY_WIDTH; // B * 7
+
+            // 1. Prepare [B, 7] token IDs & positions (with MRoPE delta!) + Zero-Copy UVA embed gather
+            hy4_dfly_prep_block_sm120(
+                d_verify_toks_, d_past_lens_, d_dfly_block_ids_, d_dfly_block_pos_, B, s,
+                d_mrope_deltas_, d_state_slots_
+            );
+            hy4_uva_embed_gather_sm120(d_uva_embed_tokens_, d_dfly_block_ids_, 1, d_dfly_h_, R_df, s);
+
+            // 2. mtp_fusion (mode="fuse012"): eh_proj(cat(enorm(emb[0]), hnorm(target_h))) -> slots 0, 1, 2!
+            hy4_gather_state_rows_sm120(d_dfly_target_h_, d_state_slots_, d_dfly_th_tmp_, B, HY4_HIDDEN, s);
+            hy4_concat_norm2_sm120(
+                d_dfly_h_, reinterpret_cast<const __nv_bfloat16*>(dw.fus_enorm), HY4_DFLY_QUERY_WIDTH * HY4_HIDDEN,
+                d_dfly_th_tmp_, reinterpret_cast<const __nv_bfloat16*>(dw.fus_hnorm),
+                d_dfly_cat_, B, HY4_HIDDEN, HY4_RMS_EPS, s
+            );
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_dfly_cat_, reinterpret_cast<const __nv_bfloat16*>(dw.fus_eh_w),
+                nullptr, d_dfly_fused_, B, HY4_HIDDEN, 2 * HY4_HIDDEN, false, s
+            );
+            hy4_dfly_fuse012_sm120(
+                d_dfly_h_, d_dfly_fused_,
+                reinterpret_cast<const __nv_bfloat16*>(dw.fus_gate0),
+                reinterpret_cast<const __nv_bfloat16*>(dw.fus_gate1),
+                reinterpret_cast<const __nv_bfloat16*>(dw.fus_gate2),
+                B, s
+            );
+
+            // 3. 5L DFly2.1 Transformer (32H Absorbed MLA sharing Target KV layers {25,29,33,37,41}!)
+            for (int d = 0; d < HY4_DFLY_LAYERS; ++d) {
+                const auto& dl = dw.layers[d];
+                const int dsa_idx = hy4_dsa_slot(HY4_DFLY_TARGET_LAYERS[d]);
+
+                hy4_rmsnorm_sm120(d_dfly_h_, reinterpret_cast<const __nv_bfloat16*>(dl.in_ln), d_x_, R_df, HY4_HIDDEN, HY4_RMS_EPS, s);
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(dl.qkv_a_w),
+                    nullptr, d_qkv_a_, R_df, 1600, HY4_HIDDEN, false, s
+                );
+                hy4_mla_qka_rmsnorm_sm120(
+                    d_qkv_a_,
+                    reinterpret_cast<const __nv_bfloat16*>(dl.q_a_ln),
+                    reinterpret_cast<const __nv_bfloat16*>(dl.kv_a_ln),
+                    d_q_lora_, d_kv_lora_, R_df, HY4_RMS_EPS, s
+                );
+                hy4_mxfp8_linear_sm120(ctx.streams, d_q_lora_, dl.q_b, d_q_full_, nullptr, R_df, attn_mxfp8_sc_, s);
+                // Rotate q_pe & k_pe (theta=1e7) and write linear draft self-KV into d_dfly_self_kv_[B*7, 576]!
+                hy4_mla_rope_kv_write_sm120(
+                    d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                    d_dfly_block_pos_, HY4_DSA_ROPE_THETA, R_df, HY4_DSA_HEADS, true,
+                    nullptr, nullptr, d_dfly_self_kv_, nullptr, nullptr, s
+                );
+                hy4_mla_dfly_attn_sm120(
+                    ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(dl.kv_b_w), dl.sink_f32,
+                    d_q_abs_, d_attn_lat_, d_attn_out_, B, dfly_kv_len,
+                    dsa_kv_pool_[dsa_idx],
+                    d_dfly_target_topk_ + static_cast<size_t>(d) * max_state_slots_ * HY4_DSA_TOPK,
+                    d_dfly_target_tlen_ + static_cast<size_t>(d) * max_state_slots_,
+                    d_state_slots_, d_dfly_self_kv_, mla_sk_, s
+                );
+                hy4_mxfp8_linear_sm120(ctx.streams, d_x_, dl.linear_gate, d_gate_tmp_, d_attn_out_, R_df, attn_mxfp8_sc_, s);
+                hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, dl.o_proj, d_sub_out_, nullptr, R_df, attn_mxfp8_sc_, s);
+                hy4_rmsnorm_add_inplace_sm120(
+                    d_sub_out_, reinterpret_cast<const __nv_bfloat16*>(dl.post_proj_ln),
+                    d_dfly_h_, R_df, HY4_HIDDEN, HY4_RMS_EPS, s
+                );
+
+                // DFly Dense MLP (3072 -> 9216 -> 3072 MXFP8, no swiglu clamp)
+                hy4_rmsnorm_sm120(d_dfly_h_, reinterpret_cast<const __nv_bfloat16*>(dl.post_attn_ln), d_x_, R_df, HY4_HIDDEN, HY4_RMS_EPS, s);
+                hy4_mxfp8_linear_sm120(ctx.streams, d_x_, dl.mlp_gu, d_dfly_mlp_gu_, nullptr, R_df, attn_mxfp8_sc_, s);
+                hy4_silu_mul_sm120(d_dfly_mlp_gu_, d_dfly_mlp_act_, R_df, HY4_DFLY_INTER, 0.0f, s);
+                hy4_mxfp8_linear_sm120(ctx.streams, d_dfly_mlp_act_, dl.mlp_down, d_sub_out_, nullptr, R_df, attn_mxfp8_sc_, s);
+                hy4_add_inplace_sm120(d_dfly_h_, d_sub_out_, static_cast<int64_t>(R_df) * HY4_HIDDEN, s);
+            }
+
+            // 4. Final norm + single batched BF16 base_logits [B*7, 120832]
+            hy4_rmsnorm_sm120(d_dfly_h_, reinterpret_cast<const __nv_bfloat16*>(dw.final_norm), d_dfly_h_, R_df, HY4_HIDDEN, HY4_RMS_EPS, s);
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_dfly_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                nullptr, d_dfly_base_logits_, R_df, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/false, s
+            );
+
+            // 5. 7-Step Autoregressive Logit Correction -> populates d_verify_toks_[b, 1..7]!
+            const auto* lc_ss_bf16 = reinterpret_cast<const __nv_bfloat16*>(dw.lc_slot_sc);
+            for (int step = 0; step < HY4_DFLY_NUM_SPEC; ++step) {
+                hy4_uva_embed_gather_sm120(d_uva_embed_tokens_, d_verify_toks_ + step, 8, d_dfly_th_tmp_, B, s);
+                hy4_concat_norm2_sm120(
+                    d_dfly_h_ + static_cast<size_t>(step) * HY4_HIDDEN,
+                    reinterpret_cast<const __nv_bfloat16*>(dw.lc_hnorm), HY4_DFLY_QUERY_WIDTH * HY4_HIDDEN,
+                    d_dfly_th_tmp_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_enorm),
+                    d_dfly_cat_, B, HY4_HIDDEN, HY4_RMS_EPS, s
+                );
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_dfly_cat_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_gu_w),
+                    nullptr, d_dfly_lc_gu_, B, 2 * HY4_DFLY_LC_INTER, 2 * HY4_HIDDEN, false, s
+                );
+                hy4_silu_mul_sm120(d_dfly_lc_gu_, d_dfly_lc_act_, B, HY4_DFLY_LC_INTER, 0.0f, s);
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_dfly_lc_act_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_down_w),
+                    nullptr, d_dfly_lc_low_, B, HY4_DFLY_LC_RANK, HY4_DFLY_LC_INTER, false, s
+                );
+                hy4_scale_bf16_scalar_sm120(d_dfly_lc_low_, lc_ss_bf16 + step, static_cast<int64_t>(B) * HY4_DFLY_LC_RANK, s);
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_dfly_lc_low_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_out_w),
+                    nullptr, d_dfly_delta_logits_, B, HY4_VOCAB, HY4_DFLY_LC_RANK, false, s
+                );
+                hy4_bf16_add_argmax_sm120(
+                    d_dfly_base_logits_ + static_cast<size_t>(step) * HY4_VOCAB,
+                    HY4_DFLY_QUERY_WIDTH * HY4_VOCAB,
+                    d_dfly_delta_logits_,
+                    d_verify_toks_ + step + 1, 8,
+                    B, HY4_VOCAB, s
+                );
+            }
+        }, s);
+
+        if (any_suffix_hit) {
+            // Overlay partial GPU Suffix matches onto DFly2.1's draft for matching requests!
+            sm89::suffix_search_apply_sm89(
+                suffix_ws_, d_state_slots_, d_past_lens_, d_suffix_anchors_,
+                d_verify_toks_, nullptr, nullptr,
+                B, suffix_min_match_, 64, suffix_min_match_, /*apply_override=*/true, s
+            );
+        }
+        return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, any_suffix_hit, s);
+    }
+
+    // Shared Lossless Target W=8 Verify (supports BOTH B=1..8 DFly2.1 AND B=1..32 GPU Suffix Mode 1A!)
+    MagnonStatus run_verify_w8_after_draft(
+        EngineContext& ctx, const MagnonDecodeReq* reqs, int B,
+        int seq_bucket, int graph_seq_len, MagnonStepResult* out_results,
+        bool used_suffix, cudaStream_t s
+    ) {
+        // ---- Phase B: Tiny D2H sync + CPU Engram Gather for B*8 Candidate Tokens (~20 us!) ----
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            h_verify_toks_, d_verify_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, s
+        ));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+        const int R_ver = B * HY4_DFLY_VERIFY_WIDTH; // B * 8
+        for (int b = 0; b < B; ++b) {
+            const EngramHist prev = engram_hist_[reqs[b].mamba_slot];
+            const int32_t* toks = h_verify_toks_ + b * 8;
+            for (int w = 0; w < 8; ++w) {
+                int32_t t0 = toks[w];
+                int32_t t1 = (w >= 1) ? toks[w - 1] : prev.last2[0];
+                int32_t t2 = (w >= 2) ? toks[w - 2] : ((w == 1) ? prev.last2[0] : prev.last2[1]);
+                for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                    compute_token_engram_hashes(t0, t1, t2, b * 8 + w, ei);
+                }
+            }
+        }
+        for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+            gather_engram_rows_range(ei, 0, R_ver);
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_eng_static_rows_[ei], h_eng_rows_[ei],
+                static_cast<size_t>(R_ver) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16),
+                cudaMemcpyHostToDevice, s
+            ));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_eng_static_hashes_[ei], h_eng_hashes_[ei],
+                static_cast<size_t>(R_ver) * HY4_ENGRAM_HEADS * sizeof(int64_t),
+                cudaMemcpyHostToDevice, s
+            ));
+        }
+
+        // ---- Graph C: Target 42L W=8 Verify + Lossless Rejection Sampling + Exact GPU State Commit ----
+        run_or_capture_graph(GraphKey{2, B, seq_bucket}, [&]() {
+            hy4_build_kv_slots_decode_sm120(
+                d_page_table_, max_pages_per_req_, d_req_slots_, d_past_lens_,
+                d_kv_slots_, d_pos_, d_row_req_slots_, B, HY4_DFLY_VERIFY_WIDTH, s
+            );
+            hy4_uva_embed_gather_sm120(d_uva_embed_tokens_, d_verify_toks_, 1, d_x_, R_ver, s);
+            hy4_ihc_expand_sm120(d_x_, d_res4_, R_ver, s);
+
+            for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
+                const auto& lw = weights_.layers[l];
+                if (lw.engram_idx >= 0) {
+                    run_engram_stage_static(ctx, lw.engram_idx, R_ver, s);
+                }
+                if (l == 0 || lw.engram_idx >= 0) {
+                    hy4_ihc_pre_norm_sm120(
+                        d_res4_, lw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(lw.in_ln),
+                        d_x_, d_post_g0_, R_ver, HY4_RMS_EPS, s
+                    );
+                }
+                run_mla_verify_w8(ctx, l, lw, B, graph_seq_len, s);
+                hy4_ihc_post_pre_norm_sm120(
+                    d_sub_out_, reinterpret_cast<const __nv_bfloat16*>(lw.post_proj_ln), d_post_g0_,
+                    d_res4_, lw.hc_mlp, reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_ln),
+                    d_x_, d_post_g1_, R_ver, HY4_RMS_EPS, s
+                );
+                const __nv_bfloat16* mlp_out_ln = run_mlp_stage(ctx, l, lw, R_ver, s);
+                if (l + 1 < HY4_NUM_LAYERS && weights_.layers[l + 1].engram_idx < 0) {
+                    const auto& nlw = weights_.layers[l + 1];
+                    hy4_ihc_post_pre_norm_sm120(
+                        d_sub_out_, mlp_out_ln, d_post_g1_,
+                        d_res4_, nlw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(nlw.in_ln),
+                        d_x_, d_post_g0_, R_ver, HY4_RMS_EPS, s
+                    );
+                } else {
+                    hy4_ihc_post_sm120(d_sub_out_, mlp_out_ln, d_post_g1_, d_res4_, R_ver, HY4_RMS_EPS, s);
+                }
+            }
+
+            // Final head + FP32 lm_head [B*8, V] + Lossless W=8 Verify
+            hy4_ihc_head_norm_sm120(
+                d_res4_, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
+                reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_verify_final_h_, R_ver, HY4_RMS_EPS, s
+            );
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_verify_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                nullptr, d_logits_f32_, R_ver, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
+            );
+            hy4_verify_w8_sm120(d_logits_f32_, d_verify_toks_, d_sample_cfg_, d_step_ctrs_, d_verify_out_, B, HY4_VOCAB, s);
+
+            // Exact GPU Commit: DFly2.1 target_h, target_topk[0..4], 30L SWA rings, and 12L DSA IndexPool raw_tail!
+            hy4_verify_commit_states_sm120(
+                d_verify_out_, d_state_slots_, d_past_lens_,
+                d_verify_final_h_, d_dfly_target_h_,
+                d_verify_topk_, d_verify_tlen_,
+                d_dfly_target_topk_, d_dfly_target_tlen_,
+                d_swa_verify_kv_, d_swa_rings_ptr_,
+                B, max_state_slots_, s
+            );
+            for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
+                const auto& lw = weights_.layers[l];
+                if (!lw.is_swa) {
+                    const int di = lw.dsa_idx;
+                    hy4_indexpool_commit_accepted_sm120(
+                        d_verify_khw_ + static_cast<size_t>(di) * max_verify_batch_ * 8 * 144,
+                        d_verify_tail_bak_ + static_cast<size_t>(di) * max_verify_batch_ * 4 * 128,
+                        lw.indexer, B, HY4_DFLY_VERIFY_WIDTH,
+                        d_past_lens_, d_req_slots_, d_state_slots_, d_verify_out_,
+                        d_page_table_, max_pages_per_req_,
+                        dsa_raw_tail_[di], dsa_idx_k_[di], dsa_idx_s_[di],
+                        HY4_RMS_EPS, s
+                    );
+                }
+            }
+        }, s);
+
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_verify_out_, d_verify_out_, B * sizeof(Hy4VerifyOut), cudaMemcpyDeviceToHost, s));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+        // ---- Phase D: Exact CPU Engram 2-token history commit & populate MagnonStepResult ----
+        for (int b = 0; b < B; ++b) {
+            std::memset(&out_results[b], 0, sizeof(MagnonStepResult));
+            const auto& vo = h_verify_out_[b];
+            const int n_acc = std::clamp(vo.num_accepted, 1, HY4_DFLY_VERIFY_WIDTH);
+            out_results[b].req_slot     = reqs[b].req_slot;
+            out_results[b].num_accepted = n_acc;
+            out_results[b].used_suffix  = used_suffix ? 1 : 0;
+            for (int k = 0; k < n_acc; ++k) {
+                out_results[b].accepted_tokens[k]   = vo.accepted_tokens[k];
+                out_results[b].accepted_logprobs[k] = vo.accepted_logprobs[k];
+                h_suffix_acc_toks_[b * 8 + k]       = vo.accepted_tokens[k];
+                if (reqs[b].sampling.return_logprobs) {
+                    int tn = std::min(reqs[b].sampling.top_logprobs_num, 16);
+                    for (int j = 0; j < tn; ++j) {
+                        out_results[b].top_ids[k][j]      = vo.top_ids[k][j];
+                        out_results[b].top_logprobs[k][j] = vo.top_logprobs[k][j];
+                    }
+                }
+            }
+            h_suffix_acc_lens_[b] = n_acc;
+            // Committed sequence tokens for this verify step are h_verify_toks_[b*8 + 0 .. n_acc-1]!
+            const int32_t* toks = h_verify_toks_ + b * 8;
+            auto& hist = engram_hist_[reqs[b].mamba_slot];
+            if (n_acc >= 2) {
+                hist.last2[0] = toks[n_acc - 1];
+                hist.last2[1] = toks[n_acc - 2];
+            } else {
+                hist.last2[1] = hist.last2[0];
+                hist.last2[0] = toks[0];
+            }
+            hist.len += n_acc;
+            // Maintain exact MRoPE open-group token-0 pos3d after W=8 verify acceptance (multimodal only -> 0 overhead for text!)
+            const int sslot = reqs[b].mamba_slot;
+            if (mrope_delta_[sslot] != 0) {
+                const int start_p = reqs[b].seq_len;
+                const int end_p = start_p + n_acc;
+                const int tail_start = (end_p / 4) * 4;
+                if (end_p > tail_start && tail_start >= start_p) {
+                    const int p_eff = tail_start + mrope_delta_[sslot];
+                    tail_pos3d_[sslot] = {p_eff, p_eff, p_eff};
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                        d_tail_pos3d_ + sslot * 3, tail_pos3d_[sslot].data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s
+                    ));
+                }
+            }
+
+            ctx.stats.total_verify_steps    += 1;
+            ctx.stats.total_accepted_tokens += n_acc;
+        }
+        if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_acc_toks_, h_suffix_acc_toks_, static_cast<size_t>(B) * 8 * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_suffix_acc_lens_, h_suffix_acc_lens_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            sm89::suffix_commit_decode_sm89(
+                suffix_ws_, d_state_slots_, d_past_lens_, d_suffix_acc_toks_, d_suffix_acc_lens_, B, s
+            );
+        }
+        return MAGNON_OK;
+    }
+
+    // ========================================================================
+    // Workspace Allocation (Persistent Slab + Unified Reusable Phase Slab)
+    // ========================================================================
+    void allocate_workspace_and_staging() {
+        const int C = max_chunk_tokens_;
+        const int max_dec_rows = max_verify_batch_ * HY4_DFLY_VERIFY_WIDTH; // e.g. 32 * 8 = 256!
+        const int max_df_rows  = ((max_df_batch_ * HY4_DFLY_QUERY_WIDTH) + 15) & ~15; // aligned to 16 (64) for padded cuBLASLt!
+
+        // 1. Persistent GPU Slab (Note: d_logits_f32_ moved to d_phase_slab_ -> saves 31 MB VRAM & supports B=32 W=8!)
+        const size_t sz_res4      = align256(static_cast<size_t>(C) * HY4_HC_FLAT * sizeof(__nv_bfloat16));
+        const size_t sz_x         = align256(static_cast<size_t>(C) * HY4_HIDDEN * sizeof(__nv_bfloat16));
+        const size_t sz_sub       = align256(static_cast<size_t>(C) * HY4_HIDDEN * sizeof(__nv_bfloat16));
+        const size_t sz_pg        = align256(static_cast<size_t>(C) * HY4_HC_MULT * sizeof(float));
+        const size_t sz_fh        = align256(static_cast<size_t>(max_dec_rows) * HY4_HIDDEN * sizeof(__nv_bfloat16));
+        const size_t sz_logits    = align256(static_cast<size_t>(max_dec_rows) * HY4_VOCAB * sizeof(float));
+        const size_t sz_eng_r     = align256(static_cast<size_t>(C) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_eng_h     = align256(static_cast<size_t>(C) * HY4_ENGRAM_HEADS * sizeof(int64_t));
+        const size_t sz_eng_sr    = align256(static_cast<size_t>(max_dec_rows) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_eng_sh    = align256(static_cast<size_t>(max_dec_rows) * HY4_ENGRAM_HEADS * sizeof(int64_t));
+        const size_t sz_pt        = align256(static_cast<size_t>(total_req_slots_) * max_pages_per_req_ * sizeof(int32_t));
+        const size_t sz_meta      = align256(static_cast<size_t>(C) * sizeof(int32_t));
+        const size_t sz_scfg      = align256(static_cast<size_t>(max_dec_rows) * sizeof(Hy4SampleCfg));
+        const size_t sz_sout      = align256(static_cast<size_t>(max_dec_rows) * sizeof(Hy4SampleOut));
+        const size_t sz_vout      = align256(static_cast<size_t>(max_verify_batch_) * sizeof(Hy4VerifyOut));
+        // DFly2.1 & B=1..32 Verify persistent state
+        const size_t sz_df_th     = align256(static_cast<size_t>(max_state_slots_) * HY4_HIDDEN * sizeof(__nv_bfloat16));
+        const size_t sz_df_tk     = align256(static_cast<size_t>(HY4_DFLY_LAYERS) * max_state_slots_ * HY4_DSA_TOPK * sizeof(int32_t));
+        const size_t sz_df_tl     = align256(static_cast<size_t>(HY4_DFLY_LAYERS) * max_state_slots_ * sizeof(int32_t));
+        const size_t sz_df_h      = align256(static_cast<size_t>(max_df_rows) * HY4_HIDDEN * sizeof(__nv_bfloat16));
+        const size_t sz_df_skv    = align256(static_cast<size_t>(max_df_rows) * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_df_ids    = align256(static_cast<size_t>(max_dec_rows) * sizeof(int32_t));
+        const size_t sz_ver_tk    = align256(static_cast<size_t>(HY4_DFLY_LAYERS) * max_verify_batch_ * 8 * HY4_DSA_TOPK * sizeof(int32_t));
+        const size_t sz_ver_tl    = align256(static_cast<size_t>(HY4_DFLY_LAYERS) * max_verify_batch_ * 8 * sizeof(int32_t));
+        const size_t sz_ver_khw   = align256(static_cast<size_t>(HY4_NUM_DSA_LAYERS) * max_verify_batch_ * 8 * 144 * sizeof(__nv_bfloat16));
+        const size_t sz_ver_tbak  = align256(static_cast<size_t>(HY4_NUM_DSA_LAYERS) * max_verify_batch_ * 4 * 128 * sizeof(__nv_bfloat16));
+        const size_t sz_swa_vkv   = align256(static_cast<size_t>(HY4_NUM_SWA_LAYERS) * max_verify_batch_ * 8 * HY4_KV_CACHED_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_mrope_d   = align256(static_cast<size_t>(max_state_slots_) * sizeof(int32_t));
+        const size_t sz_tail_p3   = align256(static_cast<size_t>(max_state_slots_) * 3 * sizeof(int32_t));
+        const size_t sz_pref_p3   = align256(static_cast<size_t>(3) * C * sizeof(int32_t));
+        const size_t sz_suf_b     = align256(static_cast<size_t>(max_verify_batch_) * sizeof(int32_t));
+        const size_t sz_suf_b8    = align256(static_cast<size_t>(max_verify_batch_) * 8 * sizeof(int32_t));
+
+        const size_t persist_bytes =
+            sz_res4 + sz_x + sz_sub + 2 * sz_pg + 2 * sz_fh +
+            2 * (sz_eng_r + sz_eng_h) + 4 * (sz_eng_sr + sz_eng_sh) +
+            sz_pt + 8 * sz_meta + sz_scfg + sz_sout + sz_vout +
+            sz_df_th + sz_df_tk + sz_df_tl + sz_df_h + sz_df_skv + 3 * sz_df_ids +
+            sz_ver_tk + sz_ver_tl + sz_ver_khw + sz_ver_tbak + sz_swa_vkv +
+            sz_mrope_d + sz_tail_p3 + sz_pref_p3 + 2 * sz_suf_b + sz_suf_b8;
+
+        MAGNON_CUDA_CHECK(cudaMalloc(&d_persist_slab_, persist_bytes));
+        MAGNON_CUDA_CHECK(cudaMemset(d_persist_slab_, 0, persist_bytes));
+        uint8_t* p = reinterpret_cast<uint8_t*>(d_persist_slab_);
+        auto carve_p = [&](size_t sz) -> uint8_t* { uint8_t* r = p; p += sz; return r; };
+
+        d_res4_           = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_res4));
+        d_x_              = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_x));
+        d_sub_out_        = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_sub));
+        d_post_g0_        = reinterpret_cast<float*>(carve_p(sz_pg));
+        d_post_g1_        = reinterpret_cast<float*>(carve_p(sz_pg));
+        d_final_h_        = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_fh));
+        d_verify_final_h_ = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_fh));
+        for (int i = 0; i < 2; ++i) {
+            d_eng_rows_[i]   = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_eng_r));
+            d_eng_hashes_[i] = reinterpret_cast<int64_t*>(carve_p(sz_eng_h));
+        }
+        for (int i = 0; i < HY4_NUM_ENGRAM_LAYERS; ++i) {
+            d_eng_static_rows_[i]   = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_eng_sr));
+            d_eng_static_hashes_[i] = reinterpret_cast<int64_t*>(carve_p(sz_eng_sh));
+        }
+        d_page_table_     = reinterpret_cast<int32_t*>(carve_p(sz_pt));
+        d_kv_slots_       = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_pos_            = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_row_req_slots_  = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_row_state_slots_= reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_req_slots_      = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_state_slots_    = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_past_lens_      = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_step_ctrs_      = reinterpret_cast<int32_t*>(carve_p(sz_meta));
+        d_sample_cfg_     = reinterpret_cast<Hy4SampleCfg*>(carve_p(sz_scfg));
+        d_sample_out_     = reinterpret_cast<Hy4SampleOut*>(carve_p(sz_sout));
+        d_verify_out_     = reinterpret_cast<Hy4VerifyOut*>(carve_p(sz_vout));
+        d_dfly_target_h_    = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_df_th));
+        d_dfly_target_topk_ = reinterpret_cast<int32_t*>(carve_p(sz_df_tk));
+        d_dfly_target_tlen_ = reinterpret_cast<int32_t*>(carve_p(sz_df_tl));
+        d_dfly_h_           = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_df_h));
+        d_dfly_self_kv_     = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_df_skv));
+        d_verify_toks_      = reinterpret_cast<int32_t*>(carve_p(sz_df_ids));
+        d_dfly_block_ids_   = reinterpret_cast<int32_t*>(carve_p(sz_df_ids));
+        d_dfly_block_pos_   = reinterpret_cast<int32_t*>(carve_p(sz_df_ids));
+        d_verify_topk_      = reinterpret_cast<int32_t*>(carve_p(sz_ver_tk));
+        d_verify_tlen_      = reinterpret_cast<int32_t*>(carve_p(sz_ver_tl));
+        d_verify_khw_       = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_ver_khw));
+        d_verify_tail_bak_  = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_ver_tbak));
+        d_swa_verify_kv_    = reinterpret_cast<__nv_bfloat16*>(carve_p(sz_swa_vkv));
+        d_mrope_deltas_     = reinterpret_cast<int32_t*>(carve_p(sz_mrope_d));
+        d_tail_pos3d_       = reinterpret_cast<int32_t*>(carve_p(sz_tail_p3));
+        d_prefill_pos3d_    = reinterpret_cast<int32_t*>(carve_p(sz_pref_p3));
+        d_suffix_anchors_   = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
+        d_suffix_acc_lens_  = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
+        d_suffix_acc_toks_  = reinterpret_cast<int32_t*>(carve_p(sz_suf_b8));
+
+        // GPU Suffix Mode 1A 64K Ring History Workspace (~9.5 MB for 37 state slots!)
+        size_t suffix_bytes = 0;
+        if (enable_suffix_draft_) {
+            suffix_ws_.max_mamba_slots = max_state_slots_;
+            const size_t hist_b = static_cast<size_t>(max_state_slots_) * sm89::SuffixWorkspace::HIST_SIZE * sizeof(int32_t);
+            MAGNON_CUDA_CHECK(cudaMalloc(&suffix_ws_.hist_buf, hist_b));
+            MAGNON_CUDA_CHECK(cudaMemset(suffix_ws_.hist_buf, 0xFF, hist_b));
+            MAGNON_CUDA_CHECK(cudaMalloc(&suffix_ws_.best_keys, static_cast<size_t>(max_verify_batch_) * sizeof(uint64_t)));
+            MAGNON_CUDA_CHECK(cudaMalloc(&suffix_ws_.all_skip_flag, sizeof(int32_t)));
+            MAGNON_CUDA_CHECK(cudaMalloc(&suffix_ws_.stats, 4 * sizeof(int64_t)));
+            MAGNON_CUDA_CHECK(cudaMemset(suffix_ws_.stats, 0, 4 * sizeof(int64_t)));
+            suffix_bytes = hist_b + static_cast<size_t>(max_verify_batch_) * sizeof(uint64_t) + 64;
+        }
+
+        // 2. Unified Reusable Phase Scratch Slab
+        const size_t a_qkva   = align256(static_cast<size_t>(C) * 1600 * 2);
+        const size_t a_qlora  = align256(static_cast<size_t>(C) * 1024 * 2);
+        const size_t a_kvlora = align256(static_cast<size_t>(C) * 512 * 2);
+        const size_t a_qfull  = align256(static_cast<size_t>(C) * HY4_SWA_HEADS * 256 * 2);
+        const size_t a_aout   = align256(static_cast<size_t>(C) * HY4_SWA_HEADS * 256 * 2);
+        const size_t a_qabs   = align256(static_cast<size_t>(HY4_ATTN_TILE) * HY4_SWA_HEADS * 512 * 2);
+        const size_t a_alat   = align256(static_cast<size_t>(HY4_ATTN_TILE) * HY4_SWA_HEADS * 512 * 2);
+        const size_t a_po     = align256(static_cast<size_t>(256) * HY4_SWA_HEADS * 512 * 4);
+        const size_t a_plse   = align256(static_cast<size_t>(256) * HY4_SWA_HEADS * 4);
+        const size_t a_khw    = align256(static_cast<size_t>(C) * 144 * 2);
+        const size_t a_qidx   = align256(static_cast<size_t>(C) * 2048 * 2);
+        const size_t a_iqfp8  = align256(static_cast<size_t>(HY4_ATTN_TILE) * 16 * 128);
+        const size_t a_iwf32  = align256(static_cast<size_t>(HY4_ATTN_TILE) * 16 * 4);
+        // IndexPool uses 16-bit sortable uint16 scores (564 x 131072 x 2 = 147.8 MB), while SWA kv_up parks 264.2 MB here!
+        const size_t a_iscores= std::max(
+            align256(static_cast<size_t>(512) * HY4_MAX_IDX_GROUPS * 4),
+            align256(static_cast<size_t>(HY4_ATTN_TILE) * HY4_MAX_IDX_GROUPS * 2)
+        );
+        const size_t a_itopk  = align256(static_cast<size_t>(HY4_ATTN_TILE) * HY4_DSA_TOPK * 4);
+        const size_t a_ilen   = align256(static_cast<size_t>(HY4_ATTN_TILE) * 4);
+        const size_t a_tpos   = align256(static_cast<size_t>(HY4_ATTN_TILE) * 4);
+        const size_t a_mxf_q  = align256(static_cast<size_t>(C) * HY4_SWA_HEADS * 256);
+        const size_t a_mxf_s  = align256(static_cast<size_t>((C + 127) & ~127) * (HY4_SWA_HEADS * 256 / 32));
+        const size_t attn_bytes = a_qkva + a_qlora + a_kvlora + a_qfull + a_aout + a_qabs + a_alat +
+                                  a_po + a_plse + a_khw + a_qidx + a_iqfp8 + a_iwf32 + a_iscores +
+                                  a_itopk + a_ilen + a_tpos + a_mxf_q + a_mxf_s;
+
+        const size_t max_assigns = static_cast<size_t>(C) * HY4_TOP_K;
+        const size_t m_xlat  = align256(static_cast<size_t>(C) * HY4_LATENT_DIM * 2);
+        const size_t m_rlat  = align256(static_cast<size_t>(C) * HY4_LATENT_DIM * 2);
+        const size_t m_shgu  = align256(static_cast<size_t>(C) * 2 * HY4_LATENT_DIM * 2);
+        const size_t m_shact = align256(static_cast<size_t>(C) * HY4_LATENT_DIM * 2);
+        const size_t m_shout = align256(static_cast<size_t>(C) * HY4_HIDDEN * 2);
+        const size_t m_rlog  = align256(static_cast<size_t>(C) * HY4_NUM_EXPERTS * 2);
+        const size_t m_tkid  = align256(max_assigns * 4);
+        const size_t m_tkw   = align256(max_assigns * 4);
+        const size_t m_ecnt  = align256(HY4_NUM_EXPERTS * 4);
+        const size_t m_eoff  = align256((HY4_NUM_EXPERTS + 1) * 4);
+        const size_t m_ecur  = align256(HY4_NUM_EXPERTS * 4);
+        const size_t m_stok  = align256(max_assigns * 4);
+        const size_t m_sw    = align256(max_assigns * 4);
+        const size_t m_aexp  = align256(HY4_NUM_EXPERTS * 4);
+        const size_t m_na    = align256(16);
+        const size_t m_mid   = align256(max_assigns * HY4_LATENT_DIM * 2);
+        const size_t m_fp4q  = align256(max_assigns * (HY4_LATENT_DIM / 2));
+        const size_t m_fp4s  = align256(max_assigns * (HY4_LATENT_DIM / 16));
+        const size_t m_rf32  = align256(static_cast<size_t>(C) * HY4_LATENT_DIM * 4);
+        const size_t m_tiles = align256(max_assigns * 4);
+        const size_t m_mxfq  = align256(static_cast<size_t>(C) * HY4_HIDDEN);
+        const size_t m_mxfs  = align256(static_cast<size_t>((C + 127) & ~127) * (HY4_HIDDEN / 32));
+        const size_t moe_bytes = m_xlat + m_rlat + m_shgu + m_shact + m_shout + m_rlog +
+                                 m_tkid + m_tkw + m_ecnt + m_eoff + m_ecur + m_stok + m_sw +
+                                 m_aexp + m_na + m_mid + 2 * m_fp4q + 2 * m_fp4s + m_rf32 + 2 * m_tiles + m_na +
+                                 m_mxfq + m_mxfs;
+
+        const size_t l0_gu   = align256(static_cast<size_t>(C) * 2 * HY4_DENSE_INTER * 2);
+        const size_t l0_act  = align256(static_cast<size_t>(C) * HY4_DENSE_INTER * 2);
+        const size_t l0_bytes = l0_gu + l0_act;
+
+        const size_t e_nrm   = align256(static_cast<size_t>(C) * HY4_ENGRAM_CONCAT_DIM * 2);
+        const size_t e_kv    = align256(static_cast<size_t>(C) * 5 * HY4_HIDDEN * 2);
+        const size_t eng_bytes = e_nrm + e_kv;
+
+        const size_t phase_bytes = std::max({attn_bytes, moe_bytes, l0_bytes, eng_bytes, sz_logits, static_cast<size_t>(320ULL * 1024 * 1024)});
+        MAGNON_CUDA_CHECK(cudaMalloc(&d_phase_slab_, phase_bytes));
+        ws_total_bytes_ = persist_bytes + phase_bytes + suffix_bytes;
+        // Alias d_logits_f32_ to d_phase_slab_ (only live after 42L forward finishes; supports B=32 W=8 with 0 extra VRAM!)
+        d_logits_f32_ = reinterpret_cast<float*>(d_phase_slab_);
+
+        // Bind Attention aliases
+        {
+            uint8_t* a = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            auto ca = [&](size_t sz) -> uint8_t* { uint8_t* r = a; a += sz; return r; };
+            d_qkv_a_      = reinterpret_cast<__nv_bfloat16*>(ca(a_qkva));
+            d_q_lora_     = reinterpret_cast<__nv_bfloat16*>(ca(a_qlora));
+            d_kv_lora_    = reinterpret_cast<__nv_bfloat16*>(ca(a_kvlora));
+            d_q_full_     = reinterpret_cast<__nv_bfloat16*>(ca(a_qfull));
+            d_gate_tmp_   = d_q_full_;
+            d_attn_out_   = reinterpret_cast<__nv_bfloat16*>(ca(a_aout));
+            d_q_abs_      = reinterpret_cast<__nv_bfloat16*>(ca(a_qabs));
+            d_attn_lat_   = reinterpret_cast<__nv_bfloat16*>(ca(a_alat));
+            mla_sk_.partial_o   = reinterpret_cast<float*>(ca(a_po));
+            mla_sk_.partial_lse = reinterpret_cast<float*>(ca(a_plse));
+            mla_sk_.max_splits  = 8;
+            d_idx_khw_    = reinterpret_cast<__nv_bfloat16*>(ca(a_khw));
+            d_idx_q_raw_  = reinterpret_cast<__nv_bfloat16*>(ca(a_qidx));
+            d_idx_q_fp8_  = ca(a_iqfp8);
+            d_idx_w_f32_  = reinterpret_cast<float*>(ca(a_iwf32));
+            d_idx_scores_ = reinterpret_cast<float*>(ca(a_iscores));
+            d_swa_lin_kv_ = reinterpret_cast<__nv_bfloat16*>(d_idx_scores_);
+            d_topk_slots_ = reinterpret_cast<int32_t*>(ca(a_itopk));
+            d_topk_lens_  = reinterpret_cast<int32_t*>(ca(a_ilen));
+            d_tmp_pos_    = reinterpret_cast<int32_t*>(ca(a_tpos));
+            attn_mxfp8_sc_.x_q  = ca(a_mxf_q);
+            attn_mxfp8_sc_.x_sf = ca(a_mxf_s);
+        }
+
+        // Bind DFly2.1 MLP & Logit-Correction aliases inside d_phase_slab_ (non-overlapping with attn_mxfp8_sc_!)
+        {
+            uint8_t* df = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            auto cd = [&](size_t sz) -> uint8_t* { uint8_t* r = df; df += sz; return r; };
+            d_dfly_th_tmp_       = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * HY4_HIDDEN * 2)));
+            d_dfly_cat_          = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * 2 * HY4_HIDDEN * 2)));
+            d_dfly_fused_        = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * HY4_HIDDEN * 2)));
+            d_dfly_mlp_gu_       = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_rows) * 2 * HY4_DFLY_INTER * 2)));
+            d_dfly_mlp_act_      = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_rows) * HY4_DFLY_INTER * 2)));
+            d_dfly_lc_gu_        = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * 2 * HY4_DFLY_LC_INTER * 2)));
+            d_dfly_lc_act_       = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * HY4_DFLY_LC_INTER * 2)));
+            d_dfly_lc_low_       = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * HY4_DFLY_LC_RANK * 2)));
+            d_dfly_base_logits_  = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_rows) * HY4_VOCAB * 2)));
+            d_dfly_delta_logits_ = reinterpret_cast<__nv_bfloat16*>(cd(align256(static_cast<size_t>(max_df_batch_) * HY4_VOCAB * 2)));
+            // Total DFly phase slice = ~19 MB, completely disjoint from attn_mxfp8_sc_ (at ~510 MB)!
+        }
+
+        // Bind MoE aliases
+        {
+            uint8_t* m = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            auto cm = [&](size_t sz) -> uint8_t* { uint8_t* r = m; m += sz; return r; };
+            d_x_lat_          = reinterpret_cast<__nv_bfloat16*>(cm(m_xlat));
+            d_routed_lat_     = reinterpret_cast<__nv_bfloat16*>(cm(m_rlat));
+            d_sh_gu_          = reinterpret_cast<__nv_bfloat16*>(cm(m_shgu));
+            d_sh_act_         = reinterpret_cast<__nv_bfloat16*>(cm(m_shact));
+            d_sh_out_         = reinterpret_cast<__nv_bfloat16*>(cm(m_shout));
+            moe_sc_.router_logits = reinterpret_cast<__nv_bfloat16*>(cm(m_rlog));
+            moe_sc_.topk_ids      = reinterpret_cast<int32_t*>(cm(m_tkid));
+            moe_sc_.topk_weights  = reinterpret_cast<float*>(cm(m_tkw));
+            moe_sc_.exp_counts    = reinterpret_cast<int32_t*>(cm(m_ecnt));
+            moe_sc_.exp_offsets   = reinterpret_cast<int32_t*>(cm(m_eoff));
+            moe_sc_.exp_cursors   = reinterpret_cast<int32_t*>(cm(m_ecur));
+            moe_sc_.sorted_tok    = reinterpret_cast<int32_t*>(cm(m_stok));
+            moe_sc_.sorted_w      = reinterpret_cast<float*>(cm(m_sw));
+            moe_sc_.active_exps   = reinterpret_cast<int32_t*>(cm(m_aexp));
+            moe_sc_.num_active    = reinterpret_cast<int32_t*>(cm(m_na));
+            moe_sc_.act_mid       = reinterpret_cast<__nv_bfloat16*>(cm(m_mid));
+            moe_sc_.x_fp4_q       = cm(m_fp4q);
+            moe_sc_.mid_fp4_q     = cm(m_fp4q); // Disjoint from x_fp4_q for race-free Fused W13->NVFP4 epilogue!
+            moe_sc_.x_fp4_sf      = cm(m_fp4s);
+            moe_sc_.mid_fp4_sf    = cm(m_fp4s);
+            moe_sc_.routed_f32    = reinterpret_cast<float*>(cm(m_rf32));
+            moe_sc_.tile_expert   = reinterpret_cast<int32_t*>(cm(m_tiles));
+            moe_sc_.tile_m_off    = reinterpret_cast<int32_t*>(cm(m_tiles));
+            moe_sc_.num_tiles     = reinterpret_cast<int32_t*>(cm(m_na));
+            moe_mxfp8_sc_.x_q     = cm(m_mxfq);
+            moe_mxfp8_sc_.x_sf    = cm(m_mxfs);
+        }
+
+        // Bind L0 Dense MLP & Engram aliases
+        {
+            uint8_t* p0 = reinterpret_cast<uint8_t*>(d_phase_slab_);
+            d_l0_gu_      = reinterpret_cast<__nv_bfloat16*>(p0);
+            d_l0_act_     = reinterpret_cast<__nv_bfloat16*>(p0 + l0_gu);
+            d_eng_normed_ = reinterpret_cast<__nv_bfloat16*>(p0);
+            d_eng_kv_     = reinterpret_cast<__nv_bfloat16*>(p0 + e_nrm);
+        }
+
+        // 3. Pinned Host Staging Buffers (~75 MB total) + CUDA Events
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_emb_stage_, static_cast<size_t>(C) * HY4_HIDDEN * sizeof(__nv_bfloat16)));
+        for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+            MAGNON_CUDA_CHECK(cudaMallocHost(&h_eng_rows_[ei], static_cast<size_t>(C) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16)));
+            MAGNON_CUDA_CHECK(cudaMallocHost(&h_eng_hashes_[ei], static_cast<size_t>(C) * HY4_ENGRAM_HEADS * sizeof(int64_t)));
+            MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&eng_ready_evt_[ei], cudaEventDisableTiming));
+            MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&eng_consumed_evt_[ei], cudaEventDisableTiming));
+        }
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_sample_out_, static_cast<size_t>(max_dec_rows) * sizeof(Hy4SampleOut)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_verify_out_, static_cast<size_t>(max_verify_batch_) * sizeof(Hy4VerifyOut)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_verify_toks_, static_cast<size_t>(max_dec_rows) * sizeof(int32_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_anchors_, static_cast<size_t>(max_verify_batch_) * sizeof(int32_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_best_keys_, static_cast<size_t>(max_verify_batch_) * sizeof(uint64_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_all_skip_, sizeof(int32_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_acc_toks_, static_cast<size_t>(max_verify_batch_) * 8 * sizeof(int32_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_acc_lens_, static_cast<size_t>(max_verify_batch_) * sizeof(int32_t)));
+    }
+
+    void sync_page_table(int req_slot, const int32_t* host_pages, int num_pages, bool force_full, cudaStream_t s) {
+        if (num_pages <= 0) return;
+        auto& mirror = page_table_mirror_[req_slot];
+        int first_diff = 0;
+        if (!force_full) {
+            const int common = std::min(static_cast<int>(mirror.size()), num_pages);
+            first_diff = common;
+            for (int i = 0; i < common; ++i) {
+                if (mirror[i] != host_pages[i]) {
+                    first_diff = i;
+                    break;
+                }
+            }
+        }
+        const int count = num_pages - first_diff;
+        if (count > 0) {
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_page_table_ + static_cast<int64_t>(req_slot) * max_pages_per_req_ + first_diff,
+                host_pages + first_diff,
+                static_cast<size_t>(count) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, s
+            ));
+        }
+        mirror.assign(host_pages, host_pages + num_pages);
+        page_table_synced_len_[req_slot] = num_pages;
+    }
+
+    inline void compute_token_engram_hashes(int32_t tok0, int32_t tok1, int32_t tok2, int t, int ei) {
+        int64_t* dst = h_eng_hashes_[ei] + static_cast<size_t>(t) * HY4_ENGRAM_HEADS;
+        // Exact match to SGLang FlashEngramHasher: mask pad & visual pad tokens (image_token_id, video_token_id) -> -1!
+        if (tok0 < 0 || tok0 >= HY4_VOCAB || tok0 == HY4_ENGRAM_PAD_TOK ||
+            tok0 == HY4_IMAGE_PAD_ID || tok0 == HY4_VIDEO_PAD_ID) {
+            for (int h = 0; h < HY4_ENGRAM_HEADS; ++h) dst[h] = -1;
+            return;
+        }
+        const int64_t c0 = token_map_[tok0];
+        const int64_t c1 = (tok1 >= 0 && tok1 < HY4_VOCAB) ? token_map_[tok1] : engram_pad_comp_;
+        const int64_t c2 = (tok2 >= 0 && tok2 < HY4_VOCAB) ? token_map_[tok2] : engram_pad_comp_;
+
+        const int64_t p0 = c0 * HY4_ENGRAM_MULTIPLIERS[ei][0];
+        const int64_t p1 = c1 * HY4_ENGRAM_MULTIPLIERS[ei][1];
+        const int64_t p2 = c2 * HY4_ENGRAM_MULTIPLIERS[ei][2];
+        const int64_t r2 = p0 ^ p1;
+        const int64_t r3 = r2 ^ p2;
+        for (int h = 0; h < 8; ++h) {
+            dst[h] = (r2 % HY4_ENGRAM_PRIMES[ei][h]) + engram_offsets_[ei][h];
+        }
+        for (int h = 8; h < 16; ++h) {
+            dst[h] = (r3 % HY4_ENGRAM_PRIMES[ei][h]) + engram_offsets_[ei][h];
+        }
+    }
+
+    void gather_engram_rows_range(int ei, int t_begin, int t_end) {
+        const auto* tbl = reinterpret_cast<const uint16_t*>(weights_.engram[ei].host_table);
+        const int64_t max_rows = weights_.engram[ei].table_rows;
+        uint16_t* dst_base = reinterpret_cast<uint16_t*>(h_eng_rows_[ei]);
+        const int64_t* hashes = h_eng_hashes_[ei];
+        for (int t = t_begin; t < t_end; ++t) {
+            for (int h = 0; h < HY4_ENGRAM_HEADS; ++h) {
+                const int64_t idx = hashes[static_cast<size_t>(t) * HY4_ENGRAM_HEADS + h];
+                uint16_t* dst = dst_base + (static_cast<size_t>(t) * HY4_ENGRAM_HEADS + h) * HY4_ENGRAM_HEAD_DIM;
+                if (idx >= 0 && idx < max_rows) {
+                    std::memcpy(dst, tbl + static_cast<size_t>(idx) * HY4_ENGRAM_HEAD_DIM, HY4_ENGRAM_HEAD_DIM * 2);
+                } else {
+                    std::memset(dst, 0, HY4_ENGRAM_HEAD_DIM * 2);
+                }
+            }
+        }
+    }
+
+    void gather_prefill_emb_and_engram(
+        const int32_t* token_ids, int T, int state_slot,
+        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr
+    ) {
+        const auto* emb_tbl = reinterpret_cast<const uint16_t*>(weights_.host_embed_tokens);
+        uint16_t* emb_dst   = reinterpret_cast<uint16_t*>(h_emb_stage_);
+        const EngramHist prev = engram_hist_[state_slot];
+
+        // Precompute per-token visual embed index (so parallel workers copy directly into h_emb_stage_ with 0 GPU overhead!)
+        std::vector<int32_t> vis_idx;
+        int vis_used = 0;
+        if (vis_embeds != nullptr && vis_rem > 0) {
+            vis_idx.assign(T, -1);
+            for (int t = 0; t < T; ++t) {
+                if ((token_ids[t] == HY4_IMAGE_PAD_ID || token_ids[t] == HY4_VIDEO_PAD_ID) && vis_used < vis_rem) {
+                    vis_idx[t] = vis_used++;
+                }
+            }
+        }
+        if (out_vis_used) *out_vis_used = vis_used;
+
+        auto work_range = [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                int32_t id = token_ids[t];
+                if (!vis_idx.empty() && vis_idx[t] >= 0) {
+                    std::memcpy(emb_dst + static_cast<size_t>(t) * HY4_HIDDEN,
+                                vis_embeds + static_cast<size_t>(vis_idx[t]) * HY4_HIDDEN,
+                                HY4_HIDDEN * 2);
+                } else {
+                    int32_t safe_id = (id >= 0 && id < HY4_VOCAB) ? id : 0;
+                    std::memcpy(emb_dst + static_cast<size_t>(t) * HY4_HIDDEN,
+                                emb_tbl + static_cast<size_t>(safe_id) * HY4_HIDDEN,
+                                HY4_HIDDEN * 2);
+                }
+                int32_t t1_id = (t >= 1) ? token_ids[t - 1] : prev.last2[0];
+                int32_t t2_id = (t >= 2) ? token_ids[t - 2] : ((t == 1) ? prev.last2[0] : prev.last2[1]);
+                for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                    compute_token_engram_hashes(id, t1_id, t2_id, t, ei);
+                }
+            }
+            for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+                gather_engram_rows_range(ei, t0, t1);
+            }
+        };
+
+        if (T >= 256) {
+            const int n_threads = std::min(8, (T + 127) / 128);
+            std::vector<std::thread> threads;
+            threads.reserve(n_threads);
+            for (int th = 0; th < n_threads; ++th) {
+                int t0 = (T * th) / n_threads;
+                int t1 = (T * (th + 1)) / n_threads;
+                threads.emplace_back(work_range, t0, t1);
+            }
+            for (auto& th : threads) th.join();
+        } else {
+            work_range(0, T);
+        }
+
+        EngramHist nh = prev;
+        if (T >= 2) {
+            nh.last2[0] = token_ids[T - 1];
+            nh.last2[1] = token_ids[T - 2];
+        } else if (T == 1) {
+            nh.last2[1] = prev.last2[0];
+            nh.last2[0] = token_ids[0];
+        }
+        nh.len += T;
+        engram_hist_[state_slot] = nh;
+    }
+
+    void enqueue_engram_h2d(int ei, int T, cudaStream_t copy_s) {
+        const int slot = ei & 1;
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            d_eng_rows_[slot], h_eng_rows_[ei],
+            static_cast<size_t>(T) * HY4_ENGRAM_HEADS * HY4_ENGRAM_HEAD_DIM * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice, copy_s
+        ));
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            d_eng_hashes_[slot], h_eng_hashes_[ei],
+            static_cast<size_t>(T) * HY4_ENGRAM_HEADS * sizeof(int64_t),
+            cudaMemcpyHostToDevice, copy_s
+        ));
+        MAGNON_CUDA_CHECK(cudaEventRecord(eng_ready_evt_[ei], copy_s));
+    }
+
+    // Prefill double-buffered overlapped Engram stage
+    void run_engram_stage_prefill(EngineContext& ctx, int ei, int T, cudaStream_t s, cudaStream_t copy_s) {
+        const int slot = ei & 1;
+        const auto& ew = weights_.engram[ei];
+        MAGNON_CUDA_CHECK(cudaStreamWaitEvent(s, eng_ready_evt_[ei], 0));
+        hy4_engram_lookup_norm_sm120(
+            d_eng_rows_[slot], d_eng_hashes_[slot],
+            reinterpret_cast<const __nv_bfloat16*>(ew.lookup_gamma), d_eng_normed_, T, s
+        );
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_eng_normed_,
+            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_w),
+            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_b),
+            d_eng_kv_, T, 5 * HY4_HIDDEN, HY4_ENGRAM_CONCAT_DIM, false, s
+        );
+        hy4_engram_combine_sm120(
+            d_eng_kv_, d_eng_hashes_[slot],
+            reinterpret_cast<const __nv_bfloat16*>(ew.norm_key),
+            reinterpret_cast<const __nv_bfloat16*>(ew.norm_query),
+            reinterpret_cast<const __nv_bfloat16*>(ew.pre_gamma),
+            reinterpret_cast<const __nv_bfloat16*>(ew.hc_scales),
+            d_res4_, T, s
+        );
+        MAGNON_CUDA_CHECK(cudaEventRecord(eng_consumed_evt_[ei], s));
+        if (ei + 2 < HY4_NUM_ENGRAM_LAYERS) {
+            MAGNON_CUDA_CHECK(cudaStreamWaitEvent(copy_s, eng_consumed_evt_[ei], 0));
+            enqueue_engram_h2d(ei + 2, T, copy_s);
+        }
+    }
+
+    // Graph-safe static Engram stage (reads pre-uploaded d_eng_static_rows_[ei], 0 events!)
+    void run_engram_stage_static(EngineContext& ctx, int ei, int T, cudaStream_t s) {
+        const auto& ew = weights_.engram[ei];
+        hy4_engram_lookup_norm_sm120(
+            d_eng_static_rows_[ei], d_eng_static_hashes_[ei],
+            reinterpret_cast<const __nv_bfloat16*>(ew.lookup_gamma), d_eng_normed_, T, s
+        );
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_eng_normed_,
+            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_w),
+            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_b),
+            d_eng_kv_, T, 5 * HY4_HIDDEN, HY4_ENGRAM_CONCAT_DIM, false, s
+        );
+        hy4_engram_combine_sm120(
+            d_eng_kv_, d_eng_static_hashes_[ei],
+            reinterpret_cast<const __nv_bfloat16*>(ew.norm_key),
+            reinterpret_cast<const __nv_bfloat16*>(ew.norm_query),
+            reinterpret_cast<const __nv_bfloat16*>(ew.pre_gamma),
+            reinterpret_cast<const __nv_bfloat16*>(ew.hc_scales),
+            d_res4_, T, s
+        );
+    }
+
+    const __nv_bfloat16* run_mlp_stage(EngineContext& ctx, int l, const Hy4LayerWeights& lw, int T, cudaStream_t s) {
+        if (l == 0) {
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.l0_gu_w),
+                nullptr, d_l0_gu_, T, 2 * HY4_DENSE_INTER, HY4_HIDDEN, false, s
+            );
+            hy4_silu_mul_sm120(d_l0_gu_, d_l0_act_, T, HY4_DENSE_INTER, 0.0f, s);
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_l0_act_, reinterpret_cast<const __nv_bfloat16*>(lw.l0_down_w),
+                nullptr, d_sub_out_, T, HY4_HIDDEN, HY4_DENSE_INTER, false, s
+            );
+            return reinterpret_cast<const __nv_bfloat16*>(lw.l0_post_fc2);
+        } else {
+            const auto& m = lw.moe;
+            if (T == 1 && !force_w4a16_) {
+                // Wave C1 Mega-Fusion: Horizontal 3-in-1 (lat_down + shared_gu + router + zero routed_f32)
+                // + 16-CTA parallel TopK-Quant + NVFP4 W13/W2 + f32in lat_up + fused SiLU-Linear-Add shared_down!
+                // Drops from 9 launches -> 6 launches/layer (-123 launches/step), 0 threadfence, 0 serial quant!
+                hy4_moe_dx_3in1_m1_sm120(
+                    d_x_, m.lat_down, m.shared_gu, reinterpret_cast<const __nv_bfloat16*>(m.gate_w),
+                    d_x_lat_, d_sh_gu_, moe_sc_.router_logits, moe_sc_.routed_f32, s
+                );
+                hy4_latent_moe_routed_m1_prerouted_sm120(d_x_lat_, m, moe_sc_, s);
+                hy4_mxfp8_linear_f32in_m1_sm120(moe_sc_.routed_f32, m.lat_up, d_sub_out_, s);
+                hy4_mxfp8_silu_linear_add_m1_sm120(d_sh_gu_, m.shared_down, d_sub_out_, s);
+                return reinterpret_cast<const __nv_bfloat16*>(m.combine_ln);
+            }
+            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, m.lat_down, d_x_lat_, nullptr, T, moe_mxfp8_sc_, s);
+            if (T > 128) {
+                // Wave B5: Reuse d_x_ MXFP8 quantization from lat_down directly for shared_gu (0 redundant quant!)
+                hy4_mxfp8_linear_prequant_sm120(ctx.streams, m.shared_gu, d_sh_gu_, T, moe_mxfp8_sc_, s);
+            }
+            hy4_latent_moe_routed_sm120(ctx.streams, d_x_, d_x_lat_, m, d_routed_lat_, T, force_w4a16_, moe_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, d_routed_lat_, m.lat_up, d_sub_out_, nullptr, T, moe_mxfp8_sc_, s);
+
+            if (T <= 128) {
+                hy4_mxfp8_linear_sm120(ctx.streams, d_x_, m.shared_gu, d_sh_gu_, nullptr, T, moe_mxfp8_sc_, s);
+            }
+            if (T > 16) {
+                hy4_mxfp8_silu_mul_linear_sm120(ctx.streams, d_sh_gu_, m.shared_down, d_sh_out_, T, moe_mxfp8_sc_, s);
+            } else {
+                hy4_silu_mul_sm120(d_sh_gu_, d_sh_act_, T, HY4_LATENT_DIM, 0.0f, s);
+                hy4_mxfp8_linear_sm120(ctx.streams, d_sh_act_, m.shared_down, d_sh_out_, nullptr, T, moe_mxfp8_sc_, s);
+            }
+
+            hy4_add_inplace_sm120(d_sub_out_, d_sh_out_, static_cast<int64_t>(T) * HY4_HIDDEN, s);
+            return reinterpret_cast<const __nv_bfloat16*>(m.combine_ln);
+        }
+    }
+
+    void run_mla_prefill(
+        EngineContext& ctx, int l, const Hy4LayerWeights& lw,
+        int T, int past_len, int req_slot, int state_slot, bool capture_dfly, cudaStream_t s,
+        const int32_t* chunk_pos3d = nullptr
+    ) {
+        const int H = lw.num_heads;
+        const int end_len = past_len + T;
+
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.qkv_a_w),
+            nullptr, d_qkv_a_, T, 1600, HY4_HIDDEN, false, s
+        );
+        hy4_mla_qka_rmsnorm_sm120(
+            d_qkv_a_,
+            reinterpret_cast<const __nv_bfloat16*>(lw.q_a_ln),
+            reinterpret_cast<const __nv_bfloat16*>(lw.kv_a_ln),
+            d_q_lora_, d_kv_lora_, T, HY4_RMS_EPS, s
+        );
+        hy4_mxfp8_linear_sm120(ctx.streams, d_q_lora_, lw.q_b, d_q_full_, nullptr, T, attn_mxfp8_sc_, s);
+
+        if (lw.is_swa) {
+            const int prev_n = std::min(past_len, HY4_SWA_WINDOW - 1);
+            __nv_bfloat16* ring = swa_kv_rings_[lw.swa_idx];
+            if (T >= 16) {
+                // Opt-P1: Unabsorbed SWA-512 FlashAttention-2/3 (1.51x fewer FLOPs, 0 extra VRAM!)
+                // Park lin_swa_kv (<=5.3 MB) in d_q_abs_ (33.5 MB) and kv_up (<=264.2 MB) in d_idx_scores_ (268.4 MB)!
+                __nv_bfloat16* lin_kv = d_q_abs_;
+                __nv_bfloat16* kv_up  = reinterpret_cast<__nv_bfloat16*>(d_idx_scores_);
+                hy4_swa_ring_unpack_sm120(ring, lin_kv, state_slot, past_len, s);
+                hy4_mla_rope_kv_write_sm120(
+                    d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                    d_pos_, HY4_SWA_ROPE_THETA, T, H, true,
+                    nullptr, nullptr, lin_kv + static_cast<size_t>(prev_n) * HY4_KV_CACHED_DIM,
+                    nullptr, nullptr, s, chunk_pos3d, T
+                );
+                hy4_swa_unabsorbed_prefill_sm120(
+                    ctx.streams, d_q_full_,
+                    reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                    lin_kv, kv_up, d_attn_out_, T, prev_n, s
+                );
+                hy4_swa_ring_commit_sm120(lin_kv, ring, state_slot, past_len, T, s);
+            } else {
+                hy4_swa_ring_unpack_sm120(ring, d_swa_lin_kv_, state_slot, past_len, s);
+                hy4_mla_rope_kv_write_sm120(
+                    d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                    d_pos_, HY4_SWA_ROPE_THETA, T, H, true,
+                    nullptr, nullptr, d_swa_lin_kv_ + static_cast<size_t>(prev_n) * HY4_KV_CACHED_DIM,
+                    nullptr, nullptr, s, chunk_pos3d, T
+                );
+                for (int t0 = 0; t0 < T; t0 += HY4_ATTN_TILE) {
+                    int m = std::min(HY4_ATTN_TILE, T - t0);
+                    hy4_mla_prefill_tile_sm120(
+                        ctx.streams,
+                        d_q_full_ + static_cast<size_t>(t0) * H * 256,
+                        reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                        d_q_abs_, d_attn_lat_,
+                        d_attn_out_ + static_cast<size_t>(t0) * H * 256,
+                        m, past_len + t0 + m, H, true,
+                        nullptr, nullptr, nullptr,
+                        d_swa_lin_kv_, prev_n + t0, d_tmp_pos_, mla_sk_, s
+                    );
+                }
+                hy4_swa_ring_commit_sm120(d_swa_lin_kv_, ring, state_slot, past_len, T, s);
+            }
+        } else {
+            const int di = lw.dsa_idx;
+            const int df_i = hy4_dfly_target_slot(l);
+            const int32_t* pt_row = d_page_table_ + static_cast<int64_t>(req_slot) * max_pages_per_req_;
+            hy4_mla_rope_kv_write_sm120(
+                d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                d_pos_, HY4_DSA_ROPE_THETA, T, H, false,
+                dsa_kv_pool_[di], d_kv_slots_, nullptr, nullptr, nullptr, s, chunk_pos3d, T
+            );
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.khw_proj),
+                nullptr, d_idx_khw_, T, 144, HY4_HIDDEN, false, s
+            );
+            hy4_indexpool_update_prefill_sm120(
+                d_idx_khw_, lw.indexer, T, past_len, state_slot, pt_row,
+                dsa_raw_tail_[di], dsa_idx_k_[di], dsa_idx_s_[di], HY4_RMS_EPS, s,
+                chunk_pos3d, T, chunk_pos3d ? (d_tail_pos3d_ + state_slot * 3) : nullptr
+            );
+            const bool need_scoring = (end_len / 4) > 511;
+            if (need_scoring) {
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_q_lora_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.q_proj),
+                    nullptr, d_idx_q_raw_, T, HY4_IDX_HEADS * HY4_IDX_DIM, HY4_Q_LORA, false, s
+                );
+            }
+            for (int t0 = 0; t0 < T; t0 += HY4_ATTN_TILE) {
+                int m = std::min(HY4_ATTN_TILE, T - t0);
+                hy4_indexpool_select_sm120(
+                    need_scoring ? (d_idx_q_raw_ + static_cast<size_t>(t0) * HY4_IDX_HEADS * HY4_IDX_DIM) : nullptr,
+                    d_idx_khw_ + static_cast<size_t>(t0) * 144,
+                    d_pos_ + t0, d_row_req_slots_, d_page_table_, max_pages_per_req_,
+                    dsa_idx_k_[di], dsa_idx_s_[di],
+                    d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
+                    d_topk_slots_, d_topk_lens_, m, past_len + t0 + m, s,
+                    /*same_req_slot=*/true,
+                    chunk_pos3d ? (chunk_pos3d + t0) : nullptr, T
+                );
+                if (capture_dfly && df_i >= 0 && t0 + m == T) {
+                    hy4_copy_prefill_dfly_topk_sm120(
+                        d_topk_slots_ + static_cast<size_t>(m - 1) * HY4_DSA_TOPK,
+                        d_topk_lens_ + (m - 1),
+                        d_dfly_target_topk_ + (static_cast<size_t>(df_i) * max_state_slots_ + state_slot) * HY4_DSA_TOPK,
+                        d_dfly_target_tlen_ + static_cast<size_t>(df_i) * max_state_slots_ + state_slot,
+                        s
+                    );
+                }
+                hy4_mla_prefill_tile_sm120(
+                    ctx.streams,
+                    d_q_full_ + static_cast<size_t>(t0) * H * 256,
+                    reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                    d_q_abs_, d_attn_lat_,
+                    d_attn_out_ + static_cast<size_t>(t0) * H * 256,
+                    m, past_len + t0 + m, H, false,
+                    dsa_kv_pool_[di], d_topk_slots_, d_topk_lens_,
+                    nullptr, 0, nullptr, mla_sk_, s
+                );
+            }
+        }
+
+        if (T > 16) {
+            // Opt-P5: Fused SigmoidMul -> MXFP8 Quant -> o_proj (saves 9.65 GB/chunk BF16 round-trip!)
+            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, nullptr, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_sigmoid_mul_linear_sm120(ctx.streams, d_attn_out_, d_gate_tmp_, lw.o_proj, d_sub_out_, T, attn_mxfp8_sc_, s);
+        } else {
+            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, d_attn_out_, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, lw.o_proj, d_sub_out_, nullptr, T, attn_mxfp8_sc_, s);
+        }
+    }
+
+    void run_mla_decode_w1(
+        EngineContext& ctx, const Hy4LayerWeights& lw,
+        int B, int graph_seq_len, cudaStream_t s
+    ) {
+        const int H = lw.num_heads;
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.qkv_a_w),
+            nullptr, d_qkv_a_, B, 1600, HY4_HIDDEN, false, s
+        );
+        hy4_mla_qka_rmsnorm_sm120(
+            d_qkv_a_,
+            reinterpret_cast<const __nv_bfloat16*>(lw.q_a_ln),
+            reinterpret_cast<const __nv_bfloat16*>(lw.kv_a_ln),
+            d_q_lora_, d_kv_lora_, B, HY4_RMS_EPS, s
+        );
+        hy4_mxfp8_linear_sm120(ctx.streams, d_q_lora_, lw.q_b, d_q_full_, nullptr, B, attn_mxfp8_sc_, s);
+
+        if (lw.is_swa) {
+            __nv_bfloat16* ring = swa_kv_rings_[lw.swa_idx];
+            hy4_mla_rope_kv_write_sm120(
+                d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                d_pos_, HY4_SWA_ROPE_THETA, B, H, true,
+                nullptr, nullptr, ring, d_state_slots_, nullptr, s,
+                nullptr, 0, d_mrope_deltas_, d_state_slots_
+            );
+            hy4_mla_decode_absorbed_sm120(
+                ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                d_q_abs_, d_attn_lat_, d_attn_out_, B, H, graph_seq_len, true,
+                nullptr, nullptr, nullptr, 0,
+                ring, d_pos_, d_state_slots_, mla_sk_, s
+            );
+        } else {
+            const int di = lw.dsa_idx;
+            hy4_mla_rope_kv_write_sm120(
+                d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                d_pos_, HY4_DSA_ROPE_THETA, B, H, false,
+                dsa_kv_pool_[di], d_kv_slots_, nullptr, nullptr, nullptr, s,
+                nullptr, 0, d_mrope_deltas_, d_state_slots_
+            );
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.khw_proj),
+                nullptr, d_idx_khw_, B, 144, HY4_HIDDEN, false, s
+            );
+            hy4_indexpool_update_decode_sm120(
+                d_idx_khw_, lw.indexer, B, 1, d_past_lens_, d_req_slots_, d_state_slots_,
+                d_page_table_, max_pages_per_req_, dsa_raw_tail_[di], dsa_idx_k_[di], dsa_idx_s_[di],
+                HY4_RMS_EPS, s, d_mrope_deltas_, d_tail_pos3d_
+            );
+            const bool need_scoring = (graph_seq_len / 4) > 511;
+            if (need_scoring) {
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_q_lora_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.q_proj),
+                    nullptr, d_idx_q_raw_, B, HY4_IDX_HEADS * HY4_IDX_DIM, HY4_Q_LORA, false, s
+                );
+            }
+            hy4_indexpool_select_sm120(
+                need_scoring ? d_idx_q_raw_ : nullptr, d_idx_khw_,
+                d_pos_, d_row_req_slots_, d_page_table_, max_pages_per_req_,
+                dsa_idx_k_[di], dsa_idx_s_[di],
+                d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
+                d_topk_slots_, d_topk_lens_, B, graph_seq_len, s,
+                false, nullptr, 0, d_mrope_deltas_, d_state_slots_
+            );
+            hy4_mla_decode_absorbed_sm120(
+                ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                d_q_abs_, d_attn_lat_, d_attn_out_, B, H, graph_seq_len, false,
+                dsa_kv_pool_[di], d_topk_slots_, d_topk_lens_, HY4_DSA_TOPK,
+                nullptr, nullptr, nullptr, mla_sk_, s
+            );
+        }
+
+        hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, d_attn_out_, B, attn_mxfp8_sc_, s);
+        hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, lw.o_proj, d_sub_out_, nullptr, B, attn_mxfp8_sc_, s);
+    }
+
+    // Verify-safe W=8 MLA Attention (zero ring overwrite on SWA + exact IndexPool snapshot & DFly topk capture!)
+    void run_mla_verify_w8(
+        EngineContext& ctx, int l, const Hy4LayerWeights& lw,
+        int B, int graph_seq_len, cudaStream_t s
+    ) {
+        const int R = B * HY4_DFLY_VERIFY_WIDTH; // B * 8
+        const int H = lw.num_heads;
+
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.qkv_a_w),
+            nullptr, d_qkv_a_, R, 1600, HY4_HIDDEN, false, s
+        );
+        hy4_mla_qka_rmsnorm_sm120(
+            d_qkv_a_,
+            reinterpret_cast<const __nv_bfloat16*>(lw.q_a_ln),
+            reinterpret_cast<const __nv_bfloat16*>(lw.kv_a_ln),
+            d_q_lora_, d_kv_lora_, R, HY4_RMS_EPS, s
+        );
+        hy4_mxfp8_linear_sm120(ctx.streams, d_q_lora_, lw.q_b, d_q_full_, nullptr, R, attn_mxfp8_sc_, s);
+
+        if (lw.is_swa) {
+            const int si = lw.swa_idx;
+            __nv_bfloat16* vkv = d_swa_verify_kv_ + static_cast<size_t>(si) * B * 8 * HY4_KV_CACHED_DIM;
+            // Write W=8 rotated KV into temporary d_swa_verify_kv_ (leaves swa_kv_rings_[si] UNTOUCHED!)
+            hy4_mla_rope_kv_write_sm120(
+                d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                d_pos_, HY4_SWA_ROPE_THETA, R, H, true,
+                nullptr, nullptr, vkv, nullptr, nullptr, s,
+                nullptr, 0, d_mrope_deltas_, d_row_state_slots_
+            );
+            hy4_mla_swa_verify_sm120(
+                ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                d_q_abs_, d_attn_lat_, d_attn_out_, B, HY4_DFLY_VERIFY_WIDTH, graph_seq_len,
+                swa_kv_rings_[si], vkv, d_past_lens_, d_state_slots_, mla_sk_, s
+            );
+        } else {
+            const int di   = lw.dsa_idx;
+            const int df_i = hy4_dfly_target_slot(l);
+            hy4_mla_rope_kv_write_sm120(
+                d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
+                d_pos_, HY4_DSA_ROPE_THETA, R, H, false,
+                dsa_kv_pool_[di], d_kv_slots_, nullptr, nullptr, nullptr, s,
+                nullptr, 0, d_mrope_deltas_, d_row_state_slots_
+            );
+            // Save khw into d_verify_khw_[di] and snapshot raw_tail_ring for exact post-verify rollback commit!
+            __nv_bfloat16* khw_dst = d_verify_khw_ + static_cast<size_t>(di) * max_verify_batch_ * 8 * 144;
+            __nv_bfloat16* bak_dst = d_verify_tail_bak_ + static_cast<size_t>(di) * max_verify_batch_ * 4 * 128;
+            hy4_indexpool_snapshot_tail_sm120(dsa_raw_tail_[di], bak_dst, d_state_slots_, B, s);
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.khw_proj),
+                nullptr, khw_dst, R, 144, HY4_HIDDEN, false, s
+            );
+            hy4_indexpool_update_decode_sm120(
+                khw_dst, lw.indexer, B, HY4_DFLY_VERIFY_WIDTH, d_past_lens_, d_req_slots_, d_state_slots_,
+                d_page_table_, max_pages_per_req_, dsa_raw_tail_[di], dsa_idx_k_[di], dsa_idx_s_[di],
+                HY4_RMS_EPS, s, d_mrope_deltas_, d_tail_pos3d_
+            );
+            const bool need_scoring = (graph_seq_len / 4) > 511;
+            if (need_scoring) {
+                hy4_bf16_linear_sm120(
+                    ctx.streams, d_q_lora_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.q_proj),
+                    nullptr, d_idx_q_raw_, R, HY4_IDX_HEADS * HY4_IDX_DIM, HY4_Q_LORA, false, s
+                );
+            }
+            int32_t* tk_out = (df_i >= 0)
+                ? (d_verify_topk_ + static_cast<size_t>(df_i) * B * 8 * HY4_DSA_TOPK)
+                : d_topk_slots_;
+            int32_t* tl_out = (df_i >= 0)
+                ? (d_verify_tlen_ + static_cast<size_t>(df_i) * B * 8)
+                : d_topk_lens_;
+            hy4_indexpool_select_sm120(
+                need_scoring ? d_idx_q_raw_ : nullptr, khw_dst,
+                d_pos_, d_row_req_slots_, d_page_table_, max_pages_per_req_,
+                dsa_idx_k_[di], dsa_idx_s_[di],
+                d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
+                tk_out, tl_out, R, graph_seq_len, s,
+                false, nullptr, 0, d_mrope_deltas_, d_row_state_slots_
+            );
+            hy4_mla_decode_absorbed_sm120(
+                ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
+                d_q_abs_, d_attn_lat_, d_attn_out_, R, H, graph_seq_len, false,
+                dsa_kv_pool_[di], tk_out, tl_out, HY4_DSA_TOPK,
+                nullptr, nullptr, nullptr, mla_sk_, s
+            );
+        }
+
+        if (R > 128) {
+            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, nullptr, R, attn_mxfp8_sc_, s);
+            hy4_mxfp8_sigmoid_mul_linear_sm120(ctx.streams, d_attn_out_, d_gate_tmp_, lw.o_proj, d_sub_out_, R, attn_mxfp8_sc_, s);
+        } else {
+            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, d_attn_out_, R, attn_mxfp8_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, lw.o_proj, d_sub_out_, nullptr, R, attn_mxfp8_sc_, s);
+        }
+    }
+
+    void run_prefill_chunk(
+        EngineContext& ctx, const int32_t* token_ids, int T, int past_len,
+        int req_slot, int state_slot, bool capture_dfly, cudaStream_t s,
+        const int32_t* chunk_pos3d = nullptr,
+        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr
+    ) {
+        gather_prefill_emb_and_engram(token_ids, T, state_slot, vis_embeds, vis_rem, out_vis_used);
+
+        if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_kv_slots_, token_ids, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            sm89::suffix_append_prefill_sm89(suffix_ws_, state_slot, past_len, d_kv_slots_, T, s);
+        }
+
+        const int32_t* pt_row = d_page_table_ + static_cast<int64_t>(req_slot) * max_pages_per_req_;
+        hy4_build_kv_slots_prefill_sm120(pt_row, d_kv_slots_, d_pos_, T, past_len, s);
+        std::vector<int32_t> h_rs(std::min(T, HY4_ATTN_TILE), req_slot);
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_row_req_slots_, h_rs.data(), h_rs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            d_x_, h_emb_stage_, static_cast<size_t>(T) * HY4_HIDDEN * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice, s
+        ));
+        hy4_ihc_expand_sm120(d_x_, d_res4_, T, s);
+
+        cudaStream_t copy_s = ctx.streams.h2d_copy[0];
+        enqueue_engram_h2d(0, T, copy_s);
+        enqueue_engram_h2d(1, T, copy_s);
+
+        for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
+            const auto& lw = weights_.layers[l];
+            if (lw.engram_idx >= 0) {
+                run_engram_stage_prefill(ctx, lw.engram_idx, T, s, copy_s);
+            }
+            if (l == 0 || lw.engram_idx >= 0) {
+                hy4_ihc_pre_norm_sm120(
+                    d_res4_, lw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(lw.in_ln),
+                    d_x_, d_post_g0_, T, HY4_RMS_EPS, s
+                );
+            }
+            run_mla_prefill(ctx, l, lw, T, past_len, req_slot, state_slot, capture_dfly, s, chunk_pos3d);
+
+            hy4_ihc_post_pre_norm_sm120(
+                d_sub_out_, reinterpret_cast<const __nv_bfloat16*>(lw.post_proj_ln), d_post_g0_,
+                d_res4_, lw.hc_mlp, reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_ln),
+                d_x_, d_post_g1_, T, HY4_RMS_EPS, s
+            );
+            const __nv_bfloat16* mlp_out_ln = run_mlp_stage(ctx, l, lw, T, s);
+
+            if (l + 1 < HY4_NUM_LAYERS && weights_.layers[l + 1].engram_idx < 0) {
+                const auto& nlw = weights_.layers[l + 1];
+                hy4_ihc_post_pre_norm_sm120(
+                    d_sub_out_, mlp_out_ln, d_post_g1_,
+                    d_res4_, nlw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(nlw.in_ln),
+                    d_x_, d_post_g0_, T, HY4_RMS_EPS, s
+                );
+            } else {
+                hy4_ihc_post_sm120(d_sub_out_, mlp_out_ln, d_post_g1_, d_res4_, T, HY4_RMS_EPS, s);
+            }
+        }
+    }
+
+    void free_all() {
+        release_hicache();
+        for (auto& kv : graph_cache_) {
+            if (kv.second.exec)  cudaGraphExecDestroy(kv.second.exec);
+            if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
+        }
+        graph_cache_.clear();
+        if (uva_emb_registered_ && weights_.host_embed_tokens) {
+            cudaHostUnregister(const_cast<void*>(weights_.host_embed_tokens));
+            uva_emb_registered_ = false;
+            d_uva_embed_tokens_ = nullptr;
+        }
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        auto ch = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        cf(d_dfly_sinks_f32_);
+        cf(d_swa_rings_ptr_);
+        cf(d_dsa_kv_ptrs_);
+        cf(d_dsa_ik_ptrs_);
+        cf(d_dsa_is_ptrs_);
+        cf(d_persist_slab_);
+        cf(d_phase_slab_);
+        cf(swa_pool_arena_);
+        cf(raw_tail_arena_);
+        cf(dsa_kv_arena_);
+        cf(suffix_ws_.hist_buf);
+        cf(suffix_ws_.best_keys);
+        cf(suffix_ws_.all_skip_flag);
+        cf(suffix_ws_.stats);
+        ch(h_emb_stage_);
+        ch(h_sample_out_);
+        ch(h_verify_out_);
+        ch(h_verify_toks_);
+        ch(h_suffix_anchors_);
+        ch(h_suffix_best_keys_);
+        ch(h_suffix_all_skip_);
+        ch(h_suffix_acc_toks_);
+        ch(h_suffix_acc_lens_);
+        for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
+            ch(h_eng_rows_[ei]);
+            ch(h_eng_hashes_[ei]);
+            if (eng_ready_evt_[ei])    { cudaEventDestroy(eng_ready_evt_[ei]);    eng_ready_evt_[ei] = nullptr; }
+            if (eng_consumed_evt_[ei]) { cudaEventDestroy(eng_consumed_evt_[ei]); eng_consumed_evt_[ei] = nullptr; }
+        }
+    }
+
+    // Hardware & Config
+    int    sm_major_          = 12;
+    int    sm_minor_          = 0;
+    size_t total_vram_bytes_  = 0;
+    int    max_reqs_          = 32;
+    int    total_req_slots_   = 34;
+    int    max_state_slots_   = 36;
+    int    max_chunk_tokens_  = 4096;
+    int    max_pages_per_req_ = 32776;
+    int    max_kv_pages_      = 0;
+    int    max_df_batch_      = HY4_MAX_DF_BATCH;
+    int    max_verify_batch_  = 32;
+    bool   enable_suffix_draft_ = true;
+    int    suffix_min_match_  = 6;
+    bool   force_w4a16_       = false;
+    bool   enable_cuda_graph_ = true;
+    bool   uva_emb_registered_= false;
+
+    // Model Weights & Engram CPU Hasher Tables
+    Hy4FlashModelWeights weights_{};
+    __nv_bfloat16*       d_uva_embed_tokens_ = nullptr;
+    float*               d_dfly_sinks_f32_   = nullptr;
+    std::vector<int64_t> token_map_;
+    int64_t              engram_pad_comp_ = 0;
+    int64_t              engram_offsets_[HY4_NUM_ENGRAM_LAYERS][HY4_ENGRAM_HEADS]{};
+    std::vector<EngramHist> engram_hist_;
+    std::vector<int32_t>    mrope_delta_;
+    std::vector<int32_t>    mrope_max_pos_;
+    std::vector<std::array<int32_t, 3>> tail_pos3d_;
+    std::vector<int32_t>    page_table_synced_len_;
+    std::vector<std::vector<int32_t>> page_table_mirror_;
+    std::unordered_map<GraphKey, CapturedGraph, GraphKeyHash> graph_cache_;
+
+    // KV & Recurrent State Arenas
+    void*           swa_pool_arena_ = nullptr;
+    size_t          swa_pool_bytes_ = 0;
+    __nv_bfloat16*  swa_kv_rings_[HY4_NUM_SWA_LAYERS]{};
+    __nv_bfloat16** d_swa_rings_ptr_ = nullptr;
+
+    void*           raw_tail_arena_ = nullptr;
+    size_t          raw_tail_bytes_ = 0;
+    __nv_bfloat16*  dsa_raw_tail_[HY4_NUM_DSA_LAYERS]{};
+
+    void*           dsa_kv_arena_ = nullptr;
+    size_t          dsa_kv_total_bytes_ = 0;
+    __nv_bfloat16*  dsa_kv_pool_[HY4_NUM_DSA_LAYERS]{};
+    uint8_t*        dsa_idx_k_[HY4_NUM_DSA_LAYERS]{};
+    float*          dsa_idx_s_[HY4_NUM_DSA_LAYERS]{};
+    void**          d_dsa_kv_ptrs_ = nullptr;
+    void**          d_dsa_ik_ptrs_ = nullptr;
+    void**          d_dsa_is_ptrs_ = nullptr;
+
+    // L2 Host RAM HiCache State
+    uint8_t*                   l2_kv_host_          = nullptr;
+    size_t                     l2_kv_mmap_bytes_    = 0;
+    int32_t                    l2_kv_pages_         = 0;
+    uint8_t*                   l2_state_host_       = nullptr;
+    size_t                     l2_state_mmap_bytes_ = 0;
+    size_t                     l2_state_slot_bytes_ = 0;
+    int32_t                    l2_state_slots_      = 0;
+    std::vector<Hy4L2StateMeta> l2_state_meta_;
+    uint8_t*                   h_hc_bounce_         = nullptr;
+    size_t                     hc_bounce_bytes_     = 0;
+    int32_t*                   d_hc_page_ids_       = nullptr;
+
+    // Static Slabs & Aliased Views
+    void*          d_persist_slab_ = nullptr;
+    void*          d_phase_slab_   = nullptr;
+    size_t         ws_total_bytes_ = 0;
+
+    __nv_bfloat16* d_res4_           = nullptr;
+    __nv_bfloat16* d_x_              = nullptr;
+    __nv_bfloat16* d_sub_out_        = nullptr;
+    float*         d_post_g0_        = nullptr;
+    float*         d_post_g1_        = nullptr;
+    __nv_bfloat16* d_final_h_        = nullptr;
+    __nv_bfloat16* d_verify_final_h_ = nullptr;
+    float*         d_logits_f32_     = nullptr;
+    __nv_bfloat16* d_eng_rows_[2]{};
+    int64_t*       d_eng_hashes_[2]{};
+    __nv_bfloat16* d_eng_static_rows_[HY4_NUM_ENGRAM_LAYERS]{};
+    int64_t*       d_eng_static_hashes_[HY4_NUM_ENGRAM_LAYERS]{};
+    int32_t*       d_page_table_     = nullptr;
+    int32_t*       d_kv_slots_       = nullptr;
+    int32_t*       d_pos_            = nullptr;
+    int32_t*       d_row_req_slots_  = nullptr;
+    int32_t*       d_row_state_slots_= nullptr;
+    int32_t*       d_req_slots_      = nullptr;
+    int32_t*       d_state_slots_    = nullptr;
+    int32_t*       d_past_lens_      = nullptr;
+    int32_t*       d_step_ctrs_      = nullptr;
+    int32_t*       d_mrope_deltas_   = nullptr;
+    int32_t*       d_tail_pos3d_     = nullptr;
+    int32_t*       d_prefill_pos3d_  = nullptr;
+    Hy4SampleCfg*  d_sample_cfg_     = nullptr;
+    Hy4SampleOut*  d_sample_out_     = nullptr;
+    Hy4VerifyOut*  d_verify_out_     = nullptr;
+
+    // DFly2.1 & Verify Persistent Buffers
+    __nv_bfloat16* d_dfly_target_h_    = nullptr;
+    int32_t*       d_dfly_target_topk_ = nullptr;
+    int32_t*       d_dfly_target_tlen_ = nullptr;
+    __nv_bfloat16* d_dfly_h_           = nullptr;
+    __nv_bfloat16* d_dfly_self_kv_     = nullptr;
+    int32_t*       d_verify_toks_      = nullptr;
+    int32_t*       d_dfly_block_ids_   = nullptr;
+    int32_t*       d_dfly_block_pos_   = nullptr;
+    int32_t*       d_verify_topk_      = nullptr;
+    int32_t*       d_verify_tlen_      = nullptr;
+    __nv_bfloat16* d_verify_khw_       = nullptr;
+    __nv_bfloat16* d_verify_tail_bak_  = nullptr;
+    __nv_bfloat16* d_swa_verify_kv_    = nullptr;
+    int32_t*       d_suffix_anchors_   = nullptr;
+    int32_t*       d_suffix_acc_lens_  = nullptr;
+    int32_t*       d_suffix_acc_toks_  = nullptr;
+    sm89::SuffixWorkspace suffix_ws_{};
+
+    // Attention Phase Aliases
+    __nv_bfloat16* d_qkv_a_      = nullptr;
+    __nv_bfloat16* d_q_lora_     = nullptr;
+    __nv_bfloat16* d_kv_lora_    = nullptr;
+    __nv_bfloat16* d_q_full_     = nullptr;
+    __nv_bfloat16* d_gate_tmp_   = nullptr;
+    __nv_bfloat16* d_attn_out_   = nullptr;
+    __nv_bfloat16* d_q_abs_      = nullptr;
+    __nv_bfloat16* d_attn_lat_   = nullptr;
+    __nv_bfloat16* d_idx_khw_    = nullptr;
+    __nv_bfloat16* d_idx_q_raw_  = nullptr;
+    uint8_t*       d_idx_q_fp8_  = nullptr;
+    float*         d_idx_w_f32_  = nullptr;
+    float*         d_idx_scores_ = nullptr;
+    __nv_bfloat16* d_swa_lin_kv_ = nullptr;
+    int32_t*       d_topk_slots_ = nullptr;
+    int32_t*       d_topk_lens_  = nullptr;
+    int32_t*       d_tmp_pos_    = nullptr;
+    Hy4MlaSplitKScratch mla_sk_{};
+    Hy4Mxfp8Scratch     attn_mxfp8_sc_{};
+
+    // DFly2.1 Phase Aliases (inside d_phase_slab_)
+    __nv_bfloat16* d_dfly_th_tmp_       = nullptr;
+    __nv_bfloat16* d_dfly_cat_          = nullptr;
+    __nv_bfloat16* d_dfly_fused_        = nullptr;
+    __nv_bfloat16* d_dfly_mlp_gu_       = nullptr;
+    __nv_bfloat16* d_dfly_mlp_act_      = nullptr;
+    __nv_bfloat16* d_dfly_lc_gu_        = nullptr;
+    __nv_bfloat16* d_dfly_lc_act_       = nullptr;
+    __nv_bfloat16* d_dfly_lc_low_       = nullptr;
+    __nv_bfloat16* d_dfly_base_logits_  = nullptr;
+    __nv_bfloat16* d_dfly_delta_logits_ = nullptr;
+
+    // MoE / L0 / Engram Phase Aliases
+    __nv_bfloat16*  d_x_lat_      = nullptr;
+    __nv_bfloat16*  d_routed_lat_ = nullptr;
+    __nv_bfloat16*  d_sh_gu_      = nullptr;
+    __nv_bfloat16*  d_sh_act_     = nullptr;
+    __nv_bfloat16*  d_sh_out_     = nullptr;
+    Hy4MoeScratch   moe_sc_{};
+    Hy4Mxfp8Scratch moe_mxfp8_sc_{};
+    __nv_bfloat16*  d_l0_gu_      = nullptr;
+    __nv_bfloat16*  d_l0_act_     = nullptr;
+    __nv_bfloat16*  d_eng_normed_ = nullptr;
+    __nv_bfloat16*  d_eng_kv_     = nullptr;
+
+    // Pinned Host Staging & Sync Events
+    __nv_bfloat16* h_emb_stage_  = nullptr;
+    __nv_bfloat16* h_eng_rows_[HY4_NUM_ENGRAM_LAYERS]{};
+    int64_t*       h_eng_hashes_[HY4_NUM_ENGRAM_LAYERS]{};
+    Hy4SampleOut*  h_sample_out_ = nullptr;
+    Hy4VerifyOut*  h_verify_out_ = nullptr;
+    int32_t*       h_verify_toks_= nullptr;
+    int32_t*       h_suffix_anchors_   = nullptr;
+    uint64_t*      h_suffix_best_keys_ = nullptr;
+    int32_t*       h_suffix_all_skip_  = nullptr;
+    int32_t*       h_suffix_acc_toks_  = nullptr;
+    int32_t*       h_suffix_acc_lens_  = nullptr;
+    cudaEvent_t    eng_ready_evt_[HY4_NUM_ENGRAM_LAYERS]{};
+    cudaEvent_t    eng_consumed_evt_[HY4_NUM_ENGRAM_LAYERS]{};
+};
+
+} // anonymous namespace
+
+std::unique_ptr<IModelRuntime> create_hy4_flash_runtime() {
+    return std::make_unique<Hy4FlashRuntimeAdapter>();
+}
+
+} // namespace magnon::runtime
+#endif

@@ -19,6 +19,7 @@ enum class MagnonDType : uint32_t {
     U8_NVFP4X2   = 4,   // 2x FP4 E2M1 packed per uint8
     I64          = 5,
     I32          = 6,
+    UE8M0        = 7,   // OCP MXFP8 block-32 UE8M0 exponent scale byte
     DF11_HUFF    = 10,  // 100% Bit-Exact BF16: raw (sign|mant8) + 32-lane canonical Huffman exp stream
     DF11_LUT12   = 11,  // 100% Bit-Exact BF16: raw (sign|mant8) + 4-bit exp LUT + sparse escape
     W4_CS_G32    = 12,  // FWHT-2048 + Group-32 symmetric INT4 + Cauchy-Schwarz error norms

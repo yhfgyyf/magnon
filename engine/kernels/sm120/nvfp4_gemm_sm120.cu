@@ -192,24 +192,28 @@ __device__ __forceinline__ uint8_t f32_to_ue8m0_ceil(float amax) {
     return static_cast<uint8_t>(exp);
 }
 
-// Quantize BF16 [M, K] -> MXFP8-E4M3 [M, K] + 128x4 swizzled UE8M0 block-32 scales
+// Quantize BF16 [M, K] -> MXFP8-E4M3 [M, K] + UE8M0 block-32 scales (SWIZZLE=true: 128x4, false: linear [M, K/32])
 // 4 threads per 32-element block -> 100% coalesced 16B loads + 8B stores, 0 SMEM, 0 spills!
+template <bool SWIZZLE>
 __global__ void __launch_bounds__(256) quantize_bf16_to_mxfp8_k(
     const uint4* __restrict__ X_u4,        // [M, K/8]
     uint2*       __restrict__ out_q_u2,    // [M, K/8] (8 FP8 bytes per uint2)
-    uint8_t*     __restrict__ out_sf_swiz, // [round_up(M,128), round_up(K/32,4)]
+    uint8_t*     __restrict__ out_sf,      // swizzled [padded_M, padded_cols] or linear [M, num_cols]
     int64_t M, int64_t num_cols, int64_t padded_M, int64_t padded_cols
 ) {
     const int64_t blk_id = static_cast<int64_t>(blockIdx.x) * 64 + (threadIdx.x >> 2);
     const int sub = threadIdx.x & 3; // 0..3 (8 BF16 elems per thread)
-    const int64_t total_blks = padded_M * padded_cols;
+    const int64_t total_blks = SWIZZLE ? (padded_M * padded_cols) : (M * num_cols);
     if (blk_id >= total_blks) return;
 
-    const int64_t m = blk_id / padded_cols;
-    const int64_t b = blk_id - m * padded_cols;
-    if (m >= M || b >= num_cols) {
-        if (sub == 0) out_sf_swiz[swizzle_128x4_offset(m, b, padded_cols)] = 127u;
-        return;
+    const int64_t row_stride = SWIZZLE ? padded_cols : num_cols;
+    const int64_t m = blk_id / row_stride;
+    const int64_t b = blk_id - m * row_stride;
+    if constexpr (SWIZZLE) {
+        if (m >= M || b >= num_cols) {
+            if (sub == 0) out_sf[swizzle_128x4_offset(m, b, padded_cols)] = 127u;
+            return;
+        }
     }
 
     const int64_t idx4 = (m * num_cols + b) * 4 + sub;
@@ -239,7 +243,27 @@ __global__ void __launch_bounds__(256) quantize_bf16_to_mxfp8_k(
         static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
         static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16)
     );
-    if (sub == 0) out_sf_swiz[swizzle_128x4_offset(m, b, padded_cols)] = e;
+    if (sub == 0) {
+        if constexpr (SWIZZLE) {
+            out_sf[swizzle_128x4_offset(m, b, padded_cols)] = e;
+        } else {
+            out_sf[m * num_cols + b] = e;
+        }
+    }
+}
+
+// Fast GPU swizzle of linear row-major UE8M0 [rows, num_cols] -> 128x4 Blackwell layout (0 SMEM, 0 spills)
+__global__ void __launch_bounds__(256) swizzle_ue8m0_linear_to_128x4_k(
+    const uint8_t* __restrict__ src_lin,
+    uint8_t*       __restrict__ dst_swiz,
+    int64_t rows, int64_t num_cols
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    const int64_t total = rows * num_cols;
+    if (idx >= total) return;
+    const int64_t m = idx / num_cols;
+    const int64_t b = idx - m * num_cols;
+    dst_swiz[swizzle_128x4_offset(m, b, num_cols)] = src_lin[idx];
 }
 
 // Dequant NVFP4 block-16 [N, K/2] + [N, K/16] -> MXFP8-E4M3 [N, K] + 128x4 swizzled UE8M0 block-32 scales
@@ -3092,7 +3116,7 @@ void nvfp4_w4a16_linear_sm120(
                 uint8_t* w_q   = w_sf + w_sf_max;
 
                 int64_t x_blks = pM * pcols;
-                quantize_bf16_to_mxfp8_k<<<static_cast<int>((x_blks + 63) / 64), 256, 0, stream>>>(
+                quantize_bf16_to_mxfp8_k<true><<<static_cast<int>((x_blks + 63) / 64), 256, 0, stream>>>(
                     reinterpret_cast<const uint4*>(x_bf16),
                     reinterpret_cast<uint2*>(x_q),
                     x_sf, M, num_cols, pM, pcols
@@ -3328,6 +3352,59 @@ void bf16_to_f32_sm120(const __nv_bfloat16* src, float* dst, int64_t n, cudaStre
     if (n <= 0) return;
     int blocks = static_cast<int>((n + 255) / 256);
     bf16_to_f32_k<<<blocks, 256, 0, stream>>>(src, dst, n);
+}
+
+void quantize_bf16_to_mxfp8_sm120(
+    const __nv_bfloat16* x_bf16,
+    uint8_t*             out_q_fp8,
+    uint8_t*             out_sf_swiz,
+    int64_t M, int64_t K,
+    cudaStream_t stream
+) {
+    if (M <= 0 || K <= 0) return;
+    const int64_t num_cols = K >> 5;
+    const int64_t padded_M = round_up_p2(M, 128);
+    const int64_t padded_cols = round_up_p2(num_cols, 4);
+    const int64_t total_blks = padded_M * padded_cols;
+    const int grid = static_cast<int>((total_blks + 63) / 64);
+    quantize_bf16_to_mxfp8_k<true><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(x_bf16),
+        reinterpret_cast<uint2*>(out_q_fp8),
+        out_sf_swiz,
+        M, num_cols, padded_M, padded_cols
+    );
+}
+
+void quantize_bf16_to_mxfp8_linear_sm120(
+    const __nv_bfloat16* x_bf16,
+    uint8_t*             out_q_fp8,
+    uint8_t*             out_sf_lin,
+    int64_t M, int64_t K,
+    cudaStream_t stream
+) {
+    if (M <= 0 || K <= 0) return;
+    const int64_t num_cols = K >> 5;
+    const int64_t total_blks = M * num_cols;
+    const int grid = static_cast<int>((total_blks + 63) / 64);
+    quantize_bf16_to_mxfp8_k<false><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(x_bf16),
+        reinterpret_cast<uint2*>(out_q_fp8),
+        out_sf_lin,
+        M, num_cols, M, num_cols
+    );
+}
+
+void swizzle_ue8m0_linear_to_128x4_sm120(
+    const uint8_t* src_lin,
+    uint8_t*       dst_swiz,
+    int64_t rows, int64_t cols,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) return;
+    const int64_t num_cols = cols >> 5;
+    const int64_t total = rows * num_cols;
+    const int grid = static_cast<int>((total + 255) / 256);
+    swizzle_ue8m0_linear_to_128x4_k<<<grid, 256, 0, stream>>>(src_lin, dst_swiz, rows, num_cols);
 }
 
 } // namespace magnon::sm120

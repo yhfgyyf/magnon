@@ -1,8 +1,10 @@
+pub mod export_hy4;
 pub mod format;
 pub mod loader;
 pub mod pack;
 pub mod safetensors;
 
+pub use export_hy4::{ExportReport, export_hy4_mxfp8_safetensors};
 pub use format::{MagnonDType, MagnonPackHeader, MagnonPlacement, MagnonTensorEntry};
 pub use loader::{
     LoadReport, ModelArch, PleLoadMode, detect_model_arch, load_packed_into_engine,

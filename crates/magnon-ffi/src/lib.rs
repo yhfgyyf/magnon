@@ -29,6 +29,7 @@ pub enum MagnonModelArch {
     Auto = 0,
     Qwen435BNvfp4 = 1,
     MuseGlimmer30B = 2,
+    Hy4Flash = 3,
 }
 
 #[repr(C)]
@@ -292,6 +293,35 @@ unsafe extern "C" {
 
     pub fn magnon_engine_end_scatter(engine: *mut MagnonEngineOpaque) -> i32;
 
+    pub fn magnon_engine_upload_bf16_as_mxfp8_async(
+        engine: *mut MagnonEngineOpaque,
+        dst_placement: u32,
+        dst_qdata_off: u64,
+        dst_scale_off: u64,
+        host_pinned_bf16: *const c_void,
+        rows: i64,
+        cols: i64,
+        stream_idx: i32,
+    ) -> i32;
+
+    pub fn magnon_engine_swizzle_ue8m0_inplace_async(
+        engine: *mut MagnonEngineOpaque,
+        dst_placement: u32,
+        dst_scale_off: u64,
+        rows: i64,
+        cols: i64,
+        stream_idx: i32,
+    ) -> i32;
+
+    pub fn magnon_quantize_bf16_to_mxfp8_linear(
+        device_id: i32,
+        host_bf16: *const c_void,
+        host_out_fp8: *mut c_void,
+        host_out_ue8m0_lin: *mut c_void,
+        rows: i64,
+        cols: i64,
+    ) -> i32;
+
     pub fn magnon_engine_sync_copy_stream(
         engine: *mut MagnonEngineOpaque,
         stream_idx: i32,
@@ -427,6 +457,39 @@ pub fn query_device(device_id: i32) -> Result<MagnonDeviceInfo> {
     let mut info = MagnonDeviceInfo::default();
     check(unsafe { magnon_query_device(device_id, &mut info) }, "magnon_query_device")?;
     Ok(info)
+}
+
+/// GPU-quantize host BF16 `[rows, cols]` -> `(fp8_e4m3 [rows, cols], linear_ue8m0 [rows, cols/32])`
+/// using the exact SM120 kernel (`quantize_bf16_to_mxfp8_linear_sm120`), bit-exact with online load.
+pub fn quantize_bf16_to_mxfp8_linear(
+    device_id: i32,
+    bf16_bytes: &[u8],
+    rows: i64,
+    cols: i64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let expect_in = (rows as usize) * (cols as usize) * 2;
+    if bf16_bytes.len() != expect_in || (cols & 31) != 0 {
+        anyhow::bail!(
+            "quantize_bf16_to_mxfp8_linear invalid shape [{rows}, {cols}] for {} bytes",
+            bf16_bytes.len()
+        );
+    }
+    let mut fp8 = vec![0u8; (rows as usize) * (cols as usize)];
+    let mut sf = vec![0u8; (rows as usize) * ((cols as usize) >> 5)];
+    check(
+        unsafe {
+            magnon_quantize_bf16_to_mxfp8_linear(
+                device_id,
+                bf16_bytes.as_ptr() as *const c_void,
+                fp8.as_mut_ptr() as *mut c_void,
+                sf.as_mut_ptr() as *mut c_void,
+                rows,
+                cols,
+            )
+        },
+        "magnon_quantize_bf16_to_mxfp8_linear",
+    )?;
+    Ok((fp8, sf))
 }
 
 pub struct PinnedBuffer {
@@ -576,6 +639,56 @@ impl EngineHandle {
         check(
             unsafe { magnon_engine_end_scatter(self.ptr) },
             "magnon_engine_end_scatter",
+        )
+    }
+
+    pub fn upload_bf16_as_mxfp8_async(
+        &mut self,
+        dst_placement: u32,
+        dst_qdata_off: u64,
+        dst_scale_off: u64,
+        host_pinned_bf16: *const u8,
+        rows: i64,
+        cols: i64,
+        stream_idx: i32,
+    ) -> Result<()> {
+        check(
+            unsafe {
+                magnon_engine_upload_bf16_as_mxfp8_async(
+                    self.ptr,
+                    dst_placement,
+                    dst_qdata_off,
+                    dst_scale_off,
+                    host_pinned_bf16 as *const c_void,
+                    rows,
+                    cols,
+                    stream_idx,
+                )
+            },
+            "magnon_engine_upload_bf16_as_mxfp8_async",
+        )
+    }
+
+    pub fn swizzle_ue8m0_inplace_async(
+        &mut self,
+        dst_placement: u32,
+        dst_scale_off: u64,
+        rows: i64,
+        cols: i64,
+        stream_idx: i32,
+    ) -> Result<()> {
+        check(
+            unsafe {
+                magnon_engine_swizzle_ue8m0_inplace_async(
+                    self.ptr,
+                    dst_placement,
+                    dst_scale_off,
+                    rows,
+                    cols,
+                    stream_idx,
+                )
+            },
+            "magnon_engine_swizzle_ue8m0_inplace_async",
         )
     }
 
@@ -735,11 +848,19 @@ impl EngineHandle {
         grid_h: usize,
         grid_w: usize,
     ) -> Result<(Vec<u16>, usize)> {
-        let hidden = self
-            .get_model_spec()
+        let spec = self.get_model_spec().ok();
+        let hidden = spec
+            .as_ref()
             .map(|s| s.vision_hidden_size.max(1) as usize)
             .unwrap_or(2048);
-        let num_merged = num_patches / 4;
+        let is_hy4 = spec
+            .as_ref()
+            .map_or(false, |s| s.model_arch == MagnonModelArch::Hy4Flash as i32);
+        let num_merged = if is_hy4 {
+            grid_t * (grid_h / 2) * (grid_w / 2 + 1)
+        } else {
+            num_patches / 4
+        };
         let mut out = vec![0u16; num_merged * hidden];
         let mut out_n: i32 = 0;
         check(
@@ -757,7 +878,9 @@ impl EngineHandle {
             },
             "magnon_engine_encode_vision",
         )?;
-        Ok((out, out_n as usize))
+        let out_n_us = (out_n.max(0) as usize).min(num_merged);
+        out.truncate(out_n_us * hidden);
+        Ok((out, out_n_us))
     }
 
     pub fn prefill_single(
