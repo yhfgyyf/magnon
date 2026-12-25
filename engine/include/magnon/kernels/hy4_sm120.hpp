@@ -11,6 +11,9 @@
 
 namespace magnon::sm120 {
 
+// Process-wide because the cuBLASLt plan caches are shared by all runtimes.
+bool hy4_fixed_lt_plan_sm120();
+
 // ============================================================================
 // 1. iHC (Identity Hyper-Connections, hc_mult=4, H=3072) — hy4_ops_sm120.cu
 // ============================================================================
@@ -502,7 +505,8 @@ void hy4_indexpool_select_sm120(
     const int32_t*       pos_3d             = nullptr,
     int                  pos3d_stride       = 0,
     const int32_t*       state_mrope_deltas = nullptr,
-    const int32_t*       row_state_slots    = nullptr
+    const int32_t*       row_state_slots    = nullptr,
+    bool ordered = false // stable logical ordering for ties and output groups
 );
 
 // Absorbed MLA Decode/Verify Attention (handles BOTH Target DSA/SWA and DFly2.1 5L!)
@@ -648,6 +652,9 @@ struct Hy4MoeScratch {
     int32_t*       tile_expert   = nullptr; // [max_tiles] (for persistent M-tile MMA dispatch)
     int32_t*       tile_m_off    = nullptr; // [max_tiles]
     int32_t*       num_tiles     = nullptr; // [1]
+    // Optional W4A4 diagnostic. Both buffers are null for atomic accumulation.
+    int32_t*       sorted_route  = nullptr; // grouped assignment -> token * 16 + rank
+    float*         w2_partials   = nullptr; // [max_T, 16, 1536], replaces act_mid
 };
 
 // Full LatentMoE Routed Experts execution:
@@ -666,7 +673,8 @@ void hy4_latent_moe_routed_sm120(
     int T,
     bool force_w4a16,
     Hy4MoeScratch& scratch,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool router_ready = false // grouped prefill already projected each segment into router_logits
 );
 
 // M==1 Pre-Routed LatentMoE (uses router_logits & zeroed routed_f32 from hy4_moe_dx_3in1_m1_sm120, 16-CTA parallel quant!)

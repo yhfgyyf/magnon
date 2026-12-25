@@ -1842,6 +1842,7 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
     int max_total_len,
     bool use_paged_kv,
     bool capture_dflash_aux,
+    bool is_final,
     hal::KernelBackend& backend,
     hal::StreamPool& streams,
     cudaStream_t s,
@@ -2092,6 +2093,8 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
             );
         }
     }
+
+    if (!is_final) return;
 
     // Final HC Mix + Gather Last Token per Request -> LM Head [B, 248320]!
     run_hc_mix_from_normed(w.final_hc);

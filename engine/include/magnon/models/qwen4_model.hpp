@@ -375,6 +375,7 @@ struct Qwen4Runtime {
         int max_total_len,
         bool use_paged_kv,
         bool capture_dflash_aux,
+        bool is_final,
         hal::KernelBackend& backend,
         hal::StreamPool& streams,
         cudaStream_t s,

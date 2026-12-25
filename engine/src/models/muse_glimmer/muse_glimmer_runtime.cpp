@@ -951,6 +951,10 @@ public:
                         ++batch_n;
                     }
                     if (batch_n >= 2) {
+                        if (std::getenv("MAGNON_TRACE_PREFILL")) {
+                            std::fprintf(stderr, "[prefill] muse ragged=1 final=%d B=%d rows=%d\n",
+                                         reqs[r].is_final_chunk, batch_n, sum_toks);
+                        }
                         run_prefill_ragged_batch(ctx, reqs + r, batch_n, sum_toks, out_results + r, s);
                         r += batch_n;
                         continue;
@@ -968,7 +972,9 @@ public:
                 const int num_pages = (end_pos + MUSE_PAGE_SIZE - 1) / MUSE_PAGE_SIZE;
 
                 if (req.kv_page_indices != nullptr) {
-                    sync_page_table(rslot, req.kv_page_indices, num_pages, (req.cached_prefix_len == 0), s);
+                    // A cache hit can rebind a request slot to an unrelated page
+                    // table of the same length. Only decode is append-only.
+                    sync_page_table(rslot, req.kv_page_indices, num_pages, true, s);
                 } else {
                     std::vector<int32_t> id_p(num_pages);
                     for (int i = 0; i < num_pages; ++i) id_p[i] = i;
@@ -2096,7 +2102,7 @@ private:
             const int past_b = req.cached_prefix_len;
             const int end_pos = past_b + T_b;
             const int num_pages = (end_pos + MUSE_PAGE_SIZE - 1) / MUSE_PAGE_SIZE;
-            sync_page_table(req.req_slot, req.kv_page_indices, num_pages, (past_b == 0), s);
+            sync_page_table(req.req_slot, req.kv_page_indices, num_pages, true, s);
 
             tok_off[b]     = cursor;
             tok_len[b]     = T_b;

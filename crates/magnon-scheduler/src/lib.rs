@@ -279,7 +279,13 @@ impl SchedulerMetrics {
 /// Every node edge holds `k` full 4-token pages either in L1 GPU (`kv_pages`) or L2 Host (`host_pages`).
 /// Invariant: if a node's KV is in L1 (`!kv_pages.is_empty()`), all of its ancestors are also in L1.
 /// Only checkpoints with `mamba_slot.is_some() || host_mamba_slot.is_some()` are returned as match targets.
-type PageKey = [u32; MAX_KV_PAGE_SIZE];
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct PageKey {
+    tokens: [u32; MAX_KV_PAGE_SIZE],
+    // Hy4 projections can round differently at different prefill heights.
+    // A matching token page alone is insufficient to merge their KV.
+    first_rows: u32,
+}
 
 struct RadixNode {
     page_keys: Vec<PageKey>,
@@ -337,7 +343,7 @@ impl RadixPrefixTree {
         }
     }
 
-    fn to_page_keys(&self, tokens: &[u32]) -> Vec<PageKey> {
+    fn to_page_keys(&self, tokens: &[u32], first_rows: u32) -> Vec<PageKey> {
         let ps = self.page_size;
         let n_pages = tokens.len() / ps;
         let mut out = Vec::with_capacity(n_pages);
@@ -345,7 +351,7 @@ impl RadixPrefixTree {
             let mut key = [0u32; MAX_KV_PAGE_SIZE];
             let b = p * ps;
             key[..ps].copy_from_slice(&tokens[b..b + ps]);
-            out.push(key);
+            out.push(PageKey { tokens: key, first_rows: if p == 0 { first_rows } else { 0 } });
         }
         out
     }
@@ -372,12 +378,16 @@ impl RadixPrefixTree {
     /// Pins `best_node` and all ancestors (`ref_count += 1`).
     /// Returns `(matched_tokens, best_node, needs_l2_restore)`.
     pub fn match_prefix_and_lock(&mut self, query: &[u32]) -> (usize, usize, bool) {
+        self.match_with_rows(query, 0)
+    }
+
+    fn match_with_rows(&mut self, query: &[u32], first_rows: u32) -> (usize, usize, bool) {
         let ps = self.page_size;
         if query.len() < ps + 1 {
             return (0, 0, false);
         }
         let max_pages = (query.len() - 1) / ps;
-        let keys = self.to_page_keys(&query[..max_pages * ps]);
+        let keys = self.to_page_keys(&query[..max_pages * ps], first_rows);
 
         self.clock += 1;
         let now = self.clock;
@@ -466,7 +476,18 @@ impl RadixPrefixTree {
         mamba_slot: i32,
         already_shared_pages: usize,
     ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
-        let keys = self.to_page_keys(tokens);
+        self.insert_with_rows(tokens, kv_pages, mamba_slot, already_shared_pages, 0)
+    }
+
+    fn insert_with_rows(
+        &mut self,
+        tokens: &[u32],
+        kv_pages: &[i32],
+        mamba_slot: i32,
+        already_shared_pages: usize,
+        first_rows: u32,
+    ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
+        let keys = self.to_page_keys(tokens, first_rows);
         debug_assert_eq!(keys.len(), kv_pages.len());
         if keys.is_empty() {
             return (0, Vec::new(), Some(mamba_slot), Vec::new(), Vec::new());
@@ -780,6 +801,7 @@ struct ActiveRequest {
     /// Number of leading pages in `kv_pages` owned by `radix_node` (must NOT be freed directly!)
     shared_page_count: usize,
     radix_node: usize,
+    first_rows: u32,
     cached_prefix_len: usize,
     prefill_pos: usize,
     seq_len: usize,
@@ -855,6 +877,30 @@ impl SchedulerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let m_clone = Arc::clone(&metrics);
         let spec_clone = spec.clone();
+        let enabled = |key| std::env::var(key).is_ok_and(|v| v.starts_with('1'));
+        let prefix = PrefixCheckpoints::new(
+            cfg.model_arch,
+            chunk_size,
+            max_mamba,
+            std::env::var("MAGNON_PREFIX_REUSE").ok().as_deref(),
+            std::env::var("MAGNON_HY4_PREFIX_REUSE").as_deref() != Ok("0"),
+        );
+        let collect_hy4 = cfg.model_arch == magnon_ffi::MagnonModelArch::Hy4Flash as i32
+            && max_running >= 2
+            && cfg.mlp_act_quant != 3 // MAGNON_MLP_ACT_BF16
+            && !enabled("MAGNON_HY4_FORCE_W4A16")
+            && enabled("MAGNON_HY4_PREFILL_4X128")
+            && enabled("MAGNON_HY4_ORDERED_W2")
+            && enabled("MAGNON_HY4_ORDERED_DSA")
+            && enabled("MAGNON_HY4_FIXED_LT");
+
+        let hy4_prefill = if !collect_hy4 {
+            Hy4Prefill::Off
+        } else if std::env::var("MAGNON_HY4_PREFILL_RAGGED").as_deref() == Ok("0") {
+            Hy4Prefill::Fixed128
+        } else {
+            Hy4Prefill::Ragged
+        };
 
         std::thread::Builder::new()
             .name("magnon-gpu-scheduler".to_owned())
@@ -870,11 +916,13 @@ impl SchedulerHandle {
                     l2_kv_pages,
                     l2_mamba_slots,
                     chunk_size,
+                    hy4_prefill,
+                    prefix,
                 );
             })?;
 
         info!(
-            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}",
+            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}, hy4_group_wait={collect_hy4}, hy4_prefill={hy4_prefill:?}, prefix={prefix:?}",
             spec.max_spec_tokens,
             max_kv_pages * page_size,
             l2_kv_pages * page_size,
@@ -948,6 +996,48 @@ impl PoolAllocator {
         let used_m = self.total_l2_mamba.saturating_sub(self.free_l2_mamba.len());
         metrics.l2_kv_pages_used.store(used_p as i64, Ordering::Relaxed);
         metrics.l2_mamba_slots_used.store(used_m as i64, Ordering::Relaxed);
+    }
+
+    // A checkpoint owns complete pages and a copy of the state at precisely
+    // that boundary. Pin the new path before releasing the previous one.
+    fn save_checkpoint(
+        &mut self,
+        ar: &mut ActiveRequest,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) {
+        let end = ar.prefill_pos;
+        debug_assert!(end.is_multiple_of(self.radix.page_size));
+        let Some(slot) = self.alloc_mamba_slot(engine, metrics) else {
+            return;
+        };
+        if engine.clone_mamba_state(ar.mamba_slot, slot).is_err() {
+            self.free_mamba_slots.push(slot);
+            return;
+        }
+        let pages = end / self.radix.page_size;
+        let keys = ar.req.radix_keys.as_deref().unwrap_or(&ar.req.prompt_tokens);
+        let (node, dup, unused, l2_pages, l2_states) = self.radix.insert_with_rows(
+            &keys[..end],
+            &ar.kv_pages[..pages],
+            slot,
+            ar.shared_page_count,
+            ar.first_rows,
+        );
+        if ar.radix_node != 0 {
+            self.radix.dec_ref(ar.radix_node);
+        }
+        if !dup.is_empty() {
+            let (canonical, _) = self.radix.collect_l1_prefix(node);
+            ar.kv_pages[..pages].copy_from_slice(&canonical);
+            self.free_pages.extend(dup);
+        }
+        self.free_mamba_slots.extend(unused);
+        self.free_l2_pages.extend(l2_pages);
+        self.free_l2_mamba.extend(l2_states);
+        self.sync_l2_metrics(metrics);
+        ar.radix_node = node;
+        ar.shared_page_count = pages;
     }
 
     fn alloc_l2_pages(&mut self, count: usize) -> Option<Vec<i32>> {
@@ -1309,6 +1399,130 @@ fn finish_request(
         .store(pools.used_pages() as i64, Ordering::Relaxed);
 }
 
+fn plain_text(req: &GenerationRequest) -> bool {
+    req.positions_3d.is_none() && req.vision_images.is_empty() && req.radix_keys.is_none()
+}
+
+// Retain at most one state before the last question. Only split at a
+// boundary that the unmodified forward pass would already have taken.
+// The runtime owns the snapshot format (SWA, GDN, KDA, draft state, ...).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PrefixCheckpoints {
+    step: Option<usize>,
+}
+
+impl PrefixCheckpoints {
+    fn new(arch: i32, chunk: usize, slots: usize, setting: Option<&str>, hy4_enabled: bool) -> Self {
+        use magnon_ffi::MagnonModelArch as Arch;
+        // Leave room for the live state and the exact replay checkpoint.
+        let step = if setting == Some("0") || slots < 3 || chunk == 0 {
+            None
+        } else if arch == Arch::Hy4Flash as i32 && hy4_enabled {
+            Some(if chunk.is_multiple_of(4096) { 4096 } else { chunk })
+        } else if arch == Arch::MuseGlimmer30B as i32
+            // Qwen4 opts in explicitly to saving a second checkpoint.
+            || (arch == Arch::Qwen435BNvfp4 as i32 && setting == Some("1"))
+        {
+            Some(chunk)
+        } else {
+            None
+        };
+        Self { step }
+    }
+
+    fn boundary(self, len: usize, cached: usize, page_size: usize) -> Option<usize> {
+        const QUESTION_RESERVE: usize = 128;
+        let step = self.step?;
+        let available = len.checked_sub(cached + QUESTION_RESERVE)?;
+        let pos = cached + available / step * step;
+        (pos > cached && pos.is_multiple_of(page_size)).then_some(pos)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefillStep {
+    Chunk,
+    Checkpoint,
+    Final,
+}
+
+fn aligned_checkpoint(len: usize, page_size: usize) -> usize {
+    (len.saturating_sub(1) / page_size) * page_size
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Hy4Prefill {
+    Off,
+    Fixed128,
+    Ragged,
+}
+
+impl Hy4Prefill {
+    fn checkpoint_rows(self, req: &GenerationRequest, page_size: usize) -> u32 {
+        if self == Self::Ragged && self.eligible(req) {
+            aligned_checkpoint(req.prompt_tokens.len(), page_size) as u32
+        } else {
+            0
+        }
+    }
+
+    fn eligible(self, req: &GenerationRequest) -> bool {
+        let len = req.prompt_tokens.len();
+        let supported = match self {
+            Self::Off => false,
+            Self::Fixed128 => len == 128,
+            // M <= 16 uses the small-token kernel. A prompt of 496
+            // contributes a 480-row checkpoint, leaving room for 32.
+            Self::Ragged => (17..=496).contains(&len),
+        };
+        supported && plain_text(req)
+    }
+
+    // The last sibling has no peer left in the admission queue. Match its
+    // checkpoint shape to the cold requests already admitted in this burst.
+    fn has_checkpoint_peer(self, req: &GenerationRequest, running: &[ActiveRequest]) -> bool {
+        self.eligible(req)
+            && req.prompt_tokens.len() >= 32
+            && running.iter().any(|ar| {
+                ar.phase == ReqPhase::Prefill
+                    && ar.prefill_pos == 0
+                    && !ar.radix_ckpt_saved
+                    && self.eligible(&ar.req)
+                    && ar.req.prompt_tokens.starts_with(&req.prompt_tokens[..32])
+            })
+    }
+}
+
+// The same BF16 projection can round differently in different decode rows.
+// Keep admission FIFO and move complete requests, including their reply channels,
+// only at first decode. Cached and shorter neighbours affect row assignment
+// even when they cannot share the expert dispatch.
+fn order_hy4_first_decode(batch: &mut [ActiveRequest], mode: Hy4Prefill) {
+    if batch.len() > 1
+        && batch.iter().all(|ar| {
+            ar.completion_tokens == 1
+                && ar.req.prompt_tokens.len() <= 512
+                && plain_text(&ar.req)
+        })
+        && batch.iter().any(|ar| mode.eligible(&ar.req))
+    {
+        batch.sort_by(|a, b| {
+            a.req
+                .prompt_tokens
+                .cmp(&b.req.prompt_tokens)
+                .then_with(|| a.req.sampling.seed.cmp(&b.req.sampling.seed))
+        });
+    }
+}
+
+fn quiet_window_us(hy4_burst: bool, pending: usize) -> u128 {
+    if hy4_burst && !pending.is_multiple_of(4) {
+        1500
+    } else {
+        350
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scheduler_loop(
     engine: &mut EngineHandle,
@@ -1321,6 +1535,8 @@ fn run_scheduler_loop(
     l2_kv_pages: usize,
     l2_mamba_slots: usize,
     chunk_size: usize,
+    hy4_prefill: Hy4Prefill,
+    prefix: PrefixCheckpoints,
 ) {
     let page_size = spec.kv_page_size;
     let max_spec = spec.max_spec_tokens;
@@ -1349,20 +1565,27 @@ fn run_scheduler_loop(
             match cmd_rx.blocking_recv() {
                 Some(SchedulerCmd::Submit { req, tx }) => {
                     let is_short = req.prompt_tokens.len() <= 512 && req.vision_images.is_empty();
+                    let is_128 = req.prompt_tokens.len() == 128;
+                    let mut hy4_burst = hy4_prefill.eligible(&req);
                     waiting.push_back((req, tx));
-                    // Tiny idle-burst coalesce (350us quiet window, <=4.5ms cap) so concurrent short bursts
-                    // land in Batch #1 together (eliminates solo Request-#0 prefill & enables Radix sharing!)
+                    // Only extend an incomplete Hy4 group while the GPU is idle.
+                    // Preserve the normal quiet window and the 4.5 ms absolute cap.
                     if is_short {
                         let start = Instant::now();
                         let mut last_rx = start;
                         while waiting.len() < max_running
                             && start.elapsed().as_micros() < 4500
-                            && last_rx.elapsed().as_micros() < 350
+                            && last_rx.elapsed().as_micros()
+                                < quiet_window_us(
+                                    hy4_burst && (is_128 || waiting.len() > 1),
+                                    waiting.len(),
+                                )
                         {
                             let mut got_any = false;
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
                                     SchedulerCmd::Submit { req, tx } => {
+                                        hy4_burst = hy4_burst && hy4_prefill.eligible(&req);
                                         waiting.push_back((req, tx));
                                         got_any = true;
                                     }
@@ -1458,10 +1681,11 @@ fn run_scheduler_loop(
             }
 
             let is_multimodal = !req.vision_images.is_empty();
+            let first_rows = hy4_prefill.checkpoint_rows(&req, page_size);
             let (matched_toks, radix_node, needs_l2_restore) = {
                 let rkeys = req.radix_keys.as_deref().unwrap_or(&req.prompt_tokens);
                 if !is_multimodal || req.radix_keys.is_some() {
-                    pools.radix.match_prefix_and_lock(rkeys)
+                    pools.radix.match_with_rows(rkeys, first_rows)
                 } else {
                     (0, 0, false)
                 }
@@ -1617,20 +1841,26 @@ fn run_scheduler_loop(
 
             let prompt_len = req.prompt_tokens.len();
             let prompt_i32: Vec<i32> = req.prompt_tokens.iter().map(|&t| t as i32).collect();
-            let has_sibling_prefix = !is_multimodal
+            let has_queued_prefix = !is_multimodal
                 && prompt_len >= 32
                 && waiting.iter().any(|(w, _)| {
                     w.vision_images.is_empty()
                         && w.prompt_tokens.len() >= 32
                         && w.prompt_tokens[..32] == req.prompt_tokens[..32]
                 });
-            // Only serialize admission on the very first cold long prompt (>=256 tokens) so a shared
-            // long system prefix populates the Radix tree once; never serialize short concurrent prompts
-            // (<=255 tokens) that belong in Ragged Batched Short Prefill!
+            let has_sibling_prefix = has_queued_prefix
+                || (matched_toks == 0 && hy4_prefill.has_checkpoint_peer(&req, &running));
+            // Let the first long prompt populate the tree before a sibling
+            // reuses its state. Independent cold segments can run together.
             let will_cold_prefill = running.is_empty()
                 && matched_toks == 0
                 && !is_multimodal
-                && prompt_len >= 256;
+                && prompt_len >= 256
+                && (first_rows == 0
+                    || waiting.iter().any(|(w, _)| {
+                        hy4_prefill.checkpoint_rows(w, page_size) == first_rows
+                            && w.prompt_tokens.starts_with(&req.prompt_tokens[..first_rows as usize])
+                    }));
             let unmatched_tail = prompt_len.saturating_sub(matched_toks);
             let can_radix_key = !is_multimodal || req.radix_keys.is_some();
             // Always extend Radix checkpoint on multi-turn growth (>=128 new tokens) and multimodal prompts,
@@ -1650,6 +1880,7 @@ fn run_scheduler_loop(
                 kv_pages,
                 shared_page_count: shared_cnt,
                 radix_node,
+                first_rows,
                 cached_prefix_len: matched_toks,
                 prefill_pos: matched_toks,
                 seq_len: matched_toks,
@@ -1699,49 +1930,33 @@ fn run_scheduler_loop(
                 .map(|(idx, _)| idx)
                 .collect();
 
-            // Plan: Vec<(running_idx, step_w)> + is_final_step + save_radix_ckpt
-            let mut batch_plan: Option<(Vec<(usize, usize)>, bool, bool)> = None;
+            let mut batch_plan: Option<(Vec<(usize, usize)>, PrefillStep)> = None;
             if short_pf_indices.len() >= 2 {
-                // Case 0: Single-Pass Ragged Batched Short Prefill (variable L_b<=512, sum<=2048, prompt_len<=2048!)
-                // Runs ALL concurrent short prompts (that don't need a mid-prompt radix ckpt) in ONE GPU pass!
-                let mut ragged_items: Vec<(usize, usize)> = Vec::new();
-                let mut ragged_sum = 0usize;
-                for &i in &short_pf_indices {
-                    let ar = &running[i];
-                    let plen = ar.req.prompt_tokens.len();
-                    let rem = plen - ar.prefill_pos;
-                    let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
-                    let needs_ckpt = !ar.radix_ckpt_saved && aligned_ckpt >= 32 && ar.prefill_pos < aligned_ckpt;
-                    if !needs_ckpt && plen <= 2048 && rem >= 1 && rem <= 512 && ragged_sum + rem <= 2048 {
-                        ragged_items.push((i, rem));
-                        ragged_sum += rem;
-                    }
-                }
-                if ragged_items.len() >= 2 {
-                    batch_plan = Some((ragged_items, true, false));
-                }
-
-                // Case 0b: Ragged Batched Prefix-to-Checkpoint Prefill!
-                // Packs concurrent short prompts needing Radix checkpoint up to their `aligned_ckpt`
-                // in ONE GPU pass (is_final=false), snapshots Radix checkpoints, then Case 0 finishes all tails in 1 pass!
-                if batch_plan.is_none() {
-                    let mut ckpt_items: Vec<(usize, usize)> = Vec::new();
-                    let mut ckpt_sum = 0usize;
+                // Finish tails first, then prefill page-aligned checkpoints.
+                // Never mix requests that sample with requests that only save state.
+                for step in [PrefillStep::Final, PrefillStep::Checkpoint] {
+                    let mut items = Vec::new();
+                    let mut rows = 0;
                     for &i in &short_pf_indices {
                         let ar = &running[i];
-                        let plen = ar.req.prompt_tokens.len();
-                        let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
-                        let needs_ckpt = !ar.radix_ckpt_saved && aligned_ckpt >= 32 && ar.prefill_pos < aligned_ckpt;
-                        if needs_ckpt && plen <= 2048 {
-                            let step_w = aligned_ckpt - ar.prefill_pos;
-                            if step_w >= 1 && step_w <= 512 && ckpt_sum + step_w <= 2048 {
-                                ckpt_items.push((i, step_w));
-                                ckpt_sum += step_w;
-                            }
+                        let len = ar.req.prompt_tokens.len();
+                        if len > 2048 {
+                            continue;
+                        }
+                        let end = aligned_checkpoint(len, page_size);
+                        let pending = !ar.radix_ckpt_saved && end >= 32 && ar.prefill_pos < end;
+                        if pending != (step == PrefillStep::Checkpoint) {
+                            continue;
+                        }
+                        let width = (if pending { end } else { len }) - ar.prefill_pos;
+                        if (1..=512).contains(&width) && rows + width <= 2048 {
+                            items.push((i, width));
+                            rows += width;
                         }
                     }
-                    if ckpt_items.len() >= 2 {
-                        batch_plan = Some((ckpt_items, false, true));
+                    if items.len() >= 2 {
+                        batch_plan = Some((items, step));
+                        break;
                     }
                 }
 
@@ -1770,7 +1985,7 @@ fn run_scheduler_loop(
                             .map(|i| (i, r0))
                             .collect();
                         if same_fin.len() >= 2 {
-                            batch_plan = Some((same_fin, true, false));
+                            batch_plan = Some((same_fin, PrefillStep::Final));
                         }
                     }
                 }
@@ -1786,7 +2001,7 @@ fn run_scheduler_loop(
                             .map(|i| (i, w_step))
                             .collect();
                         if gt_w.len() >= 2 {
-                            batch_plan = Some((gt_w, false, false));
+                            batch_plan = Some((gt_w, PrefillStep::Chunk));
                             break;
                         }
                     }
@@ -1801,12 +2016,13 @@ fn run_scheduler_loop(
                         .map(|i| (i, 1))
                         .collect();
                     if eq1.len() >= 2 {
-                        batch_plan = Some((eq1, true, false));
+                        batch_plan = Some((eq1, PrefillStep::Final));
                     }
                 }
             }
 
-            if let Some((batch_items, is_final_step, save_radix_ckpt)) = batch_plan {
+            if let Some((batch_items, step)) = batch_plan {
+                let is_final_step = step == PrefillStep::Final;
                 let prefill_reqs: Vec<MagnonPrefillReq> = batch_items
                     .iter()
                     .map(|&(idx, step_w)| {
@@ -1834,51 +2050,12 @@ fn run_scheduler_loop(
                             let ar = &mut running[idx];
                             ar.prefill_pos += step_w;
                             ar.seq_len = ar.prefill_pos;
-                            if save_radix_ckpt && !ar.radix_ckpt_saved {
+                            if step == PrefillStep::Checkpoint && !ar.radix_ckpt_saved {
                                 let plen = ar.req.prompt_tokens.len();
-                                let aligned_ckpt = ((plen.saturating_sub(1)) / page_size) * page_size;
+                                let aligned_ckpt = aligned_checkpoint(plen, page_size);
                                 if ar.prefill_pos == aligned_ckpt && aligned_ckpt >= 32 {
                                     ar.radix_ckpt_saved = true;
-                                    if let Some(ckpt_ms) = pools.alloc_mamba_slot(engine, &metrics) {
-                                        if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
-                                            let ckpt_pages = aligned_ckpt / page_size;
-                                            let old_node = ar.radix_node;
-                                            let rkeys = ar
-                                                .req
-                                                .radix_keys
-                                                .as_deref()
-                                                .unwrap_or(&ar.req.prompt_tokens);
-                                            let (new_node, dup_pages, ret_ms, freed_l2_p, freed_l2_m) =
-                                                pools.radix.insert_and_lock(
-                                                    &rkeys[..aligned_ckpt],
-                                                    &ar.kv_pages[..ckpt_pages],
-                                                    ckpt_ms,
-                                                    ar.shared_page_count,
-                                                );
-                                            if old_node != 0 {
-                                                pools.radix.dec_ref(old_node);
-                                            }
-                                            if !dup_pages.is_empty() {
-                                                let (canon_pages, _) =
-                                                    pools.radix.collect_l1_prefix(new_node);
-                                                if canon_pages.len() == ckpt_pages {
-                                                    ar.kv_pages[..ckpt_pages]
-                                                        .copy_from_slice(&canon_pages);
-                                                }
-                                            }
-                                            pools.free_pages.extend(dup_pages);
-                                            if let Some(unused_ms) = ret_ms {
-                                                pools.free_mamba_slots.push(unused_ms);
-                                            }
-                                            pools.free_l2_pages.extend(freed_l2_p);
-                                            pools.free_l2_mamba.extend(freed_l2_m);
-                                            pools.sync_l2_metrics(&metrics);
-                                            ar.radix_node = new_node;
-                                            ar.shared_page_count = ckpt_pages;
-                                        } else {
-                                            pools.free_mamba_slots.push(ckpt_ms);
-                                        }
-                                    }
+                                    pools.save_checkpoint(ar, engine, &metrics);
                                 }
                             }
                             if is_final_step {
@@ -1927,18 +2104,21 @@ fn run_scheduler_loop(
                     finished_reason = Some(FinishReason::Aborted);
                 } else {
                     let prompt_len = ar.req.prompt_tokens.len();
-                    let aligned_ckpt = ((prompt_len - 1) / page_size) * page_size;
+                    let aligned_ckpt = aligned_checkpoint(prompt_len, page_size);
                     let can_ckpt = !ar.radix_ckpt_saved
                         && (ar.req.vision_images.is_empty() || ar.req.radix_keys.is_some())
                         && aligned_ckpt >= 32
                         && ar.prefill_pos < aligned_ckpt;
 
-                    // Stop chunk right at `aligned_ckpt` so we can snapshot a 100% clean Radix prefix checkpoint!
-                    let target_end = if can_ckpt {
-                        (ar.prefill_pos + chunk_size).min(aligned_ckpt)
-                    } else {
-                        (ar.prefill_pos + chunk_size).min(prompt_len)
-                    };
+                    let mut checkpoint = aligned_ckpt;
+                    if can_ckpt && plain_text(&ar.req)
+                        && let Some(pos) = prefix.boundary(prompt_len, ar.cached_prefix_len, page_size)
+                        && pos > ar.prefill_pos
+                    {
+                        checkpoint = pos;
+                    }
+                    let target_end = (ar.prefill_pos + chunk_size)
+                        .min(if can_ckpt { checkpoint } else { prompt_len });
                     let cur = target_end - ar.prefill_pos;
                     let is_final = target_end == prompt_len;
 
@@ -2001,49 +2181,11 @@ fn run_scheduler_loop(
                             ar.prefill_pos = target_end;
                             ar.seq_len = target_end;
 
-                            // Save Radix Prefix Checkpoint right at `aligned_ckpt`!
-                            if can_ckpt && target_end == aligned_ckpt {
-                                ar.radix_ckpt_saved = true;
-                                if let Some(ckpt_ms) = pools.alloc_mamba_slot(engine, &metrics) {
-                                    if engine.clone_mamba_state(ar.mamba_slot, ckpt_ms).is_ok() {
-                                        let ckpt_pages = aligned_ckpt / page_size;
-                                        let old_node = ar.radix_node;
-                                        let rkeys = ar
-                                            .req
-                                            .radix_keys
-                                            .as_deref()
-                                            .unwrap_or(&ar.req.prompt_tokens);
-                                        let (new_node, dup_pages, ret_ms, freed_l2_p, freed_l2_m) =
-                                            pools.radix.insert_and_lock(
-                                                &rkeys[..aligned_ckpt],
-                                                &ar.kv_pages[..ckpt_pages],
-                                                ckpt_ms,
-                                                ar.shared_page_count,
-                                            );
-                                        if old_node != 0 {
-                                            pools.radix.dec_ref(old_node);
-                                        }
-                                        if !dup_pages.is_empty() {
-                                            let (canon_pages, _) =
-                                                pools.radix.collect_l1_prefix(new_node);
-                                            if canon_pages.len() == ckpt_pages {
-                                                ar.kv_pages[..ckpt_pages]
-                                                    .copy_from_slice(&canon_pages);
-                                            }
-                                        }
-                                        pools.free_pages.extend(dup_pages);
-                                        if let Some(unused_ms) = ret_ms {
-                                            pools.free_mamba_slots.push(unused_ms);
-                                        }
-                                        pools.free_l2_pages.extend(freed_l2_p);
-                                        pools.free_l2_mamba.extend(freed_l2_m);
-                                        pools.sync_l2_metrics(&metrics);
-                                        ar.radix_node = new_node;
-                                        ar.shared_page_count = ckpt_pages;
-                                    } else {
-                                        pools.free_mamba_slots.push(ckpt_ms);
-                                    }
-                                }
+                            if can_ckpt && target_end == checkpoint {
+                                // The intermediate state must not suppress the
+                                // final checkpoint used for exact replays.
+                                ar.radix_ckpt_saved = checkpoint == aligned_ckpt;
+                                pools.save_checkpoint(ar, engine, &metrics);
                             }
 
                             if is_final {
@@ -2123,6 +2265,9 @@ fn run_scheduler_loop(
             continue;
         }
 
+        if hy4_prefill != Hy4Prefill::Off {
+            order_hy4_first_decode(&mut running, hy4_prefill);
+        }
         let decode_reqs: Vec<MagnonDecodeReq> = running
             .iter()
             .map(|ar| MagnonDecodeReq {
@@ -2259,6 +2404,217 @@ fn run_scheduler_loop(
 
 #[cfg(test)]
 mod tests {
+    fn hy4_checkpoint(len: usize, cached: usize, chunk: usize, page: usize) -> Option<usize> {
+        PrefixCheckpoints::new(magnon_ffi::MagnonModelArch::Hy4Flash as i32, chunk, 3, None, true)
+            .boundary(len, cached, page)
+    }
+
+    #[test]
+    fn document_state_respects_native_boundaries_and_slot_budget() {
+        use magnon_ffi::MagnonModelArch as Arch;
+        for (model, page) in [(Arch::MuseGlimmer30B, 16), (Arch::Qwen435BNvfp4, 4)] {
+            let arch = model as i32;
+            let default = PrefixCheckpoints::new(arch, 8192, 3, None, true);
+            assert_eq!(default.step.is_some(), model == Arch::MuseGlimmer30B);
+            let policy = PrefixCheckpoints::new(arch, 8192, 3, Some("1"), false);
+            assert_eq!(policy.boundary(4681, 0, page), None);
+            assert_eq!(policy.boundary(8319, 0, page), None);
+            assert_eq!(policy.boundary(8320, 0, page), Some(8192));
+            assert_eq!(policy.boundary(9217, 8192, page), None);
+            assert_eq!(policy.boundary(17920, 32, page), Some(16416));
+            assert_eq!(aligned_checkpoint(9217, page), 9216);
+            assert_eq!(PrefixCheckpoints::new(arch, 8192, 2, Some("1"), true).step, None);
+            assert_eq!(PrefixCheckpoints::new(arch, 8192, 3, Some("0"), true).step, None);
+            assert_eq!(PrefixCheckpoints::new(arch, 513, 3, Some("1"), true).boundary(700, 0, page), None);
+        }
+        assert_eq!(PrefixCheckpoints::new(-1, 8192, 3, Some("1"), true).step, None);
+        assert_eq!(PrefixCheckpoints::new(Arch::Hy4Flash as i32, 8192, 3, Some("1"), false).step, None);
+    }
+
+    #[test]
+    fn hy4_document_checkpoint_precedes_the_question() {
+        // Prompt pairs from the long-context retrieval and summary suite.
+        for (len, common, expected) in [
+            (4681, 4649, 4096), (69794, 69762, 69632),
+            (139561, 139529, 139264), (279066, 279034, 278528),
+            (340574, 340542, 339968), (341034, 341002, 339968),
+        ] {
+            let pos = hy4_checkpoint(len, 0, 8192, 16).unwrap();
+            assert_eq!(pos, expected);
+            assert!(pos <= common);
+            assert_eq!(hy4_checkpoint(len + 7, pos, 8192, 16), None);
+        }
+        assert_eq!(hy4_checkpoint(128, 0, 8192, 16), None);
+        assert_eq!(hy4_checkpoint(8500, 0, 2048, 16), Some(8192));
+        assert_eq!(hy4_checkpoint(4700, 4480, 8192, 16), None);
+    }
+
+    #[test]
+    fn hy4_short_kv_pages_stay_with_their_projection_shape() {
+        let mut tree = RadixPrefixTree::with_page_size(16);
+        let mut tokens = vec![220; 145];
+        let (a, ..) = tree.insert_with_rows(&tokens[..128], &[1, 2, 3, 4, 5, 6, 7, 8], 1, 0, 128);
+        tree.dec_ref(a);
+        // A shared first token page, with a different projection height.
+        tokens[17] = 19;
+        let pages = [9, 10, 11, 12, 13, 14, 15, 16, 17];
+        let (b, dup, ..) = tree.insert_with_rows(&tokens[..144], &pages, 2, 0, 144);
+        assert!(dup.is_empty());
+        assert_eq!(tree.collect_l1_prefix(b), (pages.to_vec(), Some(2)));
+        tree.dec_ref(b);
+        let (matched, id, _) = tree.match_with_rows(&tokens, 144);
+        assert_eq!((matched, id), (144, b));
+        tree.dec_ref(id);
+        tokens[17] = 220;
+        let (matched, id, _) = tree.match_with_rows(&tokens[..129], 128);
+        assert_eq!((matched, id), (128, a));
+        tree.dec_ref(id);
+        let (freed, states, ..) = tree.flush_unreferenced();
+        assert_eq!((freed.len(), states.len()), (17, 2));
+    }
+
+    #[test]
+    fn hy4_radix_branches_keep_both_snapshots_and_release_all_pages() {
+        let mut tree = RadixPrefixTree::with_page_size(16);
+        let mut tokens: Vec<_> = (0..4681).collect();
+        let pages: Vec<_> = (0..292).collect();
+        let mid = hy4_checkpoint(tokens.len(), 0, 8192, 16).unwrap();
+        let (doc, ..) = tree.insert_and_lock(&tokens[..mid], &pages[..mid / 16], 0, 0);
+        let (exact, dup, ..) = tree.insert_and_lock(&tokens[..4672], &pages, 1, mid / 16);
+        assert!(dup.is_empty());
+        tree.dec_ref(doc);
+        tree.dec_ref(exact);
+        let (hit, node, _) = tree.match_prefix_and_lock(&tokens);
+        assert_eq!((hit, node), (4672, exact));
+        tree.dec_ref(node);
+        tokens[4649] += 1;
+        let (hit, node, _) = tree.match_prefix_and_lock(&tokens);
+        assert_eq!((hit, node), (mid, doc));
+        let mut other = pages.clone();
+        for p in &mut other[mid / 16..] {
+            *p += 1000;
+        }
+        let (branch, dup, ..) = tree.insert_and_lock(&tokens[..4672], &other, 2, mid / 16);
+        assert_eq!(dup, other[mid / 16..4649 / 16]);
+        tree.dec_ref(node);
+        tree.dec_ref(branch);
+        tokens[10] += 1;
+        assert_eq!(tree.match_prefix_and_lock(&tokens).0, 0);
+        let (freed, slots, _, _) = tree.flush_unreferenced();
+        assert_eq!(freed.len(), 294);
+        assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    fn hy4_first_decode_handles_short_tails_without_reordering_active_requests() {
+        use super::*;
+        let request = |slot: i32| ActiveRequest {
+            req: GenerationRequest {
+                req_id: slot.to_string(),
+                prompt_tokens: vec![slot as u32; 128],
+                radix_keys: None,
+                positions_3d: None,
+                vision_images: vec![],
+                max_tokens: 64,
+                sampling: MagnonSamplingParams::default(),
+                stop_token_ids: vec![],
+            },
+            tx: mpsc::unbounded_channel().0,
+            req_slot: slot,
+            mamba_slot: 10 + slot,
+            kv_pages: vec![slot],
+            shared_page_count: 0,
+            radix_node: 0,
+            first_rows: 0,
+            cached_prefix_len: 0,
+            prefill_pos: 128,
+            seq_len: 128,
+            last_token_id: slot,
+            completion_tokens: 1,
+            phase: ReqPhase::Decode,
+            prompt_i32: vec![],
+            vision_embeds_bf16: None,
+            num_vision_tokens: 0,
+            vis_consumed: 0,
+            radix_ckpt_saved: true,
+        };
+        let mut peer = [request(0)];
+        let mut sibling = request(1);
+        sibling.req.prompt_tokens[..32].fill(0);
+        assert!(!Hy4Prefill::Fixed128.has_checkpoint_peer(&sibling.req, &peer));
+        peer[0].phase = ReqPhase::Prefill;
+        peer[0].prefill_pos = 0;
+        peer[0].radix_ckpt_saved = false;
+        assert!(Hy4Prefill::Fixed128.has_checkpoint_peer(&sibling.req, &peer));
+        sibling.req.prompt_tokens[31] = 2;
+        assert!(!Hy4Prefill::Fixed128.has_checkpoint_peer(&sibling.req, &peer));
+
+        sibling.req.prompt_tokens.truncate(24);
+        assert!(!Hy4Prefill::Ragged.has_checkpoint_peer(&sibling.req, &peer));
+        sibling.req.prompt_tokens.resize(77, 0);
+        assert!(Hy4Prefill::Ragged.has_checkpoint_peer(&sibling.req, &peer));
+        assert!(!Hy4Prefill::Fixed128.has_checkpoint_peer(&sibling.req, &peer));
+        let mut mixed = [request(2), request(0), request(1)];
+        for (ar, len) in mixed.iter_mut().zip([35, 97, 161]) {
+            ar.req.prompt_tokens.resize(len, 0);
+        }
+        order_hy4_first_decode(&mut mixed, Hy4Prefill::Ragged);
+        assert_eq!(mixed.map(|ar| ar.req_slot), [0, 1, 2]);
+
+        let mut batch = [request(2), request(0), request(1)];
+        for ar in &mut batch {
+            ar.cached_prefix_len = 112;
+        }
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 0);
+        let mut batch = [request(2), request(0), request(1)];
+        batch[1].completion_tokens = 2;
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 2);
+        batch[1].completion_tokens = 1;
+        batch[1].req.positions_3d = Some(vec![0; 384]);
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 2);
+        batch[1].req.positions_3d = None;
+        batch[1].req.radix_keys = Some(vec![0; 128]);
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 2);
+        batch[1].req.radix_keys = None;
+        batch[1].req.prompt_tokens.resize(513, 0);
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 2);
+        for ar in &mut batch {
+            ar.req.prompt_tokens.truncate(127);
+        }
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 2);
+        batch[0].req.prompt_tokens.push(2);
+        batch[2].req.prompt_tokens.push(1);
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        for (i, ar) in batch.iter().enumerate() {
+            assert_eq!(ar.req.prompt_tokens[0], i as u32);
+            assert_eq!(ar.req_slot, i as i32);
+            assert_eq!(ar.mamba_slot, 10 + i as i32);
+            assert_eq!(ar.kv_pages, [i as i32]);
+        }
+        batch[0].req.prompt_tokens = batch[1].req.prompt_tokens.clone();
+        batch[0].req.sampling.seed = 42;
+        order_hy4_first_decode(&mut batch, Hy4Prefill::Fixed128);
+        assert_eq!(batch[0].req_slot, 1);
+        assert_eq!(batch[1].req_slot, 0);
+    }
+
+    #[test]
+    fn hy4_waits_only_for_incomplete_groups() {
+        for n in 1..=16 {
+            assert_eq!(super::quiet_window_us(false, n), 350);
+            assert_eq!(
+                super::quiet_window_us(true, n),
+                if n % 4 == 0 { 350 } else { 1500 }
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

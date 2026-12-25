@@ -2,6 +2,7 @@
 // Implements magnon::runtime::IModelRuntime (zero behavioral change vs original engine_c_api.cpp).
 
 #include "magnon/runtime/model_runtime.hpp"
+#include "magnon/runtime/prefill_segments.hpp"
 #include "magnon/pack_format.hpp"
 #include "magnon/models/qwen4_model.hpp"
 #include "magnon/models/dflash2_model.hpp"
@@ -475,8 +476,11 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
         const bool ssm_fp32 = (rt.cfg.ssm_dtype == MAGNON_SSM_FP32);
 
         // Fast Single-Pass Ragged Batched Short Prefill (B=2..32, variable L_b<=512, sum(L_b)<=2048, max_end<=2048!)
-        // Runs ALL B variable-length short prompts in ONE GPU forward pass (~25ms vs ~180ms binary-chunked!).
+        // Checkpoint batches update recurrent, suffix and draft state only.
+        const bool final = reqs[0].is_final_chunk != 0;
+        const char* checkpoint = std::getenv("MAGNON_QWEN4_RAGGED_CHECKPOINT");
         bool can_ragged_short = (num_reqs >= 2 && num_reqs <= rt.user_max_slots &&
+                                 (final || (checkpoint && checkpoint[0] == '1')) &&
                                  std::getenv("MAGNON_NO_RAGGED_PREFILL") == nullptr);
         int ragged_total_m = 0;
         int ragged_max_end = 0;
@@ -484,7 +488,9 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
             for (int r = 0; r < num_reqs; ++r) {
                 const auto& req = reqs[r];
                 if (req.num_new_tokens < 1 || req.num_new_tokens > 512 ||
-                    req.is_final_chunk == 0 ||
+                    req.is_final_chunk != reqs[0].is_final_chunk ||
+                    (!final && (req.num_new_tokens < 32 ||
+                                !independent_cold_segment(reqs, r, sm89::KV_PAGE_SIZE))) ||
                     req.positions_3d != nullptr || req.vision_embeds_bf16 != nullptr ||
                     req.num_vision_tokens > 0 ||
                     req.cached_prefix_len + req.num_new_tokens > qwen4::Qwen4Config::IDX_BUDGET ||
@@ -498,6 +504,11 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
             if (ragged_total_m > 2048 || ragged_total_m > rt.max_chunk_tokens) {
                 can_ragged_short = false;
             }
+        }
+
+        if (std::getenv("MAGNON_TRACE_PREFILL")) {
+            std::fprintf(stderr, "[prefill] qwen4 ragged=%d final=%d B=%d rows=%d\n",
+                         can_ragged_short, final, num_reqs, ragged_total_m);
         }
 
         if (can_ragged_short) {
@@ -557,7 +568,8 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
                 if (req.kv_page_indices != nullptr) {
                     any_paged = true;
                     int num_pages = (end_pos + 3) >> 2;
-                    rt.sync_page_table_for_req(rslot, req.kv_page_indices, num_pages, /*force_full=*/(req.cached_prefix_len == 0), s);
+                    // A cached prefix may have a different mapping at the same length.
+                    rt.sync_page_table_for_req(rslot, req.kv_page_indices, num_pages, /*force_full=*/true, s);
                 } else {
                     rt.sync_page_table_for_req(rslot, nullptr, 0, true, s);
                 }
@@ -571,7 +583,7 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
             MAGNON_CUDA_CHECK(cudaMemcpyAsync(rt.d_batch_mamba_slots, h_mamba_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
             MAGNON_CUDA_CHECK(cudaMemcpyAsync(rt.d_batch_past_lens,   h_past_lens,   B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
             MAGNON_CUDA_CHECK(cudaMemcpyAsync(rt.d_batch_rope_lens,   h_rope_lens,   B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(rt.d_batch_samp_cfg,    h_scfg,        B * sizeof(sm89::GpuSamplingConfig), cudaMemcpyHostToDevice, s));
+            if (final) MAGNON_CUDA_CHECK(cudaMemcpyAsync(rt.d_batch_samp_cfg,    h_scfg,        B * sizeof(sm89::GpuSamplingConfig), cudaMemcpyHostToDevice, s));
 
             if (use_suf) {
                 sm89::suffix_append_prefill_ragged_sm89(
@@ -600,7 +612,7 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
 
             rt.forward_ragged_batched_prefill(
                 rt.d_token_ids, B, ragged_total_m, ragged_max_end, any_paged,
-                /*capture_dflash_aux=*/use_df2,
+                /*capture_dflash_aux=*/use_df2, final,
                 *ctx.backend, ctx.streams, s, pf_w4_k
             );
 
@@ -611,6 +623,15 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
                     rt.d_ragged_tok_req, rt.d_ragged_tok_pos,
                     ctx.streams, s
                 );
+            }
+
+            if (!final) {
+                for (int b = 0; b < B; ++b) {
+                    out_results[b] = {};
+                    out_results[b].req_slot = h_req_slots[b];
+                }
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                return MAGNON_OK;
             }
 
             if (all_fast_greedy) {
@@ -737,7 +758,7 @@ MagnonStatus Qwen4RuntimeAdapter::prefill(
                 if (req.kv_page_indices != nullptr) {
                     any_paged = true;
                     int num_pages = (end_pos + 3) >> 2;
-                    rt.sync_page_table_for_req(rslot, req.kv_page_indices, num_pages, /*force_full=*/(req.cached_prefix_len == 0), s);
+                    rt.sync_page_table_for_req(rslot, req.kv_page_indices, num_pages, /*force_full=*/true, s);
                 } else {
                     rt.sync_page_table_for_req(rslot, nullptr, 0, true, s);
                 }

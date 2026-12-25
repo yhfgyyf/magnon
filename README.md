@@ -7,7 +7,9 @@
 
 **English** | **[中文](README_zh.md)**
 
-**Magnon** is a native **C++20 / CUDA / PTX + Rust** LLM & VLM inference engine built from scratch with **zero Python, PyTorch, `transformers`, or Triton runtime dependencies**. It compiles into a single native binary (`magnon`) and CUDA shared library (`libmagnon_engine.so`), streams HuggingFace `.safetensors` weights directly to GPU with zero extra disk cache, and exposes OpenAI, Anthropic, and SGLang compatible HTTP/SSE APIs with full support for text generation, multimodal vision, tool calling, reasoning/thinking output, speculative decoding (`DFlash2`), and two-tier GPU + Host RAM prefix caching.
+**Magnon** is a native **C++20 / CUDA / PTX + Rust** LLM & VLM inference engine for **Hy4.1-flash, Muse-Glimmer and Qwen4** on NVIDIA Blackwell and Ada GPUs. A single executable (`magnon`) and CUDA shared library (`libmagnon_engine.so`) run with **zero Python, PyTorch, `transformers` or Triton runtime dependencies**.
+
+Magnon streams Hugging Face and ModelScope `.safetensors` weights directly from disk. It serves text, images, tool calls and reasoning over OpenAI-, Anthropic- and SGLang-compatible HTTP/SSE APIs. The Rust scheduler combines continuous batching, **DFly2.1 / DFlash2 speculative decoding** and a **two-tier GPU + host RAM prefix cache**.
 
 ---
 
@@ -19,8 +21,11 @@
 | **Muse-Glimmer-1.5-30B-NVFP4-assistant** | Official DFlash2 Draft (`W=16`) | Companion draft for Muse-Glimmer-1.5 | ~1.87 GB | [ModelScope](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | [HuggingFace](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **Qwen4-35B-A3B-NVFP4** | Text + Vision + Tool Calling + Thinking | NVIDIA RTX 4090 48GB (`sm_89`)* | ~45.7 GB (`25.2 GB` GPU + `20.5 GB` RAM) | [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [HuggingFace](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) |
 | **Qwen4-35B-A3B-Dflash2-FP8** | DFlash2-FP8 Draft (`W=8`) | Companion draft for Qwen4-35B-A3B | ~534 MB | [ModelScope](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [HuggingFace](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) |
+| **Hy4.1-flash-NVFP4** | 220B MoE + SigLIP2 Vision + built-in DFly2.1 (`W=8`) | NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB) + host RAM | ~227 GB (NVFP4) / ~221 GB (NVFP4 + MXFP8) | [ModelScope](https://modelscope.cn/models/RadixArk/Hy4.1-flash-NVFP4) | [HuggingFace](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) |
 
 > *\* For RTX 4090 48GB (`sm_89`), unlocking full FP32-accumulation Tensor Core throughput via [gpu-unlock-ada](https://github.com/JustAResearcher/gpu-unlock-ada) is recommended for best speed.*
+
+> **Hy4.1-flash** keeps Engram tables and token embeddings in host memory. The MXFP8 build used `93.76 GB` of GPU memory and `127.46 GB` of host RAM for weights. Allow additional memory for KV cache, workspaces and the OS.
 
 ### Download Weights
 
@@ -36,20 +41,28 @@ modelscope download --model meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --l
 # Qwen4-35B-A3B-NVFP4 + DFlash2-FP8 Draft
 modelscope download --model RadixArk/Qwen4-35B-A3B-NVFP4 --local_dir ./models/Qwen4-35B-A3B-NVFP4
 modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+
+# Hy4.1-flash-NVFP4 with built-in DFly2.1
+modelscope download --model RadixArk/Hy4.1-flash-NVFP4 --local_dir ./models/Hy4.1-flash-NVFP4
 ```
 
-#### Option B: HuggingFace
+#### Option B: Hugging Face
+
+Use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) to download each model into its own directory.
 
 ```bash
 pip install -U huggingface_hub
 
 # Muse-Glimmer-1.5-30B-NVFP4 + Official DFlash2 Draft
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 
 # Qwen4-35B-A3B-NVFP4 + DFlash2-FP8 Draft
-huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./models/Qwen4-35B-A3B-NVFP4
-huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./models/Qwen4-35B-A3B-NVFP4
+hf download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+
+# Hy4.1-flash-NVFP4 with built-in DFly2.1
+hf download RadixArk/Hy4.1-flash-NVFP4 --local-dir ./models/Hy4.1-flash-NVFP4
 ```
 
 ---
@@ -75,6 +88,8 @@ huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/
 - **Logit Accuracy**: `98.87%` Top-1 (`262/265`) vs W4A16+BF16 (`100%` in `--kv-dtype bf16` mode), `98.86%` Top-1 (`261/264`) vs QAT reference, **`100%` Top-5** across all cases.
 - **Long-Context Recall**: **`6/6 (100%)`** Needle-in-a-Haystack exact recall from `4.6K` up to **`427.5K` tokens**.
 - **Full Multimodality & Tooling**: `100%` bit-exact Rust tokenizer, Vision OCR/understanding, OpenAI/ATEM tool calling, and bit-exact L2 Host RAM prefix restore verified.
+
+**Follow-up questions on a shared document.** On a `9,217`-token input with a revised ending, Magnon reused `8,192` tokens. Median end-to-end latency for a one-token response fell from `582.64 ms` to **`87.42 ms` (6.67×)** with the extra checkpoint enabled. Each configuration ran in four fresh processes with three steady-state trials per process.
 
 ---
 
@@ -105,6 +120,33 @@ huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/
 | **Cold Long Prefill `95K` / `110K`** | `27,703.4 / 27,405.1` | **`28,407.6 / 28,204.1`** | **`+2.5% / +2.9%`** 🏆 |
 
 **Accuracy vs Original BF16:** **`98.55%` Top-1** (`BF16 KV`) / **`98.19%` Top-1** (default `FP4 KV`), **`100.00%` Top-5**, and `100%` bit-exact Rust tokenizer.
+
+**Default serving retest.** In a separate run on the same GPU model, median high-acceptance throughput reached **`14,793.2 tok/s`** at `B=32`. Cold prefill reached **`28,126 / 27,884 tok/s`** at `95K / 110K` tokens. These medians cover two independent server processes.
+
+---
+
+### 3. Hy4.1-flash-NVFP4-MXFP8 on RTX PRO 6000 (96 GB)
+
+> Single **NVIDIA RTX PRO 6000 Blackwell** with `W4A4` routed experts, BF16 MLA KV, built-in **DFly2.1 (`W=8`)**, GPU suffix matching and CUDA Graphs. The figures below are medians from HTTP requests.
+
+#### Follow-up Questions on a Shared Document
+
+| Input | Reused prefix | TTFT with the final checkpoint only | TTFT with an extra checkpoint | Speedup |
+|---|---:|---:|---:|---:|
+| **`4.7K` tokens** | `4,096` | `378.79 ms` | **`110.17 ms`** | **`3.44×`** |
+| **`70K` tokens** | `69,632` | `5,001.64 ms` | **`105.13 ms`** | **`47.58×`** |
+
+Each trial loads a document and then changes the question at the end. TTFT measures time to the first non-empty streamed content for that follow-up. Both configurations use ordered reductions with segmented batching off. The initial request processes the full document.
+
+#### Segmented Prefill & Speculative Decoding
+
+| Workload | Concurrency | Magnon |
+|---|---|---:|
+| **High-acceptance decoding** (512 output tokens) | `B=1 / 10 / 24 / 32` | **`456.1 / 2,872.4 / 4,739.6 / 5,973.4 tok/s`** |
+| **Short requests** (36–41 input tokens, 16 output tokens) | `B=4 / 8` | **`73.0 / 134.3 ms`** median TTFT |
+| **Concurrent text generation** (44–51 input tokens, up to 200 output tokens) | `B=32` | **`893.1 tok/s`** |
+
+Compared with batching only 128-token segments, variable-length batching reduced short-request TTFT by **`37.3% / 41.5%`** at `B=4 / 8` and increased concurrent generation throughput by **`6.6%`** at `B=32`.
 
 ---
 
@@ -144,7 +186,7 @@ MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 
 ### 1. Start the Inference Server
 
-Magnon streams HuggingFace `.safetensors` directories directly—no conversion or pre-packing step is required. If the draft model directory sits next to `--model-dir` with its standard name, `--draft-dir` is also detected automatically.
+Choose one of the following servers. Magnon detects a standard DFlash2 draft directory beside the main model. Hy4.1-flash includes DFly2.1 in the same checkpoint.
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -163,7 +205,35 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
   --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --host 0.0.0.0 --port 30000
+
+# Hy4.1-flash-NVFP4 + built-in DFly2.1 (Blackwell RTX PRO 6000)
+./target/release/magnon serve \
+  --model-dir ./models/Hy4.1-flash-NVFP4 \
+  --host 0.0.0.0 --port 30000
 ```
+
+#### Optional Hy4.1-flash MXFP8 Export
+
+Magnon can quantize the dense layers during loading or stream a pre-quantized copy on subsequent launches. To prepare a standalone MXFP8 directory, allow about **221 GB of additional disk space** and run the export once after building Magnon.
+
+```bash
+./target/release/magnon export-quant \
+  --model-dir ./models/Hy4.1-flash-NVFP4 \
+  --out-dir ./models/Hy4.1-flash-NVFP4-MXFP8
+```
+
+#### Segmented Hy4 Prefill on SM120
+
+For concurrent short text requests, enable ordered W2 reductions, position-based sparse attention tie-breaking, a fixed cuBLASLt plan and segmented prefill together. The scheduler groups **2–4 independent uncached segments** of at least 17 tokens each, up to **512 tokens total**. The model batches routed experts and keeps attention and projections separate for each request.
+
+```bash
+MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1 \
+MAGNON_HY4_PREFILL_4X128=1 ./target/release/magnon serve \
+  --model-dir ./models/Hy4.1-flash-NVFP4-MXFP8 \
+  --host 127.0.0.1 --port 30000
+```
+
+Set `MAGNON_HY4_TRACE_PREFILL=1` to log batch sizes and segment lengths. Set `MAGNON_HY4_PREFILL_RAGGED=0` to group only 128-token final segments. Omit `MAGNON_HY4_PREFILL_4X128` for standard scheduling.
 
 #### Common CLI Flags (`magnon serve`)
 
@@ -171,12 +241,13 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
 |---|---|---|
 | `--model-dir <PATH>` | *(required)* | Path to downloaded HuggingFace / ModelScope model directory |
 | `--draft-dir <PATH>` | auto-detect | Path to companion DFlash2 draft model directory |
-| `--served-model-name <NAME>` | `Qwen4-35B-A3B-NVFP4` | Model name exposed by `/v1/models` and accepted in API requests |
+| `--served-model-name <NAME>` | auto-detect | Name exposed by `/v1/models` and accepted in API requests |
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE bind address and port |
-| `--max-running-requests <N>` | `32` | Max concurrent active sequences (recommended `64` on 96 GB GPU, `32` on 48 GB GPU) |
-| `--kv-dtype <MODE>` | `auto` | KV cache format: `auto` (recommended), `nvfp4_swa_fp8`, `fp4`, or `bf16` |
+| `--max-running-requests <N>` | `32` | Max concurrent active sequences. The Muse example uses `64`. |
+| `--kv-dtype <MODE>` | `auto` | Auto selects `bf16` for Hy4, `nvfp4_swa_fp8` for Muse and `fp4` for Qwen4 |
 | `--hicache-host-gb <GiB>` | `-1` (auto) | Host RAM L2 prefix cache budget in GiB (`-1` = auto up to 16 GiB, `0` = disable) |
 | `--no-dflash2` | `false` | Disable speculative decoding |
+| `--no-suffix` | `false` | Disable suffix matching |
 | `--no-vision` | `false` | Disable vision encoder (text-only mode) |
 
 ### 2. Call the API
@@ -242,9 +313,10 @@ curl http://127.0.0.1:30000/v1/messages \
 - **Zero-Python Native Runtime**: Pure Rust control plane (HTTP/SSE server, scheduler, tokenizer, vision preprocessing, weight loader) paired with a C++20/CUDA/PTX compute engine and static memory pools—eliminating Python GIL overhead and cold JIT startup.
 - **Zero-Cache Direct `.safetensors` Streaming**: Parallel shard indexing and asynchronous pinned-memory streaming load weights directly onto GPU without offline conversion or extra disk files.
 - **Native Low-Bit Quantization**: End-to-end support for NVFP4, FP8, and MXFP8 weight/activation/KV-cache execution tailored to Blackwell (`sm_120`) and Ada (`sm_89`) Tensor Cores.
-- **DFlash2 Speculative Decoding**: Native block-speculative draft + lossless greedy/stochastic verification with automatic bypass under high concurrency.
+- **Speculative decoding with DFly2.1 and DFlash2** pairs the built-in Hy4 draft with an 8-token window. Muse and Qwen4 use companion DFlash2 models with 16- and 8-token windows, respectively.
 - **CUDA Graphs & Continuous Batching**: Pre-captured decode graphs and ragged prefill batching minimize CPU launch overhead across both single-stream and high-concurrency traffic.
 - **Two-Tier Radix Prefix Cache (L1 GPU + L2 Host RAM)**: Automatically shares and reuses common prompt prefixes across requests and offloads cold KV blocks to host RAM for multi-million-token effective context capacity.
+- **Shared document prefixes** let Hy4 and Muse resume from an intermediate checkpoint when the final question changes. For plain text with at least three state slots, the scheduler saves one additional state at a native prefill boundary (default intervals of `4,096` and `8,192` tokens, respectively). Exact replays can use the later page-aligned state. Set `MAGNON_PREFIX_REUSE=0` to disable the extra checkpoint or `MAGNON_HY4_PREFIX_REUSE=0` for Hy4 only.
 - **Modular Multi-Architecture Design**: Clean separation between hardware abstraction, model runtimes, tokenizers, and vision preprocessors makes extending to new models and GPUs straightforward.
 
 ### Repository Layout
@@ -252,7 +324,7 @@ curl http://127.0.0.1:30000/v1/messages \
 ```text
 magnon/
 ├── crates/
-│   ├── magnon-cli/        # CLI entrypoints: serve | bench-load | verify-tokenizer | audit-* | check-env
+│   ├── magnon-cli/        # CLI entrypoints: serve | export-quant | bench-load | verify-tokenizer | audit-* | check-env
 │   ├── magnon-server/     # OpenAI, Anthropic & SGLang HTTP/SSE server + /metrics
 │   ├── magnon-scheduler/  # Continuous batching + Two-tier L1/L2 Radix prefix cache
 │   ├── magnon-tokenizer/  # Pure-Rust BPE tokenizers, chat templates, thinking & tool parsers
@@ -262,7 +334,7 @@ magnon/
 ├── engine/
 │   ├── include/magnon/    # C ABI, HAL, Model IR, runtime & kernel headers
 │   ├── src/core/          # Static memory arenas, C ABI dispatch & L2 Host RAM cache
-│   ├── src/models/        # Model runtimes (muse_glimmer, qwen4_nvfp4)
+│   ├── src/models/        # Model runtimes (muse_glimmer, qwen4_nvfp4, hy4_flash)
 │   └── kernels/           # CUDA/PTX kernels for Blackwell (sm120) and Ada (sm89)
 └── tests/                 # C++ kernel unit tests, golden accuracy fixtures & HiCache tests
 ```
@@ -281,6 +353,14 @@ MUSE_MODEL_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4 cargo test --release --worksp
 # Optional: verify weight loading speed & tokenizer parity
 ./target/release/magnon bench-load --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
 ./target/release/magnon verify-tokenizer --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --golden tests/golden_muse_tokenizer.json
+```
+
+The optional Python 3 integration checks below flush the prefix cache. Run the command for your model against a dedicated local server. The Hy4 check uses the segmented prefill settings above.
+
+```bash
+python3 tests/test_prefix_reuse.py 30000             # Muse
+python3 tests/test_prefix_reuse.py 30000 --qwen4     # Qwen4
+python3 tests/test_hy4_prefill.py 30000              # Hy4.1-flash
 ```
 
 ## License

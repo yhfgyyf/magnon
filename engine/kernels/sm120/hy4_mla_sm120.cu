@@ -859,6 +859,57 @@ __device__ __forceinline__ void warp_agg_hist_add(uint32_t* s_hist, uint32_t bin
     }
 }
 
+// The atomic emitter can change both the order of the 511 selected groups
+// and the subset chosen at a tie. Resolve the cutoff exactly, then enumerate
+// greater keys and equal keys in logical position order, independent of pages.
+__device__ __forceinline__ void emit_ordered_groups(
+    const uint16_t* row, int upper, const int32_t* pt, int32_t* dst,
+    uint32_t bin, uint32_t need, uint32_t* hist
+) {
+    const int tid = threadIdx.x;
+    for (int g = tid; g < upper; g += 256) {
+        const uint32_t key = row[g];
+        if ((key >> 4) == bin) atomicAdd(hist + (key & 15), 1u);
+    }
+    __syncthreads();
+    int lo = 15;
+    while (lo > 0 && hist[lo] < need) need -= hist[lo--];
+    const uint32_t cutoff = (bin << 4) | lo;
+    const int first_tie = 511 - need;
+
+    __shared__ int counts[8][2];
+    const int warp = tid / 32;
+    const uint32_t earlier = (1u << (tid & 31)) - 1;
+    int greater = 0, equal = 0;
+    for (int base = 0; base < upper; base += 256) {
+        const int g = base + tid;
+        const uint32_t key = g < upper ? row[g] : 0;
+        const unsigned gt = __ballot_sync(0xffffffff, key > cutoff);
+        const unsigned eq = __ballot_sync(0xffffffff, g < upper && key == cutoff);
+        if ((tid & 31) == 0) {
+            counts[warp][0] = __popc(gt);
+            counts[warp][1] = __popc(eq);
+        }
+        __syncthreads();
+        int slot = 511;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w == warp) {
+                if (key > cutoff) slot = greater + __popc(gt & earlier);
+                if (key == cutoff) slot = first_tie + equal + __popc(eq & earlier);
+            }
+            greater += counts[w][0];
+            equal += counts[w][1];
+        }
+        __syncthreads();
+        if (g < upper && slot < 511) {
+            const int t = (pt[g >> 2] << 4) + ((g & 3) << 2);
+            reinterpret_cast<int4*>(dst)[slot] = make_int4(t, t + 1, t + 2, t + 3);
+        }
+    }
+}
+
+template <bool ORDERED>
 __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
     const uint16_t* __restrict__ scores,     // [R, max_groups] sortable uint16
     const int32_t*  __restrict__ positions,  // [R]
@@ -983,6 +1034,23 @@ __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
     const uint32_t chosen_bin = s_chosen_bin;
     const uint32_t gt_hi      = s_gt_hi;
     const uint32_t need_tie   = (511u > gt_hi) ? (511u - gt_hi) : 0u;
+    auto finish = [&](int n_hist) {
+        int tot = n_hist * 4 + tail_n;
+        if (tid == 0) out_lens[r] = tot;
+        if (tid < tail_n) {
+            int tok = (upper << 2) + tid;
+            int p = __ldg(pt + (tok >> 4));
+            dst[n_hist * 4 + tid] = (p << 4) + (tok & 15);
+        }
+        for (int i = tot + tid; i < 2048; i += 256) {
+            dst[i] = -1;
+        }
+    };
+    if constexpr (ORDERED) {
+        emit_ordered_groups(row, upper, pt, dst, chosen_bin, need_tie, s_sub_hist);
+        finish(511);
+        return;
+    }
     const bool take_all_ties  = (s_hist[chosen_bin] <= need_tie);
 
     // Pass 2: Single vectorized emit pass — directly emit (> chosen_bin), collect (== chosen_bin) in SMEM!
@@ -1067,17 +1135,7 @@ __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
         }
     }
 
-    int n_hist = static_cast<int>(min(s_emit_cnt, 511u));
-    int tot = n_hist * 4 + tail_n;
-    if (tid == 0) out_lens[r] = tot;
-    if (tid < tail_n) {
-        int tok = (upper << 2) + tid;
-        int p = __ldg(pt + (tok >> 4));
-        dst[n_hist * 4 + tid] = (p << 4) + (tok & 15);
-    }
-    for (int i = tot + tid; i < 2048; i += 256) {
-        dst[i] = -1;
-    }
+    finish(min(s_emit_cnt, 511u));
 }
 
 // ============================================================================
@@ -3106,7 +3164,8 @@ static void run_mla_bmm_lt(
                 p.has_algo = true;
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 cudaStreamIsCapturing(stream, &cap_st);
-                if (found > 1 && R >= 128 && cap_st == cudaStreamCaptureStatusNone && A && B && C) {
+                if (found > 1 && R >= 128 && cap_st == cudaStreamCaptureStatusNone && A && B && C
+                    && !hy4_fixed_lt_plan_sm120()) {
                     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                     cudaEventCreate(&ev0);
                     cudaEventCreate(&ev1);
@@ -3322,7 +3381,8 @@ void hy4_indexpool_select_sm120(
     int R, int max_seq_len, cudaStream_t stream,
     bool same_req_slot,
     const int32_t* pos_3d, int pos3d_stride,
-    const int32_t* state_mrope_deltas, const int32_t* row_state_slots
+    const int32_t* state_mrope_deltas, const int32_t* row_state_slots,
+    bool ordered
 ) {
     if (R <= 0) return;
     int max_groups = max_seq_len / 4;
@@ -3360,10 +3420,15 @@ void hy4_indexpool_select_sm120(
             idx_k_pool, idx_s_pool, scores_u16, R, score_stride, g_per_cta
         );
     }
-    hy4_indexpool_topk512_expand_k<<<R, 256, 0, stream>>>(
-        scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
-        out_topk_slots, out_topk_lens
-    );
+    if (ordered) {
+        hy4_indexpool_topk512_expand_k<true><<<R, 256, 0, stream>>>(
+            scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
+            out_topk_slots, out_topk_lens);
+    } else {
+        hy4_indexpool_topk512_expand_k<false><<<R, 256, 0, stream>>>(
+            scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
+            out_topk_slots, out_topk_lens);
+    }
 }
 
 void hy4_mla_decode_absorbed_sm120(

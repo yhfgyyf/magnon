@@ -357,6 +357,7 @@ __global__ void __launch_bounds__(512) hy4_moe_topk_prefix_scatter_smallt_k(
     int32_t*             __restrict__ num_tiles,     // [1]
     int32_t*             __restrict__ sorted_tok,    // [T * 16]
     float*               __restrict__ sorted_w,      // [T * 16]
+    int32_t* __restrict__ sorted_route,
     int T, int tile_m
 ) {
     const int tid  = threadIdx.x; // 0..511
@@ -476,6 +477,7 @@ __global__ void __launch_bounds__(512) hy4_moe_topk_prefix_scatter_smallt_k(
         int k = tid & 15;
         int e = s_tid[t][k];
         int pos = atomicAdd(&s_cur[e], 1);
+        if (sorted_route) sorted_route[pos] = tid;
         sorted_tok[pos] = t;
         sorted_w[pos]   = s_tw[t][k];
     }
@@ -637,6 +639,7 @@ __global__ void __launch_bounds__(256) hy4_moe_scatter_tokens_k(
     int32_t*       __restrict__ exp_cursors,  // [512]
     int32_t*       __restrict__ sorted_tok,   // [T * 16]
     float*         __restrict__ sorted_w,     // [T * 16]
+    int32_t* __restrict__ sorted_route,
     int T
 ) {
     int idx = blockIdx.x * 256 + threadIdx.x;
@@ -645,6 +648,7 @@ __global__ void __launch_bounds__(256) hy4_moe_scatter_tokens_k(
     int e = topk_ids[idx];
     float w = topk_weights[idx];
     int pos = atomicAdd(&exp_cursors[e], 1);
+    if (sorted_route) sorted_route[pos] = idx;
     sorted_tok[pos] = t;
     sorted_w[pos]   = w;
 }
@@ -1094,7 +1098,7 @@ __global__ void __launch_bounds__(256) hy4_moe_w13_gemv_w4a4_fused_k(
 }
 
 // 16-Row Coalesced uint4 W2 W4A4 GEMV (256t = 16 half-warps, 128-bit weight loads -> 90%+ GDDR7 BW on W=1 & DFly W=8!)
-template <int MAX_M_TILE>
+template <int MAX_M_TILE, bool ORDERED>
 __global__ void __launch_bounds__(256) hy4_moe_w2_gemv_w4a4_u4_k(
     const uint8_t* __restrict__ mid_fp4_q,   // [T*16, 768]
     const uint8_t* __restrict__ mid_fp4_sf,  // [T*16, 96]
@@ -1212,9 +1216,10 @@ __global__ void __launch_bounds__(256) hy4_moe_w2_gemv_w4a4_u4_k(
             for (int off = 8; off >= 1; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
             if (l16 == 0) {
                 const int a   = assign0 + m;
-                const int tok = (MAX_M_TILE == 1) ? 0 : sorted_tok[a];
-                const float rw = sorted_w[a];
-                atomicAdd(&routed_f32[static_cast<int64_t>(tok) * 1536 + row], sum * rw);
+                const int dst = (MAX_M_TILE == 1) ? (ORDERED ? a : 0) : sorted_tok[a];
+                float* out = routed_f32 + static_cast<int64_t>(dst) * 1536 + row;
+                if constexpr (ORDERED) *out = sum * sorted_w[a];
+                else atomicAdd(out, sum * sorted_w[a]);
             }
         }
     }
@@ -1512,7 +1517,12 @@ __device__ __forceinline__ void moe_cp_async_cg_16(void* dst_smem, const void* s
     }
 }
 
-__device__ __forceinline__ void moe_red_add_f32x2(float* addr, float v0, float v1) {
+template <bool ORDERED>
+__device__ __forceinline__ void moe_write_w2_f32x2(float* addr, float v0, float v1) {
+    if constexpr (ORDERED) {
+        *reinterpret_cast<float2*>(addr) = make_float2(v0, v1);
+        return;
+    }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};\n"
                  :: "l"(addr), "f"(v0), "f"(v1) : "memory");
@@ -1527,7 +1537,7 @@ __device__ __forceinline__ void moe_red_add_f32x2(float* addr, float v0, float v
 //   - Cross-mt ldmatrix.x4 software pipelining inside ks=0..3 (hides SMEM latency!)
 //   - Bounded Split-M worklist (chunk_m=192 for Prefill) eliminates Zipf hot-expert tail stragglers!
 //   - Zero-conflict sm.epi (N_TILE+8 stride, single bf16x2 store) + native SM120 red.global.add.v2.f32 in W2!
-template <bool IS_W13, int M_WARPS, int N_WARPS, int MT, bool SPLIT_M = false>
+template <bool IS_W13, int M_WARPS, int N_WARPS, int MT, bool SPLIT_M = false, bool ORDERED = false>
 __global__ void __launch_bounds__((M_WARPS * N_WARPS * 32), (M_WARPS * N_WARPS == 4 ? 3 : (M_WARPS * N_WARPS == 8 ? 2 : 1))) hy4_moe_nvfp4_mma_expert_k(
     const uint4*   __restrict__ X_q_u4,      // [T*16, 48] (768B = 48 uint4)
     const uint4*   __restrict__ X_sf_u4,     // [T*16, 6]  (96B = 6 uint4)
@@ -1803,16 +1813,16 @@ __global__ void __launch_bounds__((M_WARPS * N_WARPS * 32), (M_WARPS * N_WARPS =
                     int tok = sorted_tok[assign];
                     float w = sorted_w[assign] * alpha;
                     float* dst_row = routed_f32 + static_cast<int64_t>(tok) * 1536;
-                    moe_red_add_f32x2(dst_row + nc0, g0[mt] * w, g1[mt] * w);
-                    moe_red_add_f32x2(dst_row + nc2, u0[mt] * w, u1[mt] * w);
+                    moe_write_w2_f32x2<ORDERED>(dst_row + nc0, g0[mt] * w, g1[mt] * w);
+                    moe_write_w2_f32x2<ORDERED>(dst_row + nc2, u0[mt] * w, u1[mt] * w);
                 }
                 if (r1 < m_n) {
                     int assign = off0 + m_o + r1;
                     int tok = sorted_tok[assign];
                     float w = sorted_w[assign] * alpha;
                     float* dst_row = routed_f32 + static_cast<int64_t>(tok) * 1536;
-                    moe_red_add_f32x2(dst_row + nc0, g2[mt] * w, g3[mt] * w);
-                    moe_red_add_f32x2(dst_row + nc2, u2[mt] * w, u3[mt] * w);
+                    moe_write_w2_f32x2<ORDERED>(dst_row + nc0, g2[mt] * w, g3[mt] * w);
+                    moe_write_w2_f32x2<ORDERED>(dst_row + nc2, u2[mt] * w, u3[mt] * w);
                 }
             }
             if (m_o + TILE_M < m_end) __syncthreads();
@@ -1821,12 +1831,18 @@ __global__ void __launch_bounds__((M_WARPS * N_WARPS * 32), (M_WARPS * N_WARPS =
 #endif
 }
 
-template <bool IS_W13, int M_WARPS, int N_WARPS, int MT, bool SPLIT_M = false>
+template <bool IS_W13, int M_WARPS, int N_WARPS, int MT, bool SPLIT_M = false, bool ORDERED = false>
 static inline void launch_moe_expert_mma(
     dim3 grid, const uint4* xq, const uint4* xsf,
     const Hy4MoeScratch& sc, const models::Hy4MoeWeights& moe, cudaStream_t stream,
     int chunk_m = 0
 ) {
+    if constexpr (!IS_W13 && !ORDERED) {
+        if (sc.w2_partials) {
+            return launch_moe_expert_mma<false, M_WARPS, N_WARPS, MT, SPLIT_M, true>(
+                grid, xq, xsf, sc, moe, stream, chunk_m);
+        }
+    }
     constexpr int THRS    = M_WARPS * N_WARPS * 32;
     constexpr int TILE_M  = M_WARPS * MT * 16;
     constexpr int N_UNIT  = IS_W13 ? 8 : 16;
@@ -1842,14 +1858,14 @@ static inline void launch_moe_expert_mma(
     if constexpr (smem_sz > 49152) {
         static bool attr_set = false;
         if (!attr_set) {
-            cudaFuncSetAttribute(hy4_moe_nvfp4_mma_expert_k<IS_W13, M_WARPS, N_WARPS, MT, SPLIT_M>,
+            cudaFuncSetAttribute(hy4_moe_nvfp4_mma_expert_k<IS_W13, M_WARPS, N_WARPS, MT, SPLIT_M, ORDERED>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_sz));
             attr_set = true;
         }
     }
-    hy4_moe_nvfp4_mma_expert_k<IS_W13, M_WARPS, N_WARPS, MT, SPLIT_M><<<grid, THRS, smem_sz, stream>>>(
+    hy4_moe_nvfp4_mma_expert_k<IS_W13, M_WARPS, N_WARPS, MT, SPLIT_M, ORDERED><<<grid, THRS, smem_sz, stream>>>(
         xq, xsf,
-        sc.exp_offsets, sc.sorted_tok, sc.sorted_w,
+        sc.exp_offsets, ORDERED ? sc.sorted_route : sc.sorted_tok, sc.sorted_w,
         SPLIT_M ? sc.tile_expert : sc.active_exps,
         SPLIT_M ? sc.tile_m_off  : nullptr,
         SPLIT_M ? sc.num_tiles   : sc.num_active,
@@ -1861,7 +1877,7 @@ static inline void launch_moe_expert_mma(
         IS_W13 ? moe.w2_input_scale : nullptr,
         IS_W13 ? sc.mid_fp4_q : nullptr,
         IS_W13 ? sc.mid_fp4_sf : nullptr,
-        IS_W13 ? nullptr : sc.routed_f32
+        IS_W13 ? nullptr : (ORDERED ? sc.w2_partials : sc.routed_f32)
     );
 }
 
@@ -1870,6 +1886,46 @@ __global__ void __launch_bounds__(256) hy4_f32_to_bf16_k(
 ) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16(src[i]);
+}
+
+template <int MAX_M_TILE, bool ORDERED = false>
+static void launch_moe_w2_gemv(dim3 grid, const Hy4MoeScratch& sc,
+                               const models::Hy4MoeWeights& moe, cudaStream_t stream) {
+    if constexpr (!ORDERED) {
+        if (sc.w2_partials) return launch_moe_w2_gemv<MAX_M_TILE, true>(grid, sc, moe, stream);
+    }
+    hy4_moe_w2_gemv_w4a4_u4_k<MAX_M_TILE, ORDERED><<<grid, 256, 0, stream>>>(
+        sc.mid_fp4_q, sc.mid_fp4_sf, sc.exp_offsets,
+        ORDERED ? sc.sorted_route : sc.sorted_tok, sc.sorted_w,
+        sc.tile_expert, sc.tile_m_off, sc.num_tiles,
+        moe.w2_qdata, moe.w2_scale, moe.w2_scale2, moe.w2_input_scale,
+        ORDERED ? sc.w2_partials : sc.routed_f32
+    );
+}
+
+// Grouped placement is nondeterministic. Each rank owns a distinct output
+// row and the final reduction always visits ranks in router order.
+__global__ void hy4_moe_ordered_sum_k(const float* __restrict__ partials,
+                                       float* __restrict__ out,
+                                       __nv_bfloat16* __restrict__ bf16, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int base = (i / 1536) * 16 * 1536 + i % 1536;
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) acc = __fadd_rn(acc, partials[base + k * 1536]);
+    out[i] = acc;
+    if (bf16) bf16[i] = __float2bfloat16(acc);
+}
+
+static void finish_moe(const Hy4MoeScratch& sc, __nv_bfloat16* routed_lat, int T, cudaStream_t stream) {
+    const int n = T * 1536;
+    if (sc.w2_partials) {
+        hy4_moe_ordered_sum_k<<<(n + 255) / 256, 256, 0, stream>>>(
+            sc.w2_partials, sc.routed_f32, routed_lat, n);
+    } else if (routed_lat) {
+        hy4_f32_to_bf16_k<<<(n + 255) / 256, 256, 0, stream>>>(sc.routed_f32, routed_lat, n);
+    }
 }
 
 } // anonymous namespace
@@ -1887,7 +1943,7 @@ void hy4_latent_moe_routed_sm120(
     int T,
     bool force_w4a16,
     Hy4MoeScratch& sc,
-    cudaStream_t stream
+    cudaStream_t stream, bool router_ready
 ) {
     if (T <= 0) return;
 
@@ -1907,15 +1963,8 @@ void hy4_latent_moe_routed_sm120(
             moe.w13_qdata, moe.w13_scale, moe.w13_scale2, moe.w13_input_scale, moe.w2_input_scale,
             sc.mid_fp4_q, sc.mid_fp4_sf
         );
-        hy4_moe_w2_gemv_w4a4_u4_k<1><<<grid16, 256, 0, stream>>>(
-            sc.mid_fp4_q, sc.mid_fp4_sf, nullptr, nullptr, sc.sorted_w,
-            sc.tile_expert, nullptr, sc.num_tiles,
-            moe.w2_qdata, moe.w2_scale, moe.w2_scale2, moe.w2_input_scale,
-            sc.routed_f32
-        );
-        if (routed_lat != nullptr) {
-            hy4_f32_to_bf16_k<<<(1536 + 255) / 256, 256, 0, stream>>>(sc.routed_f32, routed_lat, 1536);
-        }
+        launch_moe_w2_gemv<1>(grid16, sc, moe, stream);
+        finish_moe(sc, routed_lat, T, stream);
         return;
     }
 
@@ -1926,13 +1975,13 @@ void hy4_latent_moe_routed_sm120(
             streams, x_full, reinterpret_cast<const __nv_bfloat16*>(moe.gate_w),
             nullptr, sc.router_logits, T, 512, 3072, false, stream
         );
-        cudaMemsetAsync(sc.routed_f32, 0, static_cast<size_t>(T) * 1536 * sizeof(float), stream);
+        if (!sc.w2_partials) cudaMemsetAsync(sc.routed_f32, 0, static_cast<size_t>(T) * 1536 * sizeof(float), stream);
         constexpr int tile_m = 4;
         hy4_moe_topk_prefix_scatter_smallt_k<<<1, 512, 0, stream>>>(
             sc.router_logits, moe.gate_bias,
             sc.exp_offsets, sc.active_exps, sc.num_active,
             sc.tile_expert, sc.tile_m_off, sc.num_tiles,
-            sc.sorted_tok, sc.sorted_w, T, tile_m
+            sc.sorted_tok, sc.sorted_w, sc.sorted_route, T, tile_m
         );
         const int total_assigns = T * 16;
         const int q_blocks = static_cast<int>((static_cast<int64_t>(total_assigns) * 96 + 255) / 256);
@@ -1965,29 +2014,23 @@ void hy4_latent_moe_routed_sm120(
                 moe.w13_qdata, moe.w13_scale, moe.w13_scale2, moe.w13_input_scale, moe.w2_input_scale,
                 sc.mid_fp4_q, sc.mid_fp4_sf
             );
-            hy4_moe_w2_gemv_w4a4_u4_k<4><<<grid16, 256, 0, stream>>>(
-                sc.mid_fp4_q, sc.mid_fp4_sf, sc.exp_offsets, sc.sorted_tok, sc.sorted_w,
-                sc.tile_expert, sc.tile_m_off, sc.num_tiles,
-                moe.w2_qdata, moe.w2_scale, moe.w2_scale2, moe.w2_input_scale,
-                sc.routed_f32
-            );
+            launch_moe_w2_gemv<4>(grid16, sc, moe, stream);
         }
-        if (routed_lat != nullptr) {
-            const int64_t total_out = static_cast<int64_t>(T) * 1536;
-            hy4_f32_to_bf16_k<<<static_cast<int>((total_out + 255) / 256), 256, 0, stream>>>(sc.routed_f32, routed_lat, total_out);
-        }
+        finish_moe(sc, routed_lat, T, stream);
         return;
     }
 
     // 1. Router BF16 GEMM: [T, 3072] @ [512, 3072]^T -> [T, 512] BF16
-    hy4_bf16_linear_sm120(
-        streams, x_full, reinterpret_cast<const __nv_bfloat16*>(moe.gate_w),
-        nullptr, sc.router_logits, T, 512, 3072, false, stream
-    );
+    if (!router_ready) {
+        hy4_bf16_linear_sm120(
+            streams, x_full, reinterpret_cast<const __nv_bfloat16*>(moe.gate_w),
+            nullptr, sc.router_logits, T, 512, 3072, false, stream
+        );
+    }
 
     // 2. Top-16 Sigmoid + Bias Router + Expert Count Histogram
     cudaMemsetAsync(sc.exp_counts, 0, 512 * sizeof(int32_t), stream);
-    cudaMemsetAsync(sc.routed_f32, 0, static_cast<size_t>(T) * 1536 * sizeof(float), stream);
+    if (!sc.w2_partials) cudaMemsetAsync(sc.routed_f32, 0, static_cast<size_t>(T) * 1536 * sizeof(float), stream);
     hy4_moe_router_topk16_k<<<(T + 3) / 4, 128, 0, stream>>>(
         sc.router_logits, moe.gate_bias, sc.topk_ids, sc.topk_weights, sc.exp_counts, T
     );
@@ -2006,7 +2049,7 @@ void hy4_latent_moe_routed_sm120(
         sc.active_exps, sc.num_active, sc.tile_expert, sc.tile_m_off, sc.num_tiles, tile_m
     );
     hy4_moe_scatter_tokens_k<<<(T * 16 + 255) / 256, 256, 0, stream>>>(
-        sc.topk_ids, sc.topk_weights, sc.exp_cursors, sc.sorted_tok, sc.sorted_w, T
+        sc.topk_ids, sc.topk_weights, sc.exp_cursors, sc.sorted_tok, sc.sorted_w, sc.sorted_route, T
     );
 
     // Worst-case upper bound on number of tiles (guaranteed >= actual num_tiles, zero host sync -> CUDA Graph safe!)
@@ -2134,10 +2177,7 @@ void hy4_latent_moe_routed_sm120(
         }
     }
 
-    int64_t tot_out = static_cast<int64_t>(T) * 1536;
-    hy4_f32_to_bf16_k<<<static_cast<int>((tot_out + 255) / 256), 256, 0, stream>>>(
-        sc.routed_f32, routed_lat, tot_out
-    );
+    finish_moe(sc, routed_lat, T, stream);
 }
 
 void hy4_latent_moe_routed_m1_prerouted_sm120(
@@ -2156,12 +2196,8 @@ void hy4_latent_moe_routed_m1_prerouted_sm120(
         moe.w13_qdata, moe.w13_scale, moe.w13_scale2, moe.w13_input_scale, moe.w2_input_scale,
         sc.mid_fp4_q, sc.mid_fp4_sf
     );
-    hy4_moe_w2_gemv_w4a4_u4_k<1><<<grid16, 256, 0, stream>>>(
-        sc.mid_fp4_q, sc.mid_fp4_sf, nullptr, nullptr, sc.sorted_w,
-        sc.tile_expert, nullptr, sc.num_tiles,
-        moe.w2_qdata, moe.w2_scale, moe.w2_scale2, moe.w2_input_scale,
-        sc.routed_f32
-    );
+    launch_moe_w2_gemv<1>(grid16, sc, moe, stream);
+    finish_moe(sc, nullptr, 1, stream);
 }
 
 } // namespace magnon::sm120

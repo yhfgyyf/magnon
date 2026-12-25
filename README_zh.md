@@ -7,7 +7,9 @@
 
 **[English](README.md)** | **中文**
 
-**Magnon** 是一款从底层构建的纯原生 **C++20 / CUDA / PTX + Rust** 大语言模型与多模态推理引擎，**零 Python、PyTorch、`transformers` 与 Triton 运行时依赖**。项目仅编译为单个原生可执行程序（`magnon`）与单个 CUDA 动态库（`libmagnon_engine.so`），支持零额外磁盘空间直读 HuggingFace / ModelScope `.safetensors` 权重，开箱提供 OpenAI、Anthropic 与 SGLang 兼容 HTTP/SSE 接口，完整支持文本生成、视觉多模态、工具调用、Thinking 思考分离、DFlash2 投机解码及 GPU + 内存两级前缀缓存。
+**Magnon** 是一款面向 NVIDIA Blackwell 与 Ada 显卡的原生 **C++20 / CUDA / PTX + Rust** 大语言模型与多模态推理引擎，支持 **Hy4.1-flash、Muse-Glimmer 和 Qwen4**。单个原生可执行程序（`magnon`）与 CUDA 动态库（`libmagnon_engine.so`）即可提供推理服务，**零 Python、PyTorch、`transformers` 与 Triton 运行时依赖**。
+
+Magnon 直读 Hugging Face 与 ModelScope 的 `.safetensors` 权重，通过兼容 OpenAI、Anthropic 和 SGLang 的 HTTP/SSE 接口提供文本生成、视觉理解、工具调用与思考内容分离。Rust 调度器统一管理连续批处理、**DFly2.1 / DFlash2 投机解码**和 **GPU 显存 + 主机内存两级前缀缓存**。
 
 ---
 
@@ -19,8 +21,11 @@
 | **Muse-Glimmer-1.5-30B-NVFP4-assistant** | 官方 DFlash2 投机草稿模型（`W=16`） | Muse-Glimmer-1.5 配套草稿 | ~1.87 GB | [ModelScope](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | [HuggingFace](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) |
 | **Qwen4-35B-A3B-NVFP4** | 文本 + 视觉多模态 + 工具调用 + 深度思考 | NVIDIA RTX 4090 48GB（`sm_89`）* | ~45.7 GB（`25.2 GB` 显存 + `20.5 GB` 内存） | [ModelScope](https://modelscope.cn/models/RadixArk/Qwen4-35B-A3B-NVFP4) | [HuggingFace](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) |
 | **Qwen4-35B-A3B-Dflash2-FP8** | DFlash2-FP8 投机草稿模型（`W=8`） | Qwen4-35B-A3B 配套草稿 | ~534 MB | [ModelScope](https://modelscope.cn/models/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) | [HuggingFace](https://huggingface.co/yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8) |
+| **Hy4.1-flash-NVFP4** | 220B MoE + SigLIP2 视觉 + 内置 DFly2.1（`W=8`） | NVIDIA RTX PRO 6000 Blackwell（`sm_120`，96 GB）+ 主机内存 | 原版约 227 GB / NVFP4 + MXFP8 约 221 GB | [ModelScope](https://modelscope.cn/models/RadixArk/Hy4.1-flash-NVFP4) | [HuggingFace](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) |
 
 > *\* RTX 4090 48GB（`sm_89`）建议配合 [gpu-unlock-ada](https://github.com/JustAResearcher/gpu-unlock-ada) 解锁全速 FP32 累加 Tensor Core，以获得最佳推理速度。*
+
+> **Hy4.1-flash** 将 Engram 表与词嵌入放在主机内存中。实测 MXFP8 版本的权重占用 `93.76 GB` 显存和 `127.46 GB` 主机内存，另需为 KV 缓存、工作区和操作系统预留空间。
 
 ### 模型下载命令
 
@@ -36,20 +41,28 @@ modelscope download --model meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --l
 # 下载 Qwen4-35B-A3B-NVFP4 及 DFlash2-FP8 草稿模型
 modelscope download --model RadixArk/Qwen4-35B-A3B-NVFP4 --local_dir ./models/Qwen4-35B-A3B-NVFP4
 modelscope download --model yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local_dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+
+# 下载 Hy4.1-flash-NVFP4（内置 DFly2.1）
+modelscope download --model RadixArk/Hy4.1-flash-NVFP4 --local_dir ./models/Hy4.1-flash-NVFP4
 ```
 
-#### 方式二：HuggingFace
+#### 方式二：Hugging Face
+
+使用 [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) 将各模型下载至独立目录。
 
 ```bash
 pip install -U huggingface_hub
 
 # 下载 Muse-Glimmer-1.5-30B-NVFP4 及官方 DFlash2 草稿模型
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
-huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 
 # 下载 Qwen4-35B-A3B-NVFP4 及 DFlash2-FP8 草稿模型
-huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./models/Qwen4-35B-A3B-NVFP4
-huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./models/Qwen4-35B-A3B-NVFP4
+hf download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/Qwen4-35B-A3B-Dflash2-FP8
+
+# 下载 Hy4.1-flash-NVFP4（内置 DFly2.1）
+hf download RadixArk/Hy4.1-flash-NVFP4 --local-dir ./models/Hy4.1-flash-NVFP4
 ```
 
 ---
@@ -75,6 +88,8 @@ huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/
 - **输出精度一致**：对标 W4A16+BF16 基线 Top-1 一致率 **`98.87%`（`262/265`）**（`--kv-dtype bf16` 模式下 **`100%`**），对标 QAT 参考基线 Top-1 **`98.86%`（`261/264`）**，全部用例 **Top-5 `100%`**。
 - **超长上下文召回**：`4.6K` 至 **`427.5K` token** 大海捞针测试 **`6/6 (100%)`** 精确召回。
 - **全功能完整通过**：纯 Rust 分词器 `100%` 比特级一致，视觉图片识别、OpenAI / ATEM 工具调用、L2 内存前缀缓存无损恢复全部通过验收。
+
+**长文多轮问答**　对 `9,217` token 的输入只改写末尾，Magnon 可复用前 `8,192` token。开启额外检查点后，生成 1 个 token 的端到端延迟中位数由 `582.64 ms` 降至 **`87.42 ms`（快 6.67×）**。每种配置独立启动 4 次，每次取 3 轮稳态样本。
 
 ---
 
@@ -105,6 +120,33 @@ huggingface-cli download yhfgyyf/Qwen4-35B-A3B-Dflash2-FP8 --local-dir ./models/
 | **超长冷启动 Prefill `95K` / `110K`** | `27,703.4 / 27,405.1` | **`28,407.6 / 28,204.1`** | **`+2.5% / +2.9%`** 🏆 |
 
 **精度验证（对标原始 BF16 权重）：** `BF16 KV` 模式 Top-1 **`98.55%`**、默认 `FP4 KV` 模式 Top-1 **`98.19%`**、**Top-5 `100.00%`**，纯 Rust 分词器 `100%` 比特级一致。
+
+**默认配置复测**　在同型号显卡上独立启动两次服务，`B=32` 高命中投机解码吞吐中位数为 **`14,793.2 tok/s`**，`95K / 110K` 冷启动 Prefill 吞吐中位数为 **`28,126 / 27,884 tok/s`**。这组复测与上方的同场对比独立计量。
+
+---
+
+### 3. Hy4.1-flash-NVFP4-MXFP8 · RTX PRO 6000（96 GB）
+
+> 单卡 **NVIDIA RTX PRO 6000 Blackwell**，启用 `W4A4` 路由专家、BF16 MLA KV、内置 **DFly2.1（`W=8`）**、GPU 后缀匹配与 CUDA Graph。下表均为 HTTP 服务实测中位数。
+
+#### 长文多轮问答
+
+| 输入长度 | 复用前缀 | 仅保留末尾检查点 TTFT | 额外保留中间检查点 TTFT | 提速 |
+|---|---:|---:|---:|---:|
+| **`4.7K` token** | `4,096` | `378.79 ms` | **`110.17 ms`** | **`3.44×`** |
+| **`70K` token** | `69,632` | `5,001.64 ms` | **`105.13 ms`** | **`47.58×`** |
+
+每轮先加载文档，再更换末尾的问题。TTFT 从发起追问计至收到第一个非空流式内容包。两组均使用有序归约并关闭分段合批。首次读取文档时仍需计算完整输入。
+
+#### 分段 Prefill 与投机解码
+
+| 测试场景 | 并发数 | Magnon |
+|---|---|---:|
+| **高命中投机解码**（生成 512 token） | `B=1 / 10 / 24 / 32` | **`456.1 / 2,872.4 / 4,739.6 / 5,973.4 tok/s`** |
+| **短请求**（输入 36–41 token，生成 16 token） | `B=4 / 8` | 首包延迟中位数 **`73.0 / 134.3 ms`** |
+| **并发文本生成**（输入 44–51 token，最多生成 200 token） | `B=32` | **`893.1 tok/s`** |
+
+与只合批 128 token 段的策略相比，变长合批使 `B=4 / 8` 的短请求首包延迟分别降低 **`37.3% / 41.5%`**，`B=32` 的并发文本生成吞吐提升 **`6.6%`**。
 
 ---
 
@@ -144,7 +186,7 @@ MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 
 ### 1. 启动推理服务
 
-Magnon 直接读取下载好的 `.safetensors` 目录，无需预先转换或打包格式。如果草稿模型目录与 `--model-dir` 位于同一上级目录下且保持默认目录名，引擎会自动发现草稿模型。
+以下命令任选其一启动服务。Magnon 会自动发现与主模型同级且使用标准名称的 DFlash2 草稿目录。Hy4.1-flash 已内置 DFly2.1。
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -163,7 +205,35 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
   --draft-dir ./models/Qwen4-35B-A3B-Dflash2-FP8 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --host 0.0.0.0 --port 30000
+
+# 启动 Hy4.1-flash-NVFP4 + 内置 DFly2.1（Blackwell RTX PRO 6000）
+./target/release/magnon serve \
+  --model-dir ./models/Hy4.1-flash-NVFP4 \
+  --host 0.0.0.0 --port 30000
 ```
+
+#### 可选的 Hy4.1-flash MXFP8 导出
+
+Magnon 可在加载原版时量化稠密层，也可直接读取预量化权重。如需生成独立的 MXFP8 目录，请额外预留约 **221 GB 磁盘空间**，编译完成后执行一次导出。
+
+```bash
+./target/release/magnon export-quant \
+  --model-dir ./models/Hy4.1-flash-NVFP4 \
+  --out-dir ./models/Hy4.1-flash-NVFP4-MXFP8
+```
+
+#### SM120 上的 Hy4 分段 Prefill
+
+短文本并发服务可同时开启 W2 有序归约、稀疏注意力同分时按位置排序、固定 cuBLASLt 算法选择和分段预填充。调度器将 **2–4 个独立且未命中缓存的文本段**合批，每段至少 17 个 token，合计最多 **512 个 token**。模型将路由专家合批计算，每条请求独立执行注意力和投影。
+
+```bash
+MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1 \
+MAGNON_HY4_PREFILL_4X128=1 ./target/release/magnon serve \
+  --model-dir ./models/Hy4.1-flash-NVFP4-MXFP8 \
+  --host 127.0.0.1 --port 30000
+```
+
+设置 `MAGNON_HY4_TRACE_PREFILL=1` 可查看批量与分段长度。设置 `MAGNON_HY4_PREFILL_RAGGED=0` 可限定为仅合批 128 token 的末段。省略 `MAGNON_HY4_PREFILL_4X128` 即使用默认调度。
 
 #### 常用启动参数（`magnon serve`）
 
@@ -171,12 +241,13 @@ export LD_LIBRARY_PATH="$PWD/build:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_
 |---|---|---|
 | `--model-dir <PATH>` | *（必填）* | 下载好的 ModelScope / HuggingFace 主模型目录路径 |
 | `--draft-dir <PATH>` | 自动探测 | 配套 DFlash2 草稿模型目录路径 |
-| `--served-model-name <NAME>` | `Qwen4-35B-A3B-NVFP4` | 对外暴露的模型名（用于 `/v1/models` 及请求体 `model` 字段） |
+| `--served-model-name <NAME>` | 按架构自动选择 | 对外暴露的模型名（用于 `/v1/models` 及请求体 `model` 字段） |
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE 监听地址与端口 |
-| `--max-running-requests <N>` | `32` | 最大并发请求数（96 GB 显存建议 `64`，48 GB 显存建议 `32`） |
-| `--kv-dtype <MODE>` | `auto` | KV Cache 精度：`auto`（默认最优）、`nvfp4_swa_fp8`、`fp4` 或 `bf16` |
+| `--max-running-requests <N>` | `32` | 最大并发请求数。上方 Muse 示例使用 `64`。 |
+| `--kv-dtype <MODE>` | `auto` | Hy4 默认 `bf16`，Muse 默认 `nvfp4_swa_fp8`，Qwen4 默认 `fp4` |
 | `--hicache-host-gb <GiB>` | `-1`（自动） | L2 内存前缀缓存上限（`-1` 自动最高 16 GiB，`0` 关闭） |
 | `--no-dflash2` | `false` | 关闭投机解码 |
+| `--no-suffix` | `false` | 关闭后缀匹配 |
 | `--no-vision` | `false` | 关闭视觉编码器（纯文本模式） |
 
 ### 2. 调用 API
@@ -242,9 +313,10 @@ curl http://127.0.0.1:30000/v1/messages \
 - **纯原生零 Python 架构**：Rust 控制面（HTTP/SSE 服务、请求调度、分词、视觉预处理与权重加载）搭配 C++20/CUDA/PTX 计算引擎与静态显存池，消除 Python GIL 与冷启动 JIT 开销。
 - **零缓存直读 `.safetensors` 流式加载**：通过并行索引与锁页异步传输将权重直接送入显存，无需离线转换，不占用额外磁盘空间。
 - **原生低比特量化计算**：面向 Blackwell（`sm_120`）与 Ada（`sm_89`）Tensor Core 实现 NVFP4、FP8 与 MXFP8 权重、激活及 KV Cache 推理。
-- **DFlash2 投机解码**：原生支持多 token 块级草稿生成与无损贪婪/随机验证，高并发下自动回退标准解码以保证吞吐最优。
+- **DFly2.1 与 DFlash2 投机解码**　Hy4 内置 DFly2.1，草稿窗口为 8 个 token。Muse 与 Qwen4 使用独立的 DFlash2 草稿模型，窗口分别为 16 和 8 个 token。
 - **CUDA Graph 与连续批处理**：结合预捕获解码计算图与变长预填充合批，显著降低单路延迟并提升高并发吞吐。
 - **两级 Radix 前缀缓存（L1 显存 + L2 主机内存）**：跨请求自动复用公共上下文前缀，并将冷 KV 自动换出至主机内存以扩展有效上下文容量。
+- **长文公共前缀复用**　同一文档更换末尾问题时，Hy4 与 Muse 可从中间检查点恢复。纯文本请求且状态槽至少有 3 个时，调度器默认在原有分块边界额外保存一份状态，分块间隔分别为 `4,096` 和 `8,192` token。原样重放仍可命中更靠近末尾的整页检查点。设置 `MAGNON_PREFIX_REUSE=0` 可关闭额外检查点，仅关闭 Hy4 时使用 `MAGNON_HY4_PREFIX_REUSE=0`。
 - **模块化多模型扩展**：清晰解耦硬件抽象层、模型运行时、分词器与视觉编码模块，便于持续适配更多模型与显卡。
 
 ### 目录结构
@@ -252,7 +324,7 @@ curl http://127.0.0.1:30000/v1/messages \
 ```text
 magnon/
 ├── crates/
-│   ├── magnon-cli/        # 统一命令行：serve | bench-load | verify-tokenizer | audit-* | check-env
+│   ├── magnon-cli/        # 统一命令行：serve | export-quant | bench-load | verify-tokenizer | audit-* | check-env
 │   ├── magnon-server/     # OpenAI / Anthropic / SGLang HTTP/SSE 服务与 /metrics
 │   ├── magnon-scheduler/  # 连续批处理调度器与 L1/L2 两级 Radix 前缀缓存
 │   ├── magnon-tokenizer/  # 纯 Rust BPE 分词器、对话模板、思考与工具解析器
@@ -262,7 +334,7 @@ magnon/
 ├── engine/
 │   ├── include/magnon/    # C ABI、HAL、Model IR、运行时与算子头文件
 │   ├── src/core/          # 静态内存池、C ABI 分发层与 L2 内存缓存
-│   ├── src/models/        # 模型运行时（muse_glimmer、qwen4_nvfp4）
+│   ├── src/models/        # 模型运行时（muse_glimmer、qwen4_nvfp4、hy4_flash）
 │   └── kernels/           # 面向 Blackwell（sm120）与 Ada（sm89）的 CUDA/PTX 算子
 └── tests/                 # C++ 算子单测、精度基准与 HiCache 测试脚本
 ```
@@ -281,6 +353,14 @@ MUSE_MODEL_DIR=./models/Muse-Glimmer-1.5-30B-NVFP4 cargo test --release --worksp
 # 可选：测试权重加载速度与分词器一致性
 ./target/release/magnon bench-load --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4
 ./target/release/magnon verify-tokenizer --model-dir ./models/Muse-Glimmer-1.5-30B-NVFP4 --golden tests/golden_muse_tokenizer.json
+```
+
+以下可选的 Python 3 集成测试会清空前缀缓存。请在专用本地服务上选择对应模型的命令，测试 Hy4 时使用上面的分段 Prefill 配置。
+
+```bash
+python3 tests/test_prefix_reuse.py 30000             # Muse
+python3 tests/test_prefix_reuse.py 30000 --qwen4     # Qwen4
+python3 tests/test_hy4_prefill.py 30000              # Hy4.1-flash
 ```
 
 ## 开源协议

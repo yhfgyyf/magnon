@@ -51,6 +51,7 @@ std::unique_ptr<IModelRuntime> create_hy4_flash_runtime() { return std::make_uni
 #else
 
 #include "magnon/kernels/hy4_sm120.hpp"
+#include "magnon/runtime/hy4_prefill.hpp"
 #include "magnon/kernels/hy4_vision_sm120.hpp"
 #include "magnon/kernels/suffix_sm89.hpp"
 
@@ -60,6 +61,7 @@ std::unique_ptr<IModelRuntime> create_hy4_flash_runtime() { return std::make_uni
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -190,6 +192,14 @@ public:
             if (const char* e = std::getenv("MAGNON_HY4_FORCE_W4A16"); e && e[0] == '1') {
                 force_w4a16_ = true;
             }
+            const char* dsa_env = std::getenv("MAGNON_HY4_ORDERED_DSA");
+            ordered_dsa_ = dsa_env && dsa_env[0] == '1';
+            const char* batch_env = std::getenv("MAGNON_HY4_PREFILL_4X128");
+            prefill_4x128_ = batch_env && batch_env[0] == '1';
+            const char* ragged = std::getenv("MAGNON_HY4_PREFILL_RAGGED");
+            ragged_prefill_ = !ragged || std::strcmp(ragged, "0") != 0;
+            const char* trace = std::getenv("MAGNON_HY4_TRACE_PREFILL");
+            trace_prefill_ = trace && trace[0] == '1';
             enable_cuda_graph_ = (ctx.cfg.enable_cuda_graph != 0);
             if (const char* e = std::getenv("MAGNON_NO_GRAPH"); e && e[0] == '1') {
                 enable_cuda_graph_ = false;
@@ -518,11 +528,15 @@ public:
             ctx.stats.max_draft_kv_tokens = HY4_DSA_TOPK;
             ctx.loaded = true;
 
+            if (prefill_4x128_ && (!moe_sc_.w2_partials || !ordered_dsa_ || !hy4_fixed_lt_plan_sm120())) {
+                std::fprintf(stderr, "[Hy4] Grouped prefill requires W4A4, ordered W2/DSA and fixed Lt. Using serial prefill.\n");
+                prefill_4x128_ = false;
+            }
             std::fprintf(
                 stderr,
                 "[Magnon Hy4.1-flash SM%d%d] Loaded in %.1f ms | GPU_Wt=%.2f GB | Host_Engram=%.2f GB (UVA_Emb=%d) | "
                 "DSA_KV=%.2f GB (%lld tok, %d pages) | SWA=%.2f GB (%d slots) | WS=%.2f GB | "
-                "Vision=%s | DFly2.1=%s | Suffix=%s(min=%d,maxB=%d) | MoE=%s | Graph=%d | Free=%.2f GB\n",
+                "Vision=%s | DFly2.1=%s | Suffix=%s(min=%d,maxB=%d) | MoE=%s | W2=%s | DSA_topk=%s | Lt=%s | Prefill4x128=%d | Ragged=%d | Graph=%d | Free=%.2f GB\n",
                 sm_major_, sm_minor_,
                 ctx.stats.weight_load_ms,
                 ctx.stats.gpu_weights_bytes / 1e9,
@@ -540,6 +554,10 @@ public:
                 suffix_min_match_,
                 max_verify_batch_,
                 force_w4a16_ ? "W4A16_REF" : "W4A4_SM120",
+                moe_sc_.w2_partials ? "ordered" : "atomic",
+                ordered_dsa_ ? "ordered" : "atomic",
+                hy4_fixed_lt_plan_sm120() ? "heuristic" : "auto",
+                static_cast<int>(prefill_4x128_), static_cast<int>(prefill_4x128_ && ragged_prefill_),
                 enable_cuda_graph_ ? 1 : 0,
                 free_b / 1e9
             );
@@ -802,6 +820,7 @@ public:
                 int chunk = std::min(max_chunk_tokens_, num_tokens - offset);
                 bool is_last = (offset + chunk == num_tokens);
                 run_prefill_chunk(ctx, token_ids + offset, chunk, offset, req_slot, state_slot, is_last, s);
+                if (!is_last) wait_prefill_staging();
                 if (is_last) {
                     const __nv_bfloat16* last_res4 = d_res4_ + static_cast<int64_t>(chunk - 1) * HY4_HC_FLAT;
                     hy4_ihc_head_norm_sm120(
@@ -827,6 +846,62 @@ public:
     // ========================================================================
     // Chunked Prefill (42L Target + CPU Async Engram + Hybrid SWA/DSA MLA + DFly2.1 Anchor Capture)
     // ========================================================================
+    // A non-final chunk returns before sampling synchronizes the compute
+    // stream. Before another chunk refills the pinned staging buffers and
+    // the two device Engram slots, wait for their last consumer.
+    void wait_prefill_staging() {
+        MAGNON_CUDA_CHECK(cudaEventSynchronize(eng_consumed_evt_[HY4_NUM_ENGRAM_LAYERS - 1]));
+    }
+
+    static_assert(kHy4GroupRows <= HY4_ATTN_TILE);
+    struct PrefillSegment {
+        int index;
+        int offset;
+        int rows;
+    };
+
+    void finish_prefill(EngineContext& ctx, const MagnonPrefillReq& req, const __nv_bfloat16* last_res4,
+                        MagnonStepResult& result, cudaStream_t s) {
+        const int sslot = req.mamba_slot;
+        const int end_pos = req.cached_prefix_len + req.num_new_tokens;
+        hy4_ihc_head_norm_sm120(
+            last_res4, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
+            reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_final_h_, 1, HY4_RMS_EPS, s
+        );
+        if (weights_.dfly.valid) {
+            // Save Target anchor final_hidden [3072] for DFly2.1 mtp_fusion!
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+                d_dfly_target_h_ + static_cast<size_t>(sslot) * HY4_HIDDEN,
+                d_final_h_, HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s
+            ));
+        }
+        hy4_bf16_linear_sm120(
+            ctx.streams, d_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+            nullptr, d_logits_f32_, 1, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
+        );
+        Hy4SampleCfg scfg{
+            req.sampling.temperature, req.sampling.top_p, req.sampling.top_k,
+            req.sampling.seed, req.sampling.return_logprobs, req.sampling.top_logprobs_num
+        };
+        int32_t step_v = end_pos;
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_sample_cfg_, &scfg, sizeof(scfg), cudaMemcpyHostToDevice, s));
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_step_ctrs_, &step_v, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        hy4_sample_f32_batch_sm120(d_logits_f32_, d_sample_cfg_, d_step_ctrs_, d_sample_out_, 1, HY4_VOCAB, s);
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_sample_out_, d_sample_out_, sizeof(Hy4SampleOut), cudaMemcpyDeviceToHost, s));
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+        result.num_accepted         = 1;
+        result.accepted_tokens[0]   = h_sample_out_[0].token_id;
+        result.accepted_logprobs[0] = h_sample_out_[0].logprob;
+        if (req.sampling.return_logprobs) {
+            int tn = std::min(req.sampling.top_logprobs_num, 16);
+            for (int k = 0; k < tn; ++k) {
+                result.top_ids[0][k]      = h_sample_out_[0].top_ids[k];
+                result.top_logprobs[0][k] = h_sample_out_[0].top_logprobs[k];
+            }
+        }
+    }
+
     MagnonStatus prefill(
         EngineContext& ctx,
         const MagnonPrefillReq* reqs,
@@ -838,6 +913,8 @@ public:
             MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
             cudaStream_t s = ctx.streams.compute_main;
 
+            int group_end = 0;
+            int group_size = 1;
             for (int r = 0; r < num_reqs; ++r) {
                 const auto& req = reqs[r];
                 std::memset(&out_results[r], 0, sizeof(MagnonStepResult));
@@ -872,6 +949,35 @@ public:
                     std::vector<int32_t> id_p(num_pages);
                     for (int i = 0; i < num_pages; ++i) id_p[i] = i;
                     sync_page_table(rslot, id_p.data(), num_pages, true, s);
+                }
+
+                if (r == group_end) {
+                    group_size = prefill_4x128_ ? hy4_prefill_group_size(reqs + r, num_reqs - r, ragged_prefill_) : 1;
+                    group_end = r + group_size;
+                    if (trace_prefill_) {
+                        std::fprintf(stderr, "[Hy4 P2] batch=%d start=%d group=%d rows=%d prefix=%d final=%d",
+                                     num_reqs, r, group_size, total_new, req.cached_prefix_len, req.is_final_chunk);
+                        for (int i = 1; i < group_size; ++i) std::fprintf(stderr, " +%d", reqs[r + i].num_new_tokens);
+                        std::fputc('\n', stderr);
+                    }
+                }
+                if (group_size > 1) {
+                    // All page tables must be present before the first attention layer.
+                    if (r + 1 < group_end) continue;
+                    const int start = group_end - group_size;
+                    run_prefill_chunk(ctx, req.token_ids, total_new, 0, rslot, sslot,
+                                      req.is_final_chunk && weights_.dfly.valid, s,
+                                      nullptr, nullptr, 0, nullptr, reqs + start, group_size);
+                    if (req.is_final_chunk) {
+                        int end = 0;
+                        for (int i = start; i < group_end; ++i) {
+                            end += reqs[i].num_new_tokens;
+                            finish_prefill(ctx, reqs[i], d_res4_ + (end - 1) * HY4_HC_FLAT, out_results[i], s);
+                        }
+                    } else if (group_end < num_reqs) {
+                        wait_prefill_staging();
+                    }
+                    continue;
                 }
 
                 int vis_cursor = 0;
@@ -954,42 +1060,9 @@ public:
 
                     if (is_last && req.is_final_chunk) {
                         const __nv_bfloat16* last_res4 = d_res4_ + static_cast<int64_t>(chunk - 1) * HY4_HC_FLAT;
-                        hy4_ihc_head_norm_sm120(
-                            last_res4, weights_.hc_head_fn, weights_.hc_head_scale, weights_.hc_head_base,
-                            reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w), d_final_h_, 1, HY4_RMS_EPS, s
-                        );
-                        if (weights_.dfly.valid) {
-                            // Save Target anchor final_hidden [3072] for DFly2.1 mtp_fusion!
-                            MAGNON_CUDA_CHECK(cudaMemcpyAsync(
-                                d_dfly_target_h_ + static_cast<size_t>(sslot) * HY4_HIDDEN,
-                                d_final_h_, HY4_HIDDEN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s
-                            ));
-                        }
-                        hy4_bf16_linear_sm120(
-                            ctx.streams, d_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
-                            nullptr, d_logits_f32_, 1, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
-                        );
-                        Hy4SampleCfg scfg{
-                            req.sampling.temperature, req.sampling.top_p, req.sampling.top_k,
-                            req.sampling.seed, req.sampling.return_logprobs, req.sampling.top_logprobs_num
-                        };
-                        int32_t step_v = end_pos;
-                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_sample_cfg_, &scfg, sizeof(scfg), cudaMemcpyHostToDevice, s));
-                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_step_ctrs_, &step_v, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-                        hy4_sample_f32_batch_sm120(d_logits_f32_, d_sample_cfg_, d_step_ctrs_, d_sample_out_, 1, HY4_VOCAB, s);
-                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(h_sample_out_, d_sample_out_, sizeof(Hy4SampleOut), cudaMemcpyDeviceToHost, s));
-                        MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
-
-                        out_results[r].num_accepted         = 1;
-                        out_results[r].accepted_tokens[0]   = h_sample_out_[0].token_id;
-                        out_results[r].accepted_logprobs[0] = h_sample_out_[0].logprob;
-                        if (req.sampling.return_logprobs) {
-                            int tn = std::min(req.sampling.top_logprobs_num, 16);
-                            for (int k = 0; k < tn; ++k) {
-                                out_results[r].top_ids[0][k]      = h_sample_out_[0].top_ids[k];
-                                out_results[r].top_logprobs[0][k] = h_sample_out_[0].top_logprobs[k];
-                            }
-                        }
+                        finish_prefill(ctx, req, last_res4, out_results[r], s);
+                    } else if (!is_last || r + 1 < num_reqs) {
+                        wait_prefill_staging();
                     }
                     offset += chunk;
                 }
@@ -2195,7 +2268,13 @@ private:
         const size_t m_sw    = align256(max_assigns * 4);
         const size_t m_aexp  = align256(HY4_NUM_EXPERTS * 4);
         const size_t m_na    = align256(16);
-        const size_t m_mid   = align256(max_assigns * HY4_LATENT_DIM * 2);
+        // The fused W4A4 path writes quantized SwiGLU output directly. Reuse
+        // the BF16 intermediate's place in the phase arena for FP32 terms.
+        const char* w2_env = std::getenv("MAGNON_HY4_ORDERED_W2");
+        const bool ordered_w2 = !force_w4a16_ && w2_env && w2_env[0] == '1';
+        const size_t m_routes = ordered_w2 ? m_tkid : 0;
+        const size_t m_mid = align256(max_assigns * HY4_LATENT_DIM *
+                                       (ordered_w2 ? sizeof(float) : sizeof(__nv_bfloat16)));
         const size_t m_fp4q  = align256(max_assigns * (HY4_LATENT_DIM / 2));
         const size_t m_fp4s  = align256(max_assigns * (HY4_LATENT_DIM / 16));
         const size_t m_rf32  = align256(static_cast<size_t>(C) * HY4_LATENT_DIM * 4);
@@ -2204,7 +2283,7 @@ private:
         const size_t m_mxfs  = align256(static_cast<size_t>((C + 127) & ~127) * (HY4_HIDDEN / 32));
         const size_t moe_bytes = m_xlat + m_rlat + m_shgu + m_shact + m_shout + m_rlog +
                                  m_tkid + m_tkw + m_ecnt + m_eoff + m_ecur + m_stok + m_sw +
-                                 m_aexp + m_na + m_mid + 2 * m_fp4q + 2 * m_fp4s + m_rf32 + 2 * m_tiles + m_na +
+                                 m_aexp + m_na + m_routes + m_mid + 2 * m_fp4q + 2 * m_fp4s + m_rf32 + 2 * m_tiles + m_na +
                                  m_mxfq + m_mxfs;
 
         const size_t l0_gu   = align256(static_cast<size_t>(C) * 2 * HY4_DENSE_INTER * 2);
@@ -2285,7 +2364,9 @@ private:
             moe_sc_.sorted_w      = reinterpret_cast<float*>(cm(m_sw));
             moe_sc_.active_exps   = reinterpret_cast<int32_t*>(cm(m_aexp));
             moe_sc_.num_active    = reinterpret_cast<int32_t*>(cm(m_na));
-            moe_sc_.act_mid       = reinterpret_cast<__nv_bfloat16*>(cm(m_mid));
+            moe_sc_.sorted_route  = ordered_w2 ? reinterpret_cast<int32_t*>(cm(m_routes)) : nullptr;
+            moe_sc_.w2_partials   = ordered_w2 ? reinterpret_cast<float*>(cm(m_mid)) : nullptr;
+            moe_sc_.act_mid       = ordered_w2 ? nullptr : reinterpret_cast<__nv_bfloat16*>(cm(m_mid));
             moe_sc_.x_fp4_q       = cm(m_fp4q);
             moe_sc_.mid_fp4_q     = cm(m_fp4q); // Disjoint from x_fp4_q for race-free Fused W13->NVFP4 epilogue!
             moe_sc_.x_fp4_sf      = cm(m_fp4s);
@@ -2397,10 +2478,10 @@ private:
 
     void gather_prefill_emb_and_engram(
         const int32_t* token_ids, int T, int state_slot,
-        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr
+        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr, int out_off = 0
     ) {
         const auto* emb_tbl = reinterpret_cast<const uint16_t*>(weights_.host_embed_tokens);
-        uint16_t* emb_dst   = reinterpret_cast<uint16_t*>(h_emb_stage_);
+        uint16_t* emb_dst   = reinterpret_cast<uint16_t*>(h_emb_stage_) + out_off * HY4_HIDDEN;
         const EngramHist prev = engram_hist_[state_slot];
 
         // Precompute per-token visual embed index (so parallel workers copy directly into h_emb_stage_ with 0 GPU overhead!)
@@ -2432,11 +2513,11 @@ private:
                 int32_t t1_id = (t >= 1) ? token_ids[t - 1] : prev.last2[0];
                 int32_t t2_id = (t >= 2) ? token_ids[t - 2] : ((t == 1) ? prev.last2[0] : prev.last2[1]);
                 for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
-                    compute_token_engram_hashes(id, t1_id, t2_id, t, ei);
+                    compute_token_engram_hashes(id, t1_id, t2_id, t + out_off, ei);
                 }
             }
             for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
-                gather_engram_rows_range(ei, t0, t1);
+                gather_engram_rows_range(ei, t0 + out_off, t1 + out_off);
             }
         };
 
@@ -2482,7 +2563,8 @@ private:
     }
 
     // Prefill double-buffered overlapped Engram stage
-    void run_engram_stage_prefill(EngineContext& ctx, int ei, int T, cudaStream_t s, cudaStream_t copy_s) {
+    void run_engram_stage_prefill(EngineContext& ctx, int ei, int T,
+                                  std::span<const PrefillSegment> segments, cudaStream_t s, cudaStream_t copy_s) {
         const int slot = ei & 1;
         const auto& ew = weights_.engram[ei];
         MAGNON_CUDA_CHECK(cudaStreamWaitEvent(s, eng_ready_evt_[ei], 0));
@@ -2490,12 +2572,14 @@ private:
             d_eng_rows_[slot], d_eng_hashes_[slot],
             reinterpret_cast<const __nv_bfloat16*>(ew.lookup_gamma), d_eng_normed_, T, s
         );
-        hy4_bf16_linear_sm120(
-            ctx.streams, d_eng_normed_,
-            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_w),
-            reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_b),
-            d_eng_kv_, T, 5 * HY4_HIDDEN, HY4_ENGRAM_CONCAT_DIM, false, s
-        );
+        for (const auto [i, t, rows] : segments) {
+            hy4_bf16_linear_sm120(
+                ctx.streams, d_eng_normed_ + t * HY4_ENGRAM_CONCAT_DIM,
+                reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_w),
+                reinterpret_cast<const __nv_bfloat16*>(ew.kv_proj_b),
+                d_eng_kv_ + t * 5 * HY4_HIDDEN, rows, 5 * HY4_HIDDEN, HY4_ENGRAM_CONCAT_DIM, false, s
+            );
+        }
         hy4_engram_combine_sm120(
             d_eng_kv_, d_eng_hashes_[slot],
             reinterpret_cast<const __nv_bfloat16*>(ew.norm_key),
@@ -2584,16 +2668,64 @@ private:
         }
     }
 
+    // cuBLASLt plans and activation quantization depend on M. Project at
+    // each original M and combine only the independent expert assignments.
+    const __nv_bfloat16* grouped_mlp(EngineContext& ctx, const Hy4LayerWeights& lw, int l, int T,
+                                     std::span<const PrefillSegment> segments, cudaStream_t s) {
+        const auto& m = lw.moe;
+        for (const auto [i, t, rows] : segments) {
+            auto* x = d_x_ + t * HY4_HIDDEN;
+            if (l == 0) {
+                hy4_bf16_linear_sm120(ctx.streams, x, reinterpret_cast<const __nv_bfloat16*>(lw.l0_gu_w),
+                    nullptr, d_l0_gu_, rows, 2 * HY4_DENSE_INTER, HY4_HIDDEN, false, s);
+                hy4_silu_mul_sm120(d_l0_gu_, d_l0_act_, rows, HY4_DENSE_INTER, 0.0f, s);
+                hy4_bf16_linear_sm120(ctx.streams, d_l0_act_, reinterpret_cast<const __nv_bfloat16*>(lw.l0_down_w),
+                    nullptr, d_sub_out_ + t * HY4_HIDDEN, rows, HY4_HIDDEN, HY4_DENSE_INTER, false, s);
+            } else {
+                hy4_mxfp8_linear_sm120(ctx.streams, x, m.lat_down, d_x_lat_ + t * HY4_LATENT_DIM,
+                    nullptr, rows, moe_mxfp8_sc_, s);
+                if (rows > 128) {
+                    hy4_mxfp8_linear_prequant_sm120(ctx.streams, m.shared_gu,
+                        d_sh_gu_ + t * 2 * HY4_LATENT_DIM, rows, moe_mxfp8_sc_, s);
+                }
+                hy4_bf16_linear_sm120(ctx.streams, x, reinterpret_cast<const __nv_bfloat16*>(m.gate_w),
+                    nullptr, moe_sc_.router_logits + t * HY4_NUM_EXPERTS, rows, HY4_NUM_EXPERTS, HY4_HIDDEN, false, s);
+            }
+        }
+        if (l == 0) return reinterpret_cast<const __nv_bfloat16*>(lw.l0_post_fc2);
+        hy4_latent_moe_routed_sm120(ctx.streams, d_x_, d_x_lat_, m, d_routed_lat_, T,
+                                    false, moe_sc_, s, /*router_ready=*/true);
+        for (const auto [i, t, rows] : segments) {
+            auto* out = d_sub_out_ + t * HY4_HIDDEN;
+            auto* gu = d_sh_gu_ + t * 2 * HY4_LATENT_DIM;
+            hy4_mxfp8_linear_sm120(ctx.streams, d_routed_lat_ + t * HY4_LATENT_DIM, m.lat_up,
+                out, nullptr, rows, moe_mxfp8_sc_, s);
+            if (rows <= 128) {
+                hy4_mxfp8_linear_sm120(ctx.streams, d_x_ + t * HY4_HIDDEN, m.shared_gu,
+                    gu, nullptr, rows, moe_mxfp8_sc_, s);
+            }
+            hy4_mxfp8_silu_mul_linear_sm120(ctx.streams, gu, m.shared_down,
+                d_sh_out_, rows, moe_mxfp8_sc_, s);
+            hy4_add_inplace_sm120(out, d_sh_out_, rows * HY4_HIDDEN, s);
+        }
+        return reinterpret_cast<const __nv_bfloat16*>(m.combine_ln);
+    }
+
     void run_mla_prefill(
         EngineContext& ctx, int l, const Hy4LayerWeights& lw,
         int T, int past_len, int req_slot, int state_slot, bool capture_dfly, cudaStream_t s,
-        const int32_t* chunk_pos3d = nullptr
+        const int32_t* chunk_pos3d = nullptr, int row_offset = 0
     ) {
+        const auto* x = d_x_ + row_offset * HY4_HIDDEN;
+        auto* out = d_sub_out_ + row_offset * HY4_HIDDEN;
+        const auto* kv_slots = d_kv_slots_ + row_offset;
+        const auto* pos = d_pos_ + row_offset;
+        const auto* row_slots = d_row_req_slots_ + row_offset;
         const int H = lw.num_heads;
         const int end_len = past_len + T;
 
         hy4_bf16_linear_sm120(
-            ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.qkv_a_w),
+            ctx.streams, x, reinterpret_cast<const __nv_bfloat16*>(lw.qkv_a_w),
             nullptr, d_qkv_a_, T, 1600, HY4_HIDDEN, false, s
         );
         hy4_mla_qka_rmsnorm_sm120(
@@ -2615,7 +2747,7 @@ private:
                 hy4_swa_ring_unpack_sm120(ring, lin_kv, state_slot, past_len, s);
                 hy4_mla_rope_kv_write_sm120(
                     d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
-                    d_pos_, HY4_SWA_ROPE_THETA, T, H, true,
+                    pos, HY4_SWA_ROPE_THETA, T, H, true,
                     nullptr, nullptr, lin_kv + static_cast<size_t>(prev_n) * HY4_KV_CACHED_DIM,
                     nullptr, nullptr, s, chunk_pos3d, T
                 );
@@ -2629,7 +2761,7 @@ private:
                 hy4_swa_ring_unpack_sm120(ring, d_swa_lin_kv_, state_slot, past_len, s);
                 hy4_mla_rope_kv_write_sm120(
                     d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
-                    d_pos_, HY4_SWA_ROPE_THETA, T, H, true,
+                    pos, HY4_SWA_ROPE_THETA, T, H, true,
                     nullptr, nullptr, d_swa_lin_kv_ + static_cast<size_t>(prev_n) * HY4_KV_CACHED_DIM,
                     nullptr, nullptr, s, chunk_pos3d, T
                 );
@@ -2654,11 +2786,11 @@ private:
             const int32_t* pt_row = d_page_table_ + static_cast<int64_t>(req_slot) * max_pages_per_req_;
             hy4_mla_rope_kv_write_sm120(
                 d_q_full_, d_kv_lora_, d_qkv_a_ + 1536, 1600,
-                d_pos_, HY4_DSA_ROPE_THETA, T, H, false,
-                dsa_kv_pool_[di], d_kv_slots_, nullptr, nullptr, nullptr, s, chunk_pos3d, T
+                pos, HY4_DSA_ROPE_THETA, T, H, false,
+                dsa_kv_pool_[di], kv_slots, nullptr, nullptr, nullptr, s, chunk_pos3d, T
             );
             hy4_bf16_linear_sm120(
-                ctx.streams, d_x_, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.khw_proj),
+                ctx.streams, x, reinterpret_cast<const __nv_bfloat16*>(lw.indexer.khw_proj),
                 nullptr, d_idx_khw_, T, 144, HY4_HIDDEN, false, s
             );
             hy4_indexpool_update_prefill_sm120(
@@ -2678,12 +2810,12 @@ private:
                 hy4_indexpool_select_sm120(
                     need_scoring ? (d_idx_q_raw_ + static_cast<size_t>(t0) * HY4_IDX_HEADS * HY4_IDX_DIM) : nullptr,
                     d_idx_khw_ + static_cast<size_t>(t0) * 144,
-                    d_pos_ + t0, d_row_req_slots_, d_page_table_, max_pages_per_req_,
+                    pos + t0, row_slots, d_page_table_, max_pages_per_req_,
                     dsa_idx_k_[di], dsa_idx_s_[di],
                     d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
                     d_topk_slots_, d_topk_lens_, m, past_len + t0 + m, s,
                     /*same_req_slot=*/true,
-                    chunk_pos3d ? (chunk_pos3d + t0) : nullptr, T
+                    chunk_pos3d ? (chunk_pos3d + t0) : nullptr, T, nullptr, nullptr, ordered_dsa_
                 );
                 if (capture_dfly && df_i >= 0 && t0 + m == T) {
                     hy4_copy_prefill_dfly_topk_sm120(
@@ -2709,11 +2841,11 @@ private:
 
         if (T > 16) {
             // Opt-P5: Fused SigmoidMul -> MXFP8 Quant -> o_proj (saves 9.65 GB/chunk BF16 round-trip!)
-            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, nullptr, T, attn_mxfp8_sc_, s);
-            hy4_mxfp8_sigmoid_mul_linear_sm120(ctx.streams, d_attn_out_, d_gate_tmp_, lw.o_proj, d_sub_out_, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, x, lw.linear_gate, d_gate_tmp_, nullptr, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_sigmoid_mul_linear_sm120(ctx.streams, d_attn_out_, d_gate_tmp_, lw.o_proj, out, T, attn_mxfp8_sc_, s);
         } else {
-            hy4_mxfp8_linear_sm120(ctx.streams, d_x_, lw.linear_gate, d_gate_tmp_, d_attn_out_, T, attn_mxfp8_sc_, s);
-            hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, lw.o_proj, d_sub_out_, nullptr, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, x, lw.linear_gate, d_gate_tmp_, d_attn_out_, T, attn_mxfp8_sc_, s);
+            hy4_mxfp8_linear_sm120(ctx.streams, d_attn_out_, lw.o_proj, out, nullptr, T, attn_mxfp8_sc_, s);
         }
     }
 
@@ -2778,7 +2910,7 @@ private:
                 dsa_idx_k_[di], dsa_idx_s_[di],
                 d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
                 d_topk_slots_, d_topk_lens_, B, graph_seq_len, s,
-                false, nullptr, 0, d_mrope_deltas_, d_state_slots_
+                false, nullptr, 0, d_mrope_deltas_, d_state_slots_, ordered_dsa_
             );
             hy4_mla_decode_absorbed_sm120(
                 ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
@@ -2868,7 +3000,7 @@ private:
                 dsa_idx_k_[di], dsa_idx_s_[di],
                 d_idx_q_fp8_, d_idx_w_f32_, d_idx_scores_,
                 tk_out, tl_out, R, graph_seq_len, s,
-                false, nullptr, 0, d_mrope_deltas_, d_row_state_slots_
+                false, nullptr, 0, d_mrope_deltas_, d_row_state_slots_, ordered_dsa_
             );
             hy4_mla_decode_absorbed_sm120(
                 ctx.streams, d_q_full_, reinterpret_cast<const __nv_bfloat16*>(lw.kv_b_w), lw.sink,
@@ -2891,20 +3023,33 @@ private:
         EngineContext& ctx, const int32_t* token_ids, int T, int past_len,
         int req_slot, int state_slot, bool capture_dfly, cudaStream_t s,
         const int32_t* chunk_pos3d = nullptr,
-        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr
+        const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr,
+        const MagnonPrefillReq* group = nullptr, int group_size = 1
     ) {
-        gather_prefill_emb_and_engram(token_ids, T, state_slot, vis_embeds, vis_rem, out_vis_used);
-
-        if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
-            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_kv_slots_, token_ids, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            sm89::suffix_append_prefill_sm89(suffix_ws_, state_slot, past_len, d_kv_slots_, T, s);
+        std::array<PrefillSegment, kHy4Group> layout;
+        const int single_rows = T;
+        T = 0;
+        for (int i = 0; i < group_size; ++i) {
+            const int rows = group ? group[i].num_new_tokens : single_rows;
+            layout[i] = {i, T, rows};
+            T += rows;
         }
-
-        const int32_t* pt_row = d_page_table_ + static_cast<int64_t>(req_slot) * max_pages_per_req_;
-        hy4_build_kv_slots_prefill_sm120(pt_row, d_kv_slots_, d_pos_, T, past_len, s);
-        std::vector<int32_t> h_rs(std::min(T, HY4_ATTN_TILE), req_slot);
+        const std::span<const PrefillSegment> segments(layout.data(), group_size);
+        std::vector<int32_t> h_rs(std::min(T, HY4_ATTN_TILE));
+        for (const auto [i, t, rows] : segments) {
+            const int rs = group ? group[i].req_slot : req_slot;
+            const int ss = group ? group[i].mamba_slot : state_slot;
+            const auto* ids = group ? group[i].token_ids : token_ids;
+            gather_prefill_emb_and_engram(ids, rows, ss, vis_embeds, vis_rem, out_vis_used, t);
+            if (enable_suffix_draft_ && suffix_ws_.hist_buf) {
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_kv_slots_ + t, ids, rows * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                sm89::suffix_append_prefill_sm89(suffix_ws_, ss, past_len, d_kv_slots_ + t, rows, s);
+            }
+            const auto* pt = d_page_table_ + static_cast<int64_t>(rs) * max_pages_per_req_;
+            hy4_build_kv_slots_prefill_sm120(pt, d_kv_slots_ + t, d_pos_ + t, rows, past_len, s);
+            std::fill_n(h_rs.data() + t, std::min(rows, HY4_ATTN_TILE), rs);
+        }
         MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_row_req_slots_, h_rs.data(), h_rs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-
         MAGNON_CUDA_CHECK(cudaMemcpyAsync(
             d_x_, h_emb_stage_, static_cast<size_t>(T) * HY4_HIDDEN * sizeof(__nv_bfloat16),
             cudaMemcpyHostToDevice, s
@@ -2918,30 +3063,40 @@ private:
         for (int l = 0; l < HY4_NUM_LAYERS; ++l) {
             const auto& lw = weights_.layers[l];
             if (lw.engram_idx >= 0) {
-                run_engram_stage_prefill(ctx, lw.engram_idx, T, s, copy_s);
+                run_engram_stage_prefill(ctx, lw.engram_idx, T, segments, s, copy_s);
             }
             if (l == 0 || lw.engram_idx >= 0) {
-                hy4_ihc_pre_norm_sm120(
-                    d_res4_, lw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(lw.in_ln),
-                    d_x_, d_post_g0_, T, HY4_RMS_EPS, s
+                for (const auto [i, t, rows] : segments) {
+                    hy4_ihc_pre_norm_sm120(
+                        d_res4_ + t * HY4_HC_FLAT, lw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(lw.in_ln),
+                        d_x_ + t * HY4_HIDDEN, d_post_g0_ + t * 4, rows, HY4_RMS_EPS, s
+                    );
+                }
+            }
+            for (const auto [i, t, rows] : segments) {
+                run_mla_prefill(ctx, l, lw, rows, past_len,
+                    group ? group[i].req_slot : req_slot, group ? group[i].mamba_slot : state_slot,
+                    capture_dfly, s, chunk_pos3d, t);
+            }
+
+            for (const auto [i, t, rows] : segments) {
+                hy4_ihc_post_pre_norm_sm120(
+                    d_sub_out_ + t * HY4_HIDDEN, reinterpret_cast<const __nv_bfloat16*>(lw.post_proj_ln), d_post_g0_ + t * 4,
+                    d_res4_ + t * HY4_HC_FLAT, lw.hc_mlp, reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_ln),
+                    d_x_ + t * HY4_HIDDEN, d_post_g1_ + t * 4, rows, HY4_RMS_EPS, s
                 );
             }
-            run_mla_prefill(ctx, l, lw, T, past_len, req_slot, state_slot, capture_dfly, s, chunk_pos3d);
-
-            hy4_ihc_post_pre_norm_sm120(
-                d_sub_out_, reinterpret_cast<const __nv_bfloat16*>(lw.post_proj_ln), d_post_g0_,
-                d_res4_, lw.hc_mlp, reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_ln),
-                d_x_, d_post_g1_, T, HY4_RMS_EPS, s
-            );
-            const __nv_bfloat16* mlp_out_ln = run_mlp_stage(ctx, l, lw, T, s);
+            const auto* mlp_out_ln = group ? grouped_mlp(ctx, lw, l, T, segments, s) : run_mlp_stage(ctx, l, lw, T, s);
 
             if (l + 1 < HY4_NUM_LAYERS && weights_.layers[l + 1].engram_idx < 0) {
                 const auto& nlw = weights_.layers[l + 1];
-                hy4_ihc_post_pre_norm_sm120(
-                    d_sub_out_, mlp_out_ln, d_post_g1_,
-                    d_res4_, nlw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(nlw.in_ln),
-                    d_x_, d_post_g0_, T, HY4_RMS_EPS, s
-                );
+                for (const auto [i, t, rows] : segments) {
+                    hy4_ihc_post_pre_norm_sm120(
+                        d_sub_out_ + t * HY4_HIDDEN, mlp_out_ln, d_post_g1_ + t * 4,
+                        d_res4_ + t * HY4_HC_FLAT, nlw.hc_attn, reinterpret_cast<const __nv_bfloat16*>(nlw.in_ln),
+                        d_x_ + t * HY4_HIDDEN, d_post_g0_ + t * 4, rows, HY4_RMS_EPS, s
+                    );
+                }
             } else {
                 hy4_ihc_post_sm120(d_sub_out_, mlp_out_ln, d_post_g1_, d_res4_, T, HY4_RMS_EPS, s);
             }
@@ -3008,6 +3163,10 @@ private:
     bool   enable_suffix_draft_ = true;
     int    suffix_min_match_  = 6;
     bool   force_w4a16_       = false;
+    bool   ordered_dsa_       = false;
+    bool   prefill_4x128_     = false;
+    bool   ragged_prefill_   = true;
+    bool   trace_prefill_    = false;
     bool   enable_cuda_graph_ = true;
     bool   uva_emb_registered_= false;
 

@@ -23,6 +23,14 @@
 
 namespace magnon::sm120 {
 
+bool hy4_fixed_lt_plan_sm120() {
+    static const bool fixed = [] {
+        const char* flag = std::getenv("MAGNON_HY4_FIXED_LT");
+        return flag && flag[0] == '1';
+    }();
+    return fixed;
+}
+
 namespace {
 
 static constexpr float kEps32   = 1.1920928955078125e-7f; // torch.finfo(float32).eps
@@ -43,21 +51,29 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float block_sum_256(float v, float* smem) {
+// Back-to-back reductions can start writing warp partials while other
+// warps are still reading the previous result. A separate broadcast slot
+// survives until the next reduction's first barrier.
+struct BlockSumScratch {
+    float partial[8];
+    float total;
+};
+
+__device__ __forceinline__ float block_sum_256(float v, BlockSumScratch& smem) {
     v = warp_sum(v);
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    if (lane == 0) smem[wid] = v;
+    if (lane == 0) smem.partial[wid] = v;
     __syncthreads();
-    float tot = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+    float tot = (threadIdx.x < 8) ? smem.partial[threadIdx.x] : 0.0f;
     if (wid == 0) {
         tot += __shfl_xor_sync(0xffffffffu, tot, 4);
         tot += __shfl_xor_sync(0xffffffffu, tot, 2);
         tot += __shfl_xor_sync(0xffffffffu, tot, 1);
-        if (lane == 0) smem[0] = tot;
+        if (lane == 0) smem.total = tot;
     }
     __syncthreads();
-    return smem[0];
+    return smem.total;
 }
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
@@ -719,7 +735,7 @@ __global__ void __launch_bounds__(256) hy4_ihc_post_k(
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
 
     const uint2* out_u2 = reinterpret_cast<const uint2*>(sub_out + static_cast<int64_t>(t) * 3072);
     float o_val[12];
@@ -783,10 +799,10 @@ __global__ void __launch_bounds__(256) hy4_ihc_head_norm_k(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     __shared__ float s_red[5][8];
     __shared__ float s_w[4];
-    __shared__ __nv_bfloat16 s_res[4 * 3072];
+    __shared__ alignas(16) __nv_bfloat16 s_res[4 * 3072];
 
     const uint2* res_g_u2 = reinterpret_cast<const uint2*>(res_4 + static_cast<int64_t>(t) * 12288);
     uint2* res_s_u2 = reinterpret_cast<uint2*>(s_res);
@@ -927,7 +943,7 @@ __global__ void __launch_bounds__(256) hy4_engram_combine_k(
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     __shared__ int s_live;
 
     if (tid == 0) {
@@ -2248,7 +2264,7 @@ static const LtPlan& get_lt_plan(
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_st);
         const bool can_tune = (found > 1) && (cap_st == cudaStreamCaptureStatusNone)
-                           && A_ptr && B_ptr && C_ptr && (M >= 256);
+                           && A_ptr && B_ptr && C_ptr && (M >= 256) && !hy4_fixed_lt_plan_sm120();
         if (can_tune) {
             cudaEvent_t ev0 = nullptr, ev1 = nullptr;
             cudaEventCreate(&ev0);
@@ -2294,7 +2310,7 @@ __global__ void __launch_bounds__(256) hy4_rmsnorm_k(
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     const __nv_bfloat16* xr = x + static_cast<int64_t>(t) * D;
     __nv_bfloat16* yr = y + static_cast<int64_t>(t) * D;
     float sq = 0.0f;
@@ -2317,7 +2333,7 @@ __global__ void __launch_bounds__(256) hy4_add_rmsnorm_k(
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     const __nv_bfloat16* ar = a + static_cast<int64_t>(t) * D;
     const __nv_bfloat16* br = b + static_cast<int64_t>(t) * D;
     __nv_bfloat16* yr = y + static_cast<int64_t>(t) * D;
@@ -2582,7 +2598,7 @@ __global__ void __launch_bounds__(256) hy4_concat_norm2_k(
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     const __nv_bfloat16* ar = a + static_cast<int64_t>(row) * a_row_stride;
     const __nv_bfloat16* br = b + static_cast<int64_t>(row) * D;
     __nv_bfloat16* dst = out + static_cast<int64_t>(row) * (2 * D);
@@ -2740,7 +2756,7 @@ __global__ void __launch_bounds__(256) hy4_rmsnorm_add_inplace_k(
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ BlockSumScratch smem;
     const __nv_bfloat16* sr = src + static_cast<int64_t>(t) * D;
     __nv_bfloat16* dr = dst_res + static_cast<int64_t>(t) * D;
     float sq = 0.0f;
