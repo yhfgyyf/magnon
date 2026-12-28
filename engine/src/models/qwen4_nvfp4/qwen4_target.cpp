@@ -72,6 +72,11 @@ Qwen4Runtime::~Qwen4Runtime() {
     if (h_suffix_all_skip)  { cudaFreeHost(h_suffix_all_skip);  h_suffix_all_skip  = nullptr; }
 }
 
+static bool unified_fp8_dense_enabled() {
+    const char* e = std::getenv("MAGNON_UNIFIED_FP8_DENSE");
+    return (e == nullptr) ? true : (std::atoi(e) != 0);
+}
+
 void Qwen4Runtime::pack_df11_weights(cudaStream_t stream) {
     if (df11_packed) return;
     const char* no_df11_env = std::getenv("MAGNON_NO_DF11");
@@ -82,9 +87,15 @@ void Qwen4Runtime::pack_df11_weights(cudaStream_t stream) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
+    const bool skip_unified_fp8 = unified_fp8_dense_enabled();
+    int skipped_fp8 = 0;
     std::vector<ir::LinearWeight*> targets;
     targets.reserve(384);
     auto push_if_valid = [&](ir::LinearWeight& lw) {
+        if (skip_unified_fp8 && lw.w8a16_fp8 != nullptr && lw.fp8_qweight != nullptr) {
+            ++skipped_fp8;
+            return;
+        }
         if (lw.raw_bf16.valid() && lw.fp8_b128 == nullptr &&
             lw.out_features > 0 && lw.in_features > 0 &&
             (lw.out_features & 7) == 0 && (lw.in_features & 63) == 0) {
@@ -153,8 +164,8 @@ void Qwen4Runtime::pack_df11_weights(cudaStream_t stream) {
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[magnon] Packed %d/%zu dense BF16 matrices -> DF11-EXPREL SM89 (%.2f GB -> %.2f GB, -24.9%%, 0 escapes) in %.1f ms\n",
-        packed_cnt, targets.size(), raw_bytes / 1e9, df11_bytes / 1e9, ms
+        "[magnon] Packed %d/%zu dense BF16 matrices -> DF11-EXPREL SM89 (%.2f GB -> %.2f GB, -24.9%%, 0 escapes, skipped %d unified-FP8) in %.1f ms\n",
+        packed_cnt, targets.size(), raw_bytes / 1e9, df11_bytes / 1e9, skipped_fp8, ms
     );
 }
 
@@ -303,8 +314,9 @@ void Qwen4Runtime::detach_freed_dense_bf16(const void* tmp_base, uint64_t tmp_by
         if (!lw.raw_bf16.ptr) return;
         const uintptr_t p = reinterpret_cast<uintptr_t>(lw.raw_bf16.ptr);
         if (p >= lo && p < hi) {
-            if (lw.df11_lut12 == nullptr) {
-                std::fprintf(stderr, "[magnon] FATAL: L%d %s in tmp dense arena without DF11 packed copy!\n", layer_id, tag);
+            const bool has_unified_fp8 = (lw.w8a16_fp8 != nullptr && lw.fp8_qweight != nullptr);
+            if (lw.df11_lut12 == nullptr && !has_unified_fp8) {
+                std::fprintf(stderr, "[magnon] FATAL: L%d %s in tmp dense arena without DF11 or unified FP8 packed copy!\n", layer_id, tag);
                 std::abort();
             }
             lw.raw_bf16.ptr = nullptr;
@@ -324,12 +336,13 @@ void Qwen4Runtime::detach_freed_dense_bf16(const void* tmp_base, uint64_t tmp_by
         check_detach(lw.moe.shared_gate_up,     "moe.shared_gate_up", l);
         check_detach(lw.moe.shared_down,        "moe.shared_down",    l);
     }
-    std::fprintf(stderr, "[magnon] Detached %d freed raw BF16 dense matrices (covered by W8A16 + DF11 + FP8-PC)\n", detached);
+    std::fprintf(stderr, "[magnon] Detached %d freed raw BF16 dense matrices (covered by %s)\n",
+                 detached, unified_fp8_dense_enabled() ? "Unified Row-Major FP8" : "W8A16 + DF11 + FP8-PC");
 }
 
 void Qwen4Runtime::pack_w8a16_weights(cudaStream_t stream) {
     if (w8a16_packed) return;
-    // Exact-Act W8A16 FP8 (M<=8 only in Sm89Backend -> +40-58% B=1 decode, 98.91% Top-1 / 0.0225 mean|dlp|). Toggle: MAGNON_W8A16_DENSE=0.
+    // Exact-Act W8A16 FP8 (M<=127 in Unified mode, M<=8 in legacy mode). Toggle: MAGNON_W8A16_DENSE=0.
     const char* env = std::getenv("MAGNON_W8A16_DENSE");
     const int mode = env ? std::atoi(env) : 2;
     if (mode <= 0) {
@@ -338,6 +351,7 @@ void Qwen4Runtime::pack_w8a16_weights(cudaStream_t stream) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
+    const bool unified_fp8 = unified_fp8_dense_enabled();
     std::vector<ir::LinearWeight*> targets;
     targets.reserve(160);
     auto push_if = [&](ir::LinearWeight& lw) {
@@ -359,28 +373,48 @@ void Qwen4Runtime::pack_w8a16_weights(cudaStream_t stream) {
     }
 
     uint64_t total_bytes = 0;
+    size_t aliased_cnt = 0;
     for (auto* lw : targets) {
+        if (unified_fp8 && lw->fp8_qweight != nullptr && lw->fp8_w_scale != nullptr) {
+            ++aliased_cnt;
+            continue;
+        }
         total_bytes = hal::align_up(total_bytes, 256) + sm89::w8a16_fp8_tile_bytes(static_cast<int>(lw->out_features), static_cast<int>(lw->in_features));
         total_bytes = hal::align_up(total_bytes, 256) + static_cast<uint64_t>(lw->out_features) * sizeof(float);
     }
-    total_bytes = hal::align_up(total_bytes, 4096);
-    w8a16_arena.reserve(total_bytes);
+    if (total_bytes > 0) {
+        total_bytes = hal::align_up(total_bytes, 4096);
+        w8a16_arena.reserve(total_bytes);
+    }
     w8a16_weights.resize(targets.size());
     for (size_t i = 0; i < targets.size(); ++i) {
         auto* lw = targets[i];
         int N = static_cast<int>(lw->out_features);
         int K = static_cast<int>(lw->in_features);
-        void* tbuf = w8a16_arena.alloc(sm89::w8a16_fp8_tile_bytes(N, K), 256);
-        float* sbuf = reinterpret_cast<float*>(w8a16_arena.alloc(static_cast<uint64_t>(N) * sizeof(float), 256));
-        sm89::w8a16_fp8_pack_sm89(lw->raw_bf16.as<__nv_bfloat16>(), w8a16_weights[i], tbuf, sbuf, N, K, stream);
+        if (unified_fp8 && lw->fp8_qweight != nullptr && lw->fp8_w_scale != nullptr) {
+            auto& out = w8a16_weights[i];
+            out = sm89::W8A16Fp8Weight{};
+            out.tiles     = const_cast<uint8_t*>(lw->fp8_qweight);
+            out.w_scale   = const_cast<float*>(lw->fp8_w_scale);
+            out.N         = N;
+            out.K         = K;
+            out.row_major = true;
+            out.ready     = true;
+        } else {
+            void* tbuf = w8a16_arena.alloc(sm89::w8a16_fp8_tile_bytes(N, K), 256);
+            float* sbuf = reinterpret_cast<float*>(w8a16_arena.alloc(static_cast<uint64_t>(N) * sizeof(float), 256));
+            sm89::w8a16_fp8_pack_sm89(lw->raw_bf16.as<__nv_bfloat16>(), w8a16_weights[i], tbuf, sbuf, N, K, stream);
+        }
         lw->w8a16_fp8 = &w8a16_weights[i];
     }
-    MAGNON_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (total_bytes > 0) {
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     w8a16_packed = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[magnon] Packed %zu dense weights -> Exact-Act W8A16 FP8 SM89 (%.2f GB) in %.1f ms\n",
-        targets.size(), total_bytes / 1e9, ms
+        "[magnon] Packed %zu dense weights -> Exact-Act W8A16 FP8 SM89 (%.2f GB extra VRAM, %zu zero-copy row-major aliases) in %.1f ms\n",
+        targets.size(), total_bytes / 1e9, aliased_cnt, ms
     );
 }
 

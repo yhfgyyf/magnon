@@ -2,12 +2,14 @@
 #include "magnon/kernels/df11_sm89.hpp"
 #include "magnon/kernels/hc_sm89.hpp"
 #include "magnon/hal/device.hpp"
+#include "magnon/models/qwen4_model.hpp"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -172,6 +174,118 @@ int main() {
         cudaFree(dH); cudaFree(dXn); cudaFree(dOdf);
     }
 
+    // ========================================================================
+    // Unified Row-Major W8A16 FP8 vs Tiled W8A16 FP8 & DF11 Parity + Cold-DRAM Speed
+    // ========================================================================
+    std::printf("\n=== W8A16 Row-Major vs Tiled & DF11 (M=1..192, ALL Qwen4 Shapes) ===\n");
+    uint8_t *dW8Tile = nullptr, *dW8Rm = nullptr;
+    float *dW8TileS = nullptr, *dW8RmS = nullptr;
+    __nv_bfloat16 *dY_w8t = nullptr, *dY_w8r = nullptr;
+    uint32_t *dSkCnt = nullptr;
+    cudaMalloc(&dW8Tile, magnon::sm89::w8a16_fp8_tile_bytes(max_N, max_K));
+    cudaMalloc(&dW8Rm,   static_cast<size_t>(max_N) * max_K);
+    cudaMalloc(&dW8TileS, static_cast<size_t>(max_N) * sizeof(float));
+    cudaMalloc(&dW8RmS,   static_cast<size_t>(max_N) * sizeof(float));
+    cudaMalloc(&dY_w8t,  static_cast<size_t>(max_M) * max_N * 2);
+    cudaMalloc(&dY_w8r,  static_cast<size_t>(max_M) * max_N * 2);
+    cudaMalloc(&dSkCnt,  4096 * sizeof(uint32_t));
+    cudaMemset(dSkCnt, 0, 4096 * sizeof(uint32_t));
+
+    std::vector<Case> w8_cases = {
+        {1, 12352, 2048}, {8, 12352, 2048}, {16, 12352, 2048}, {32, 12352, 2048}, {64, 12352, 2048}, {80, 12352, 2048}, {96, 12352, 2048}, {127, 12352, 2048}, {192, 12352, 2048},
+        {1, 9216, 2048},  {8, 9216, 2048},  {16, 9216, 2048},  {64, 9216, 2048},  {80, 9216, 2048},  {112, 9216, 2048}, {127, 9216, 2048},
+        {1, 2048, 4096},  {8, 2048, 4096},  {12, 2048, 4096},  {16, 2048, 4096},  {24, 2048, 4096},  {64, 2048, 4096},  {80, 2048, 4096},  {127, 2048, 4096}, {192, 2048, 4096},
+        {1, 1024, 2048},  {8, 1024, 2048},  {16, 1024, 2048},  {64, 1024, 2048},  {80, 1024, 2048},  {127, 1024, 2048},
+        {1, 2048, 512},   {8, 2048, 512},   {16, 2048, 512},   {64, 2048, 512},   {80, 2048, 512},   {127, 2048, 512},
+    };
+
+    for (auto c : w8_cases) {
+        std::vector<__nv_bfloat16> hX((size_t)c.M * c.K);
+        std::vector<__nv_bfloat16> hW((size_t)c.N * c.K);
+        for (auto& v : hX) v = __float2bfloat16_rn(nd(rng));
+        for (auto& v : hW) v = __float2bfloat16_rn(nd(rng));
+        cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dW, hW.data(), hW.size() * 2, cudaMemcpyHostToDevice);
+
+        magnon::sm89::Df11Lut12Weight dw{};
+        magnon::sm89::df11_lut12_pack_sm89(dW, dw, dTiles, dEb, c.N, c.K, 0);
+
+        magnon::sm89::W8A16Fp8Weight w8t{};
+        magnon::sm89::w8a16_fp8_pack_sm89(dW, w8t, dW8Tile, dW8TileS, c.N, c.K, 0);
+
+        magnon::qwen4::launch_quant_bf16_to_fp8_pc(dW, dW8Rm, dW8RmS, c.N, c.K, 0);
+        magnon::sm89::W8A16Fp8Weight w8r{};
+        w8r.tiles = dW8Rm; w8r.w_scale = dW8RmS; w8r.N = c.N; w8r.K = c.K; w8r.row_major = true; w8r.ready = true;
+
+        ref_cublaslt_bf16(lt, ws, ws_bytes, dX, dW, dY_ref, c.M, c.N, c.K);
+        uint32_t* cnt = (c.M <= 8) ? dSkCnt : nullptr;
+        magnon::sm89::w8a16_fp8_gemm_sm89(dX, w8t, dY_w8t, ws, ws_bytes, c.M, 0, cnt);
+        magnon::sm89::w8a16_fp8_gemm_sm89(dX, w8r, dY_w8r, ws, ws_bytes, c.M, 0, cnt);
+        cudaDeviceSynchronize();
+
+        std::vector<__nv_bfloat16> hRef((size_t)c.M * c.N), hT((size_t)c.M * c.N), hR((size_t)c.M * c.N);
+        cudaMemcpy(hRef.data(), dY_ref, hRef.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hT.data(),   dY_w8t, hT.size() * 2,   cudaMemcpyDeviceToHost);
+        cudaMemcpy(hR.data(),   dY_w8r, hR.size() * 2,   cudaMemcpyDeviceToHost);
+
+        int bit_diff = 0;
+        float max_rm_vs_t = 0.0f;
+        double dot = 0.0, nref = 0.0, nrm = 0.0;
+        for (size_t i = 0; i < hRef.size(); ++i) {
+            uint16_t bt, br;
+            std::memcpy(&bt, &hT[i], 2);
+            std::memcpy(&br, &hR[i], 2);
+            if (bt != br) ++bit_diff;
+            float ft = __bfloat162float(hT[i]);
+            float fr = __bfloat162float(hR[i]);
+            float fa = __bfloat162float(hRef[i]);
+            max_rm_vs_t = std::max(max_rm_vs_t, std::fabs(ft - fr));
+            dot += (double)fa * fr; nref += (double)fa * fa; nrm += (double)fr * fr;
+        }
+        double cos_bf16 = dot / (std::sqrt(nref * nrm) + 1e-12);
+        // Note: atomic Split-K (M<=8) may sum partial splits in slightly different order across runs, so allow <=1 ULP if Split-K active
+        bool ok = (max_rm_vs_t <= 1e-3f) && (cos_bf16 > 0.9990) && ((c.M <= 8) || (bit_diff == 0));
+        if (!ok) {
+            std::printf("[W8A16 FAIL] M=%3d N=%5d K=%4d | rm_vs_tile max=%.6f bit_diff=%d | cos_bf16=%.6f\n",
+                        c.M, c.N, c.K, max_rm_vs_t, bit_diff, cos_bf16);
+            ++fails;
+            continue;
+        }
+
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        float tot_r = 0.0f, tot_t = 0.0f, tot_d = 0.0f;
+        const int ITERS = 10;
+        for (int i = 0; i < ITERS; ++i) {
+            cudaMemsetAsync(dFlush, i, 128ULL * 1024 * 1024, 0);
+            cudaEventRecord(e0, 0);
+            magnon::sm89::w8a16_fp8_gemm_sm89(dX, w8r, dY_w8r, ws, ws_bytes, c.M, 0, cnt);
+            cudaEventRecord(e1, 0);
+            cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1); tot_r += ms * 1000.0f;
+
+            cudaMemsetAsync(dFlush, i + 7, 128ULL * 1024 * 1024, 0);
+            cudaEventRecord(e0, 0);
+            magnon::sm89::w8a16_fp8_gemm_sm89(dX, w8t, dY_w8t, ws, ws_bytes, c.M, 0, cnt);
+            cudaEventRecord(e1, 0);
+            cudaEventSynchronize(e1);
+            cudaEventElapsedTime(&ms, e0, e1); tot_t += ms * 1000.0f;
+
+            cudaMemsetAsync(dFlush, i + 13, 128ULL * 1024 * 1024, 0);
+            cudaEventRecord(e0, 0);
+            magnon::sm89::df11_lut12_gemm_sm89(dX, dw, dY_df, ws, ws_bytes, c.M, 0, false, cnt);
+            cudaEventRecord(e1, 0);
+            cudaEventSynchronize(e1);
+            cudaEventElapsedTime(&ms, e0, e1); tot_d += ms * 1000.0f;
+        }
+        double us_r = tot_r / ITERS, us_t = tot_t / ITERS, us_d = tot_d / ITERS;
+        std::printf("[W8A16 PASS] M=%3d N=%5d K=%4d | bits=%d cos=%.5f | RM=%5.1fus vs Tile=%5.1fus (%+.1f%%) vs DF11=%5.1fus (%+.1f%%)\n",
+                    c.M, c.N, c.K, bit_diff, cos_bf16, us_r, us_t, (us_t / us_r - 1.0) * 100.0, us_d, (us_d / us_r - 1.0) * 100.0);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+
+    cudaFree(dW8Tile); cudaFree(dW8Rm); cudaFree(dW8TileS); cudaFree(dW8RmS);
+    cudaFree(dY_w8t); cudaFree(dY_w8r); cudaFree(dSkCnt);
     cudaFree(dFlush); cudaFree(dX); cudaFree(dW); cudaFree(dY_ref); cudaFree(dY_df);
     cudaFree(dTiles); cudaFree(dEb); cudaFree(ws); cublasLtDestroy(lt);
     std::printf("TOTAL FAILS: %d\n", fails);

@@ -72,14 +72,17 @@ void df11_lut12_hc_mix_up_fuse_sm89(
 // ============================================================================
 // Exact-Activation W8A16 FP8-E4M3 SM89 Tensor Core GEMM
 // - 100% EXACT BF16 activations (ZERO activation quantization!)
-// - Per-channel FP8 E4M3 weights in MMA-native (N8, K64) 512-byte tiles (-33% HBM vs DF11, -50% vs BF16!)
+// - Supports BOTH:
+//     1) row_major=true : zero-copy row-major [N, K] fp8_qweight shared with FP8-PC prefill (0 extra VRAM!)
+//     2) row_major=false: MMA-native (N8, K64) 512-byte tiles (-33% HBM vs DF11, -50% vs BF16)
 // - Decoded via native SM89 hardware cvt.rn.f16x2.e4m3x2 -> exact bf16x2 -> FP32-acc mma.m16n8k16!
 // ============================================================================
 struct W8A16Fp8Weight {
-    uint8_t* tiles   = nullptr; // [N/8, K/64, 512] GPU buffer
+    uint8_t* tiles   = nullptr; // [N/8, K/64, 512] tiled OR [N, K] row-major GPU buffer
     float*   w_scale = nullptr; // [N] FP32 per-channel scale
     int32_t  N = 0;
     int32_t  K = 0;
+    bool     row_major = false; // true => tiles points to row-major [N, K] fp8_qweight
     bool     ready = false;
 };
 

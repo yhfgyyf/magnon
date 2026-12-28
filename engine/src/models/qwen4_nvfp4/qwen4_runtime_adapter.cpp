@@ -210,9 +210,9 @@ MagnonStatus Qwen4RuntimeAdapter::finalize_load(EngineContext& ctx) {
         this->qwen4_rt->bind_weights(ctx.tensors);
         this->qwen4_rt->repack_moe_weights_inplace(ctx.streams.compute_main);
         this->qwen4_rt->pack_fp8_b128_weights(ctx.streams.compute_main);
-        this->qwen4_rt->pack_df11_weights(ctx.streams.compute_main);
-        this->qwen4_rt->pack_w8a16_weights(ctx.streams.compute_main);
         this->qwen4_rt->pack_fp8_prefill_weights(ctx.streams.compute_main);
+        this->qwen4_rt->pack_w8a16_weights(ctx.streams.compute_main);
+        this->qwen4_rt->pack_df11_weights(ctx.streams.compute_main);
 
         // Free redundant temporary raw BF16 dense arena (~2.82 GB) now that DF11 + W8A16 + FP8-PC are packed!
         if (ctx.gpu_dense_tmp_arena.capacity() > 0) {

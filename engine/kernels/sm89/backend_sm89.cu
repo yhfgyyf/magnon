@@ -432,10 +432,13 @@ public:
     ) override {
         static const bool no_df11 = (std::getenv("MAGNON_NO_DF11") != nullptr && std::atoi(std::getenv("MAGNON_NO_DF11")) != 0);
         static const int w8a16_max_m = []() {
-            const char* e = std::getenv("MAGNON_W8A16_MAX_M");
-            return e ? std::atoi(e) : 8;
+            if (const char* e = std::getenv("MAGNON_W8A16_MAX_M")) return std::atoi(e);
+            const char* u = std::getenv("MAGNON_UNIFIED_FP8_DENSE");
+            const bool unified = (u == nullptr) ? true : (std::atoi(u) != 0);
+            return unified ? 127 : 8;
         }();
-        if (M > 0 && M <= w8a16_max_m && w.w8a16_fp8 != nullptr) {
+        const bool must_avoid_raw = !w.raw_bf16.valid();
+        if (M > 0 && (M <= w8a16_max_m || (must_avoid_raw && w.df11_lut12 == nullptr)) && w.w8a16_fp8 != nullptr) {
             const auto* fw = reinterpret_cast<const magnon::sm89::W8A16Fp8Weight*>(w.w8a16_fp8);
             if (fw->ready) {
                 const bool use_m8_sk = (M <= 8 && streams.df11_sk_cnt(stream) != nullptr);
@@ -455,7 +458,6 @@ public:
             const char* e = std::getenv("MAGNON_DF11_MAX_M");
             return e ? std::atoi(e) : 96;
         }();
-        const bool must_avoid_raw = !w.raw_bf16.valid();
         if ((!no_df11 || must_avoid_raw) && M > 0 && (M <= df11_max_m || must_avoid_raw) && w.df11_lut12 != nullptr) {
             const auto* dw = reinterpret_cast<const magnon::sm89::Df11Lut12Weight*>(w.df11_lut12);
             // Cold-DRAM proven winner dispatch: DF11-EXPREL vs exhaustively-tuned LtPlanCache
