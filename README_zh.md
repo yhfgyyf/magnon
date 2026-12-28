@@ -224,16 +224,26 @@ Magnon 可在加载原版时量化稠密层，也可直接读取预量化权重�
 
 #### SM120 上的 Hy4 分段 Prefill
 
-短文本并发服务可同时开启 W2 有序归约、稀疏注意力同分时按位置排序、固定 cuBLASLt 算法选择和分段预填充。调度器将 **2–4 个独立且未命中缓存的文本段**合批，每段至少 17 个 token，合计最多 **512 个 token**。模型将路由专家合批计算，每条请求独立执行注意力和投影。
+短文本并发服务可同时开启 W2 有序归约、稀疏注意力同分时按位置排序、固定 cuBLASLt 算法选择和分段预填充。调度器将独立且未命中缓存的文本段合批，每段 17 到 512 个 token。`MAGNON_HY4_PREFILL_GROUP=N`（2 到 16）设置每批段数，每批最多 **N × 128 个 token**（下限为 512）。模型将路由专家合批计算，每条请求独立执行注意力和投影。
 
 ```bash
 MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1 \
-MAGNON_HY4_PREFILL_4X128=1 ./target/release/magnon serve \
+MAGNON_HY4_PREFILL_GROUP=16 ./target/release/magnon serve \
   --model-dir ./models/Hy4.1-flash-NVFP4-MXFP8 \
   --host 127.0.0.1 --port 30000
 ```
 
-设置 `MAGNON_HY4_TRACE_PREFILL=1` 可查看批量与分段长度。设置 `MAGNON_HY4_PREFILL_RAGGED=0` 可限定为仅合批 128 token 的末段。省略 `MAGNON_HY4_PREFILL_4X128` 即使用默认调度。
+设置 `MAGNON_HY4_TRACE_PREFILL=1` 可查看批量与分段长度。设置 `MAGNON_HY4_PREFILL_RAGGED=0` 可限定为仅合批 128 token 的末段。省略 `MAGNON_HY4_PREFILL_GROUP` 即使用默认调度。`MAGNON_HY4_PREFILL_4X128=1` 是每批 4 段的旧写法。
+
+#### SM120 上的 Hy4 解码选项
+
+以下开关默认关闭，可以互相组合，也可以与分段 Prefill 同时使用。
+
+| 变量 | 作用 |
+|---|---|
+| `MAGNON_HY4_DENSE_ALIGN=1` | 加快 17 到 128 行的 MXFP8 稠密层，结果逐位一致。 |
+| `MAGNON_HY4_VERIFY_TAU=<0..1>` | 只验证联合置信度达到阈值的前若干个 DFly2.1 草稿。整批共用一个阈值，置信度高的请求会得到更多验证行。建议从 `0.3` 开始，`0` 表示保留全部 8 行。 |
+| `MAGNON_HY4_MAX_DF_BATCH=<1..32>` | 仍使用 DFly2.1 起草的最大并发请求数（默认 `8`）。大于 8 时吞吐更高，但每个 token 在更宽的批次中计算，logits 与默认的单 token 路径有小幅差异。 |
 
 #### 常用启动参数（`magnon serve`）
 

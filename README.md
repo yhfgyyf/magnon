@@ -224,16 +224,26 @@ Magnon can quantize the dense layers during loading or stream a pre-quantized co
 
 #### Segmented Hy4 Prefill on SM120
 
-For concurrent short text requests, enable ordered W2 reductions, position-based sparse attention tie-breaking, a fixed cuBLASLt plan and segmented prefill together. The scheduler groups **2–4 independent uncached segments** of at least 17 tokens each, up to **512 tokens total**. The model batches routed experts and keeps attention and projections separate for each request.
+For concurrent short text requests, enable ordered W2 reductions, position-based sparse attention tie-breaking, a fixed cuBLASLt plan and segmented prefill together. The scheduler groups independent uncached segments of 17 to 512 tokens each. `MAGNON_HY4_PREFILL_GROUP=N` (2 to 16) sets the group size, and one group holds up to **N × 128 tokens** (at least 512). The model batches routed experts and keeps attention and projections separate for each request.
 
 ```bash
 MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1 \
-MAGNON_HY4_PREFILL_4X128=1 ./target/release/magnon serve \
+MAGNON_HY4_PREFILL_GROUP=16 ./target/release/magnon serve \
   --model-dir ./models/Hy4.1-flash-NVFP4-MXFP8 \
   --host 127.0.0.1 --port 30000
 ```
 
-Set `MAGNON_HY4_TRACE_PREFILL=1` to log batch sizes and segment lengths. Set `MAGNON_HY4_PREFILL_RAGGED=0` to group only 128-token final segments. Omit `MAGNON_HY4_PREFILL_4X128` for standard scheduling.
+Set `MAGNON_HY4_TRACE_PREFILL=1` to log batch sizes and segment lengths. Set `MAGNON_HY4_PREFILL_RAGGED=0` to group only 128-token final segments. Omit `MAGNON_HY4_PREFILL_GROUP` for standard scheduling. `MAGNON_HY4_PREFILL_4X128=1` is the earlier spelling of a group size of 4.
+
+#### Hy4 Decode Options on SM120
+
+These switches are off by default and can be combined with each other and with segmented prefill.
+
+| Variable | Effect |
+|---|---|
+| `MAGNON_HY4_DENSE_ALIGN=1` | Faster MXFP8 dense layers for 17 to 128 rows. Results are bit-identical. |
+| `MAGNON_HY4_VERIFY_TAU=<0..1>` | Verify only the leading DFly2.1 drafts whose joint confidence reaches this threshold. One threshold for the whole batch gives more verify rows to the more confident requests. `0.3` is a good start, and `0` keeps all 8 rows. |
+| `MAGNON_HY4_MAX_DF_BATCH=<1..32>` | Highest number of concurrent requests that still use DFly2.1 drafting (default `8`). Above 8 it raises throughput but computes each token in a wider batch, so logits differ slightly from the default single-token path. |
 
 #### Common CLI Flags (`magnon serve`)
 

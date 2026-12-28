@@ -1448,6 +1448,12 @@ __device__ __forceinline__ void ops_cp_async_cg_16(void* dst_smem, const void* s
     }
 }
 
+// Four-byte form for the block scales. The caller commits the group.
+__device__ __forceinline__ void ops_cp_async_4(void* dst_smem, const void* src_gmem) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_addr), "l"(src_gmem) : "memory");
+}
+
 __device__ __forceinline__ void ops_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
 ) {
@@ -1467,15 +1473,21 @@ __device__ __forceinline__ void ops_ldmatrix_x2(
 // High-Occupancy 2-Stage cp.async SMEM-Cooperative SM120 MXFP8 Split-K GEMM (17 <= M <= 128):
 //   - N_TILE=16 (M_TILE=32, 128t, 12.5 KB) or N_TILE=32 (M_TILE=64, 256t = 2 N-warps x 4 M-warps, 24.5 KB -> 2x less X L2 traffic!)
 //   - 128-bit coalesced cp.async.cg.16 into XOR-swizzled SMEM + ldmatrix.x4 -> mxf8f6f4.m16n8k32 -> 80-92% GDDR7 BW!
-template <int M_TILE, int N_WARPS, bool SPLIT_K_BARRIER, bool FUSE_SIGMOID_MUL, bool X_SF_SWIZZLED = false>
+// ALIGNED (Hy4Mxfp8Scratch::align) loads the block scales with cp.async too, so the
+// double buffer is never blocked by a synchronous LDG. It also separates the n_slices
+// partial sums that define the rounding from the split_k CTAs that compute them. Each
+// CTA walks n_slices / split_k consecutive slices and restarts its accumulators at every
+// slice boundary. Partials are added in the same order, so the output is bit-exact for
+// every split_k that divides n_slices.
+template <int M_TILE, int N_WARPS, bool SPLIT_K_BARRIER, bool FUSE_SIGMOID_MUL, bool X_SF_SWIZZLED = false, bool ALIGNED = false>
 __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k(
     const uint8_t* __restrict__ X_q,       // [M, K] FP8-E4M3
     const uint8_t* __restrict__ X_sf,      // [M, K/32] linear UE8M0 (or 128x4 swizzled)
     const uint8_t* __restrict__ W_q,       // [N, K] FP8-E4M3
     const uint8_t* __restrict__ W_sf,      // [N, K/32] 128x4 swizzled UE8M0
     __nv_bfloat16* __restrict__ Y,         // [M, N]
-    float*         __restrict__ part_buf,  // [split_k, M, N] FP32 (when SPLIT_K_BARRIER)
-    int M, int N, int K, int split_k
+    float*         __restrict__ part_buf,  // [n_slices, M, N] FP32 (when SPLIT_K_BARRIER)
+    int M, int N, int K, int split_k, int n_slices // n_slices == split_k unless ALIGNED
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int N_TILE = N_WARPS * 16;   // 16 (N_WARPS=1) or 32 (N_WARPS=2)
@@ -1496,9 +1508,11 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
     const int k_u4  = K >> 4;
     const int k_blk = K >> 5;
     const int total_k128  = K >> 7;
-    const int k128_per_sp = (total_k128 + split_k - 1) / split_k;
-    const int sp_lo       = blockIdx.y * k128_per_sp;
-    const int sp_hi       = min(total_k128, sp_lo + k128_per_sp);
+    const int k128_per_sl = (total_k128 + n_slices - 1) / n_slices;
+    const int sl_per_cta  = ALIGNED ? n_slices / split_k : 1;
+    const int sl_lo       = blockIdx.y * sl_per_cta;
+    const int sp_lo       = sl_lo * k128_per_sl;
+    const int sp_hi       = min(total_k128, sp_lo + sl_per_cta * k128_per_sl);
     const int num_kc      = max(0, sp_hi - sp_lo);
 
     __shared__ __align__(16) uint4    s_w[2][N_TILE][8];  // 4 KB (N16) / 8 KB (N32)
@@ -1530,7 +1544,9 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
         }
         const int blk0 = kc << 2;
         if (tid < N_TILE) {
-            s_wsf[stage][tid] = *reinterpret_cast<const uint32_t*>(W_sf + swizzle_128x4_off(n0_blk + tid, blk0, k_blk));
+            const uint8_t* src = W_sf + swizzle_128x4_off(n0_blk + tid, blk0, k_blk);
+            if constexpr (ALIGNED) ops_cp_async_4(&s_wsf[stage][tid], src);
+            else s_wsf[stage][tid] = *reinterpret_cast<const uint32_t*>(src);
         }
         if (tid < M_TILE) {
             const int gm = m_base + tid;
@@ -1538,7 +1554,8 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
                 const int64_t off = X_SF_SWIZZLED
                     ? swizzle_128x4_off(gm, blk0, k_blk)
                     : (static_cast<int64_t>(gm) * k_blk + blk0);
-                s_xsf[stage][tid] = __ldg(reinterpret_cast<const uint32_t*>(X_sf + off));
+                if constexpr (ALIGNED) ops_cp_async_4(&s_xsf[stage][tid], X_sf + off);
+                else s_xsf[stage][tid] = __ldg(reinterpret_cast<const uint32_t*>(X_sf + off));
             } else {
                 s_xsf[stage][tid] = 0x7F7F7F7Fu;
             }
@@ -1551,6 +1568,39 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
     for (int ms = 0; ms < MS_W; ++ms) {
         c0[ms] = 0.0f; c1[ms] = 0.0f; c2[ms] = 0.0f; c3[ms] = 0.0f;
     }
+
+    // One CTA per tile keeps the running total of its slices in registers.
+    float r0[MS_W], r1[MS_W], r2[MS_W], r3[MS_W];
+    #pragma unroll
+    for (int ms = 0; ms < MS_W; ++ms) {
+        r0[ms] = 0.0f; r1[ms] = 0.0f; r2[ms] = 0.0f; r3[ms] = 0.0f;
+    }
+    // Stores one element per accumulator: a partial of slice sl, or the final value.
+    auto store_elem = [&](int sl, int gm, int gn, float val) {
+        if (SPLIT_K_BARRIER) {
+            part_buf[(static_cast<int64_t>(sl) * M + gm) * N + gn] = val;
+        } else {
+            const int64_t idx = static_cast<int64_t>(gm) * N + gn;
+            if (FUSE_SIGMOID_MUL) Y[idx] = __float2bfloat16(__bfloat162float(Y[idx]) * fast_sigmoid(val));
+            else                  Y[idx] = __float2bfloat16(val);
+        }
+    };
+    auto store_all = [&](int sl, const float* v0, const float* v1, const float* v2, const float* v3) {
+        #pragma unroll
+        for (int ms = 0; ms < MS_W; ++ms) {
+            const int gm0 = m_base + m_wid * (MS_W * 8) + ms * 8 + t4 * 2;
+            const int gm1 = gm0 + 1;
+            if (gm0 < M) {
+                store_elem(sl, gm0, n0 + gid,     v0[ms]);
+                store_elem(sl, gm0, n0 + gid + 8, v2[ms]);
+            }
+            if (gm1 < M) {
+                store_elem(sl, gm1, n0 + gid,     v1[ms]);
+                store_elem(sl, gm1, n0 + gid + 8, v3[ms]);
+            }
+        }
+    };
+    int slice = sl_lo, slice_left = k128_per_sl;
 
     if (num_kc > 0) issue_ktile(0, sp_lo);
 
@@ -1627,35 +1677,26 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
                 );
             }
         }
+        if constexpr (ALIGNED) {
+            if (--slice_left == 0 || it + 1 == num_kc) {
+                if constexpr (SPLIT_K_BARRIER) store_all(slice, c0, c1, c2, c3);
+                #pragma unroll
+                for (int ms = 0; ms < MS_W; ++ms) {
+                    if constexpr (!SPLIT_K_BARRIER) {
+                        r0[ms] += c0[ms]; r1[ms] += c1[ms]; r2[ms] += c2[ms]; r3[ms] += c3[ms];
+                    }
+                    c0[ms] = 0.0f; c1[ms] = 0.0f; c2[ms] = 0.0f; c3[ms] = 0.0f;
+                }
+                ++slice;
+                slice_left = k128_per_sl;
+            }
+        }
         if (it + 1 < num_kc) __syncthreads();
     }
 
     // Direct store per warp (ZERO in-CTA warp reduction!)
-    auto store_elem = [&](int gm, int gn, float val) {
-        if constexpr (SPLIT_K_BARRIER) {
-            part_buf[(static_cast<int64_t>(blockIdx.y) * M + gm) * N + gn] = val;
-        } else {
-            const int64_t idx = static_cast<int64_t>(gm) * N + gn;
-            if constexpr (FUSE_SIGMOID_MUL) {
-                Y[idx] = __float2bfloat16(__bfloat162float(Y[idx]) * fast_sigmoid(val));
-            } else {
-                Y[idx] = __float2bfloat16(val);
-            }
-        }
-    };
-    #pragma unroll
-    for (int ms = 0; ms < MS_W; ++ms) {
-        const int gm0 = m_base + m_wloc + ms * 8 + t4 * 2;
-        const int gm1 = gm0 + 1;
-        if (gm0 < M) {
-            store_elem(gm0, n0 + gid,     c0[ms]);
-            store_elem(gm0, n0 + gid + 8, c2[ms]);
-        }
-        if (gm1 < M) {
-            store_elem(gm1, n0 + gid,     c1[ms]);
-            store_elem(gm1, n0 + gid + 8, c3[ms]);
-        }
-    }
+    if constexpr (!ALIGNED)              store_all(sl_lo, c0, c1, c2, c3);
+    else if constexpr (!SPLIT_K_BARRIER) store_all(0, r0, r1, r2, r3);
 
     if constexpr (SPLIT_K_BARRIER) {
         __threadfence();
@@ -1676,7 +1717,7 @@ __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_m
                 if (gm < M) {
                     float tot = 0.0f;
                     const int64_t base_col = static_cast<int64_t>(gm) * N + (n0_blk + out_r);
-                    for (int sp = 0; sp < split_k; ++sp) {
+                    for (int sp = 0; sp < n_slices; ++sp) {
                         tot += ld_cg_f32(&part_buf[static_cast<int64_t>(sp) * M * N + base_col]);
                     }
                     if constexpr (FUSE_SIGMOID_MUL) {
@@ -2794,8 +2835,9 @@ __global__ void __launch_bounds__(512, 1) hy4_verify_w8_k(
     const Hy4SampleCfg* __restrict__ cfg,         // [B]
     const int32_t*      __restrict__ step,        // [B]
     Hy4VerifyOut*       __restrict__ out,         // [B]
-    int V
+    int V, const int32_t* __restrict__ verify_len // optional [B]
 ) {
+    const int L = verify_len ? verify_len[blockIdx.x] : 8;
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
@@ -2861,7 +2903,7 @@ __global__ void __launch_bounds__(512, 1) hy4_verify_w8_k(
                     out[b].accepted_tokens[k]   = wi;
                     out[b].accepted_logprobs[k] = 0.0f;
                     out[b].num_accepted = k + 1;
-                    if (k == 7 || wi != verify_toks[b * 8 + k + 1]) s_stop = 1;
+                    if (k + 1 >= L || wi != verify_toks[b * 8 + k + 1]) s_stop = 1;
                 }
             }
         }
@@ -2906,7 +2948,7 @@ __global__ void __launch_bounds__(512, 1) hy4_verify_w8_k(
                     out[b].top_logprobs[k][0] = lp;
                 }
                 out[b].num_accepted = k + 1;
-                if (k == 7 || argmax_id != verify_toks[b * 8 + k + 1]) {
+                if (k + 1 >= L || argmax_id != verify_toks[b * 8 + k + 1]) {
                     s_stop = 1;
                 }
             }
@@ -2914,9 +2956,9 @@ __global__ void __launch_bounds__(512, 1) hy4_verify_w8_k(
         } else {
             uint64_t s0 = c.seed ^ (static_cast<uint64_t>(step[b] + k) * 0x9E3779B97F4A7C15ULL)
                         ^ (static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL);
-            const int32_t draft_tok = (k < 7) ? verify_toks[b * 8 + k + 1] : -1;
+            const int32_t draft_tok = (k + 1 < L) ? verify_toks[b * 8 + k + 1] : -1;
             int accept_d = 0;
-            if (k < 7 && draft_tok >= 0 && draft_tok < V) {
+            if (k + 1 < L && draft_tok >= 0 && draft_tok < V) {
                 float p_d = __expf(row[draft_tok] * inv_temp - lse);
                 uint64_t z = s0 ^ 0xD1B54A32D192ED03ULL;
                 z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -2941,7 +2983,7 @@ __global__ void __launch_bounds__(512, 1) hy4_verify_w8_k(
                 float best_g = -1e38f;
                 int32_t best_gi = argmax_id;
                 for (int i = tid; i < V; i += 512) {
-                    if (k < 7 && i == draft_tok) continue;
+                    if (k + 1 < L && i == draft_tok) continue;
                     uint64_t z = s0 + static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL;
                     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
                     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
@@ -3200,23 +3242,39 @@ static inline int hy4_mxfp8_choose_splitk(int64_t N, int64_t K, int M, bool has_
     return 1;
 }
 
+// CTAs that share the n_slices partial sums of one output tile (17 <= M <= 128).
+// Must divide n_slices. Measured on 188 SMs: up to K = 3072 a cross-CTA reduction
+// costs more than the extra CTAs save. On o_proj, 6 slices on 96 tiles are 576 CTAs,
+// 12 more than fit in one wave at 3 per SM.
+static int hy4_mxfp8_cta_split(int64_t K, int M, int n_slices) {
+    if (K <= 1536 || (K <= 3072 && M > 32)) return 1;
+    if (M > 32 && M <= 64 && n_slices == 6) return 3;
+    return n_slices;
+}
+
 template <bool X_SF_SWIZZLED>
 static void launch_mxfp8_w8a8_mxf8tc(
     const uint8_t* x_q, const uint8_t* x_sf,
     const models::Hy4Mxfp8Weight& w,
     __nv_bfloat16* dst, float* part_buf,
-    bool fuse_sigmoid_mul, int M, int split_k, cudaStream_t stream
+    bool fuse_sigmoid_mul, int M, int split_k, bool align, cudaStream_t stream
 ) {
     const int64_t N = w.N;
     const int64_t K = w.K;
     const bool use_n32 = (M > 32) && ((N % 32) == 0);
     const int grid_x = static_cast<int>(N / (use_n32 ? 32 : 16));
     const int grid_z = (M <= 64) ? 1 : ((M + 63) / 64);
-    dim3 grid(grid_x, split_k, grid_z);
+    const int k128 = static_cast<int>(K >> 7);
+    // The aligned walk assumes that every slice holds at least one tile.
+    const bool aligned = align && M > 16 &&
+                         (split_k - 1) * ((k128 + split_k - 1) / split_k) < k128;
+    const int ctas = aligned ? hy4_mxfp8_cta_split(K, M, split_k) : split_k;
+    dim3 grid(grid_x, ctas, grid_z);
 
-    auto dispatch_slices = [&](auto tag_sk, auto tag_sig) {
+    auto dispatch_slices = [&](auto tag_sk, auto tag_sig, auto tag_al) {
         constexpr bool SK  = decltype(tag_sk)::value;
         constexpr bool SIG = decltype(tag_sig)::value;
+        constexpr bool AL  = decltype(tag_al)::value;
         if (M <= 8) {
             hy4_mxfp8_gemv_w8a8_mxf8tc_k<1, SK, SIG, X_SF_SWIZZLED><<<grid, 128, 0, stream>>>(
                 x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, split_k
@@ -3226,25 +3284,29 @@ static void launch_mxfp8_w8a8_mxf8tc(
                 x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, split_k
             );
         } else if (M <= 32) {
-            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<32, 1, SK, SIG, X_SF_SWIZZLED><<<grid, 128, 0, stream>>>(
-                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, split_k
+            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<32, 1, SK, SIG, X_SF_SWIZZLED, AL><<<grid, 128, 0, stream>>>(
+                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, ctas, split_k
             );
         } else if (use_n32) {
-            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<64, 2, SK, SIG, X_SF_SWIZZLED><<<grid, 256, 0, stream>>>(
-                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, split_k
+            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<64, 2, SK, SIG, X_SF_SWIZZLED, AL><<<grid, 256, 0, stream>>>(
+                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, ctas, split_k
             );
         } else {
-            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<64, 1, SK, SIG, X_SF_SWIZZLED><<<grid, 128, 0, stream>>>(
-                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, split_k
+            hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k<64, 1, SK, SIG, X_SF_SWIZZLED, AL><<<grid, 128, 0, stream>>>(
+                x_q, x_sf, w.qdata, w.sf_swiz, dst, part_buf, M, (int)N, (int)K, ctas, split_k
             );
         }
     };
-    if (split_k > 1) {
-        if (fuse_sigmoid_mul) dispatch_slices(std::true_type{},  std::true_type{});
-        else                  dispatch_slices(std::true_type{},  std::false_type{});
+    auto dispatch = [&](auto tag_sk, auto tag_sig) {
+        if (aligned) dispatch_slices(tag_sk, tag_sig, std::true_type{});
+        else         dispatch_slices(tag_sk, tag_sig, std::false_type{});
+    };
+    if (ctas > 1) {
+        if (fuse_sigmoid_mul) dispatch(std::true_type{},  std::true_type{});
+        else                  dispatch(std::true_type{},  std::false_type{});
     } else {
-        if (fuse_sigmoid_mul) dispatch_slices(std::false_type{}, std::true_type{});
-        else                  dispatch_slices(std::false_type{}, std::false_type{});
+        if (fuse_sigmoid_mul) dispatch(std::false_type{}, std::true_type{});
+        else                  dispatch(std::false_type{}, std::false_type{});
     }
 }
 
@@ -3318,7 +3380,7 @@ void hy4_mxfp8_linear_sm120(
             float* part_buf = reinterpret_cast<float*>(scratch.x_q + xq_bytes);
             launch_mxfp8_w8a8_mxf8tc<false>(
                 scratch.x_q, scratch.x_sf, w, dst, part_buf,
-                mul_sigmoid_inplace != nullptr, M, split_k, stream
+                mul_sigmoid_inplace != nullptr, M, split_k, scratch.align, stream
             );
             return;
         }
@@ -3394,7 +3456,7 @@ static void run_mxfp8_cublaslt_prequant(
         const size_t xq_bytes = (static_cast<size_t>((M + 15) & ~15) * static_cast<size_t>(K) + 255ULL) & ~255ULL;
         float* part_buf = reinterpret_cast<float*>(scratch.x_q + xq_bytes);
         launch_mxfp8_w8a8_mxf8tc<true>(
-            scratch.x_q, scratch.x_sf, w, y_out, part_buf, false, M, split_k, stream
+            scratch.x_q, scratch.x_sf, w, y_out, part_buf, false, M, split_k, scratch.align, stream
         );
         return;
     }
@@ -3782,10 +3844,62 @@ void hy4_gather_state_rows_sm120(
 void hy4_verify_w8_sm120(
     const float* logits_f32, const int32_t* verify_toks,
     const Hy4SampleCfg* d_cfg, const int32_t* d_step,
-    Hy4VerifyOut* d_out, int B, int V, cudaStream_t stream
+    Hy4VerifyOut* d_out, int B, int V, cudaStream_t stream, const int32_t* d_verify_len
 ) {
     if (B <= 0) return;
-    hy4_verify_w8_k<<<B, 512, 0, stream>>>(logits_f32, verify_toks, d_cfg, d_step, d_out, V);
+    hy4_verify_w8_k<<<B, 512, 0, stream>>>(logits_f32, verify_toks, d_cfg, d_step, d_out, V, d_verify_len);
+}
+
+__global__ void __launch_bounds__(128) hy4_dfly_confidence_k(
+    const __nv_bfloat16* __restrict__ h, int h_stride, const __nv_bfloat16* __restrict__ low,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias, float* __restrict__ conf
+) {
+    constexpr int H = models::HY4_HIDDEN, R = models::HY4_DFLY_LC_RANK;
+    const int b = blockIdx.x, tid = threadIdx.x;
+    __shared__ float s_part[4];
+    const __nv_bfloat16* hr = h + static_cast<int64_t>(b) * h_stride;
+    const __nv_bfloat16* lr = low + static_cast<int64_t>(b) * R;
+    float acc = 0.0f;
+    for (int i = tid; i < H; i += 128) acc += __bfloat162float(hr[i]) * __bfloat162float(w[i]);
+    for (int i = tid; i < R; i += 128) acc += __bfloat162float(lr[i]) * __bfloat162float(w[H + i]);
+    acc = warp_sum(acc);
+    if ((tid & 31) == 0) s_part[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const float z = s_part[0] + s_part[1] + s_part[2] + s_part[3] + __bfloat162float(*bias);
+        conf[b] = 1.0f / (1.0f + __expf(-z));
+    }
+}
+
+void hy4_dfly_confidence_sm120(
+    const __nv_bfloat16* h, int h_stride, const __nv_bfloat16* low,
+    const __nv_bfloat16* w, const __nv_bfloat16* bias, float* conf, int B, cudaStream_t stream
+) {
+    if (B <= 0) return;
+    hy4_dfly_confidence_k<<<B, 128, 0, stream>>>(h, h_stride, low, w, bias, conf);
+}
+
+__global__ void hy4_dfly_verify_len_k(
+    const float* __restrict__ conf, const int32_t* __restrict__ min_len, float tau,
+    int32_t* __restrict__ verify_len, int B
+) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    float joint = 1.0f;
+    int len = 1;
+    for (int k = 0; k < 7; ++k) {
+        joint *= conf[k * B + b];
+        if (!(joint >= tau)) break;
+        ++len;
+    }
+    verify_len[b] = max(len, min_len[b]);
+}
+
+void hy4_dfly_verify_len_sm120(
+    const float* conf, const int32_t* min_len, float tau, int32_t* verify_len, int B, cudaStream_t stream
+) {
+    if (B <= 0) return;
+    hy4_dfly_verify_len_k<<<(B + 31) / 32, 32, 0, stream>>>(conf, min_len, tau, verify_len, B);
 }
 
 void hy4_verify_commit_states_sm120(

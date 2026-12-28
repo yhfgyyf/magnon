@@ -95,6 +95,7 @@ struct Hy4Mxfp8Scratch {
     uint8_t* x_q     = nullptr; // [max_M * max_K] fp8_e4m3
     uint8_t* x_sf    = nullptr; // [round_up(max_M,128) * (max_K/32)] 128x4 swizzled UE8M0
     float*   splitk  = nullptr; // optional split-K buffer
+    bool     align   = false;   // 17 <= M <= 128: async block scales, fewer CTAs per tile, bit-exact
 };
 
 // Online-quantized MXFP8 Linear:
@@ -346,7 +347,24 @@ void hy4_verify_w8_sm120(
     const Hy4SampleCfg* d_cfg,        // [B]
     const int32_t*      d_step,       // [B]
     Hy4VerifyOut*       d_out,        // [B]
-    int B, int V, cudaStream_t stream
+    int B, int V, cudaStream_t stream,
+    const int32_t*      d_verify_len = nullptr // optional [B], 1..8: accept no more rows than this
+);
+
+// Built-in DFly2.1 confidence head: conf[b] = sigmoid(w . [h_b ; low_b] + bias) estimates that
+// this draft step is accepted, given that all earlier ones were.
+void hy4_dfly_confidence_sm120(
+    const __nv_bfloat16* h, int h_stride, // [B] rows of 3072
+    const __nv_bfloat16* low,             // [B, 128] logit-correction bottleneck before slot scaling
+    const __nv_bfloat16* w, const __nv_bfloat16* bias, float* conf, int B, cudaStream_t stream
+);
+
+// verify_len[b] = 1 + the number of leading drafts whose joint confidence is >= tau, at least
+// min_len[b]. One threshold for the whole batch gives the verify rows to the requests with the
+// highest expected gain, so the rows per request follow its confidence.
+void hy4_dfly_verify_len_sm120(
+    const float* conf, // [7, B]
+    const int32_t* min_len, float tau, int32_t* verify_len, int B, cudaStream_t stream
 );
 
 // Commit accepted DFly2.1 anchor hidden + topk + 30L SWA verify KV after Verify picks num_accepted (1..8)
@@ -655,6 +673,9 @@ struct Hy4MoeScratch {
     // Optional W4A4 diagnostic. Both buffers are null for atomic accumulation.
     int32_t*       sorted_route  = nullptr; // grouped assignment -> token * 16 + rank
     float*         w2_partials   = nullptr; // [max_T, 16, 1536], replaces act_mid
+    // Optional [T / 8]: rows b * 8 + w with w >= row_len[b] skip the routed experts.
+    // Their routed output is zero; every other row is unchanged.
+    const int32_t* row_len       = nullptr;
 };
 
 // Full LatentMoE Routed Experts execution:

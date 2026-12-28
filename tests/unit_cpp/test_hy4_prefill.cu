@@ -33,6 +33,42 @@ int main() {
     check(8, 1, 1, __LINE__);
     check(0, 9, 4, __LINE__, false);
 
+    auto check_limit = [&](const char* group, const char* four, int expected, int line) {
+        int actual = hy4_prefill_group_limit(group, four);
+        if (actual != expected) {
+            std::fprintf(stderr, "line %d expected limit %d, got %d\n", line, expected, actual);
+            ++failures;
+        }
+    };
+    check_limit(nullptr, nullptr, 1, __LINE__);
+    check_limit(nullptr, "0", 1, __LINE__);
+    check_limit(nullptr, "1", 4, __LINE__);
+    check_limit("", "1", 4, __LINE__);
+    check_limit("16", nullptr, 16, __LINE__);
+    check_limit("8", "1", 8, __LINE__);
+    check_limit("0", "1", 1, __LINE__);
+    check_limit("64", nullptr, kHy4MaxGroup, __LINE__);
+    check_limit("x", nullptr, 1, __LINE__);
+
+    // Larger groups scale the row limit, but never beyond the chunk workspace.
+    auto check_group = [&](int limit, int max_rows, int expected, int line) {
+        int actual = hy4_prefill_group_size(req, 9, true, limit, max_rows);
+        if (actual != expected) {
+            std::fprintf(stderr, "line %d expected %d, got %d\n", line, expected, actual);
+            ++failures;
+        }
+    };
+    check_group(8, 4096, 8, __LINE__);
+    check_group(16, 4096, 9, __LINE__);
+    check_group(16, 512, 4, __LINE__);
+    check_group(2, 4096, 2, __LINE__);
+    for (auto& r : req) r.num_new_tokens = 256;
+    check_group(8, 4096, 4, __LINE__);
+    check_group(16, 4096, 8, __LINE__);
+    req[1].num_new_tokens = 513;
+    check_group(16, 4096, 1, __LINE__);
+    for (auto& r : req) r.num_new_tokens = 128;
+
     // Ragged groups keep the same 512-row limit as the original four 128s.
     req[2].num_new_tokens = 127;
     check(0, 9, 4, __LINE__);

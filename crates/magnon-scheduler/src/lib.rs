@@ -889,7 +889,10 @@ impl SchedulerHandle {
             && max_running >= 2
             && cfg.mlp_act_quant != 3 // MAGNON_MLP_ACT_BF16
             && !enabled("MAGNON_HY4_FORCE_W4A16")
-            && enabled("MAGNON_HY4_PREFILL_4X128")
+            && hy4_groups_prefill(
+                std::env::var("MAGNON_HY4_PREFILL_GROUP").ok().as_deref(),
+                std::env::var("MAGNON_HY4_PREFILL_4X128").ok().as_deref(),
+            )
             && enabled("MAGNON_HY4_ORDERED_W2")
             && enabled("MAGNON_HY4_ORDERED_DSA")
             && enabled("MAGNON_HY4_FIXED_LT");
@@ -1512,6 +1515,14 @@ fn order_hy4_first_decode(batch: &mut [ActiveRequest], mode: Hy4Prefill) {
                 .cmp(&b.req.prompt_tokens)
                 .then_with(|| a.req.sampling.seed.cmp(&b.req.sampling.seed))
         });
+    }
+}
+
+// Mirrors hy4_prefill_group_limit in the engine, which also caps the size.
+fn hy4_groups_prefill(group: Option<&str>, four: Option<&str>) -> bool {
+    match group.filter(|g| !g.is_empty()) {
+        Some(g) => g.trim().parse::<u32>().is_ok_and(|n| n >= 2),
+        None => four.is_some_and(|v| v.starts_with('1')),
     }
 }
 

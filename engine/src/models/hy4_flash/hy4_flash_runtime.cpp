@@ -83,7 +83,8 @@ namespace {
 static constexpr int HY4_ATTN_TILE      = 564; // Exact 3 x 188 SMs on RTX PRO 6000 (eliminates 28% FlashMLA wave tail!)
 static constexpr int HY4_MAX_IDX_GROUPS = 131072; // up to 524,288 tokens per seq!
 static constexpr int HY4_MAX_PAGES_CAP  = 65536;  // up to 1,048,576 KV tokens
-static constexpr int HY4_MAX_DF_BATCH   = 8;      // Max simultaneous DFly2.1 W=8 batch (M=64)
+static constexpr int HY4_MAX_DF_BATCH   = 32;     // Upper limit of MAGNON_HY4_MAX_DF_BATCH
+static constexpr int HY4_DF_BATCH       = 8;      // Default max simultaneous DFly2.1 W=8 batch (M=64)
 
 inline size_t align256(size_t v) { return (v + 255ULL) & ~255ULL; }
 
@@ -194,23 +195,28 @@ public:
             }
             const char* dsa_env = std::getenv("MAGNON_HY4_ORDERED_DSA");
             ordered_dsa_ = dsa_env && dsa_env[0] == '1';
-            const char* batch_env = std::getenv("MAGNON_HY4_PREFILL_4X128");
-            prefill_4x128_ = batch_env && batch_env[0] == '1';
+            prefill_group_ = hy4_prefill_group_limit(std::getenv("MAGNON_HY4_PREFILL_GROUP"),
+                                                     std::getenv("MAGNON_HY4_PREFILL_4X128"));
             const char* ragged = std::getenv("MAGNON_HY4_PREFILL_RAGGED");
             ragged_prefill_ = !ragged || std::strcmp(ragged, "0") != 0;
+            const char* align = std::getenv("MAGNON_HY4_DENSE_ALIGN");
+            attn_mxfp8_sc_.align = moe_mxfp8_sc_.align = align && align[0] == '1';
             const char* trace = std::getenv("MAGNON_HY4_TRACE_PREFILL");
             trace_prefill_ = trace && trace[0] == '1';
             enable_cuda_graph_ = (ctx.cfg.enable_cuda_graph != 0);
             if (const char* e = std::getenv("MAGNON_NO_GRAPH"); e && e[0] == '1') {
                 enable_cuda_graph_ = false;
             }
-            max_df_batch_ = HY4_MAX_DF_BATCH;
+            max_df_batch_ = HY4_DF_BATCH;
             if (const char* e = std::getenv("MAGNON_HY4_MAX_DF_BATCH"); e && std::atoi(e) >= 1) {
                 max_df_batch_ = std::min(std::atoi(e), HY4_MAX_DF_BATCH);
             }
             enable_suffix_draft_ = (ctx.cfg.enable_suffix_draft != 0);
             if (const char* e = std::getenv("MAGNON_NO_SUFFIX"); e && e[0] == '1') {
                 enable_suffix_draft_ = false;
+            }
+            if (const char* e = std::getenv("MAGNON_HY4_VERIFY_TAU")) {
+                verify_tau_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 1.0f);
             }
             suffix_min_match_ = (ctx.cfg.suffix_min_match > 0) ? ctx.cfg.suffix_min_match : 6;
 
@@ -528,15 +534,15 @@ public:
             ctx.stats.max_draft_kv_tokens = HY4_DSA_TOPK;
             ctx.loaded = true;
 
-            if (prefill_4x128_ && (!moe_sc_.w2_partials || !ordered_dsa_ || !hy4_fixed_lt_plan_sm120())) {
+            if (prefill_group_ > 1 && (!moe_sc_.w2_partials || !ordered_dsa_ || !hy4_fixed_lt_plan_sm120())) {
                 std::fprintf(stderr, "[Hy4] Grouped prefill requires W4A4, ordered W2/DSA and fixed Lt. Using serial prefill.\n");
-                prefill_4x128_ = false;
+                prefill_group_ = 1;
             }
             std::fprintf(
                 stderr,
                 "[Magnon Hy4.1-flash SM%d%d] Loaded in %.1f ms | GPU_Wt=%.2f GB | Host_Engram=%.2f GB (UVA_Emb=%d) | "
                 "DSA_KV=%.2f GB (%lld tok, %d pages) | SWA=%.2f GB (%d slots) | WS=%.2f GB | "
-                "Vision=%s | DFly2.1=%s | Suffix=%s(min=%d,maxB=%d) | MoE=%s | W2=%s | DSA_topk=%s | Lt=%s | Prefill4x128=%d | Ragged=%d | Graph=%d | Free=%.2f GB\n",
+                "Vision=%s | DFly2.1=%s(maxB=%d,tau=%.2f) | Suffix=%s(min=%d,maxB=%d) | MoE=%s | W2=%s | DSA_topk=%s | Lt=%s | DenseAlign=%d | PrefillGroup=%d | Ragged=%d | Graph=%d | Free=%.2f GB\n",
                 sm_major_, sm_minor_,
                 ctx.stats.weight_load_ms,
                 ctx.stats.gpu_weights_bytes / 1e9,
@@ -549,7 +555,7 @@ public:
                 max_state_slots_,
                 ws_total_bytes_ / 1e9,
                 weights_.vision.valid ? "27L_BF16" : "OFF",
-                weights_.dfly.valid ? "ON(W=8)" : "OFF",
+                weights_.dfly.valid ? "ON(W=8)" : "OFF", max_df_batch_, verify_tau_,
                 enable_suffix_draft_ ? "ON" : "OFF",
                 suffix_min_match_,
                 max_verify_batch_,
@@ -557,7 +563,7 @@ public:
                 moe_sc_.w2_partials ? "ordered" : "atomic",
                 ordered_dsa_ ? "ordered" : "atomic",
                 hy4_fixed_lt_plan_sm120() ? "heuristic" : "auto",
-                static_cast<int>(prefill_4x128_), static_cast<int>(prefill_4x128_ && ragged_prefill_),
+                static_cast<int>(attn_mxfp8_sc_.align), prefill_group_, static_cast<int>(prefill_group_ > 1 && ragged_prefill_),
                 enable_cuda_graph_ ? 1 : 0,
                 free_b / 1e9
             );
@@ -853,7 +859,7 @@ public:
         MAGNON_CUDA_CHECK(cudaEventSynchronize(eng_consumed_evt_[HY4_NUM_ENGRAM_LAYERS - 1]));
     }
 
-    static_assert(kHy4GroupRows <= HY4_ATTN_TILE);
+    static_assert(kHy4SegmentRows <= HY4_ATTN_TILE);
     struct PrefillSegment {
         int index;
         int offset;
@@ -952,7 +958,9 @@ public:
                 }
 
                 if (r == group_end) {
-                    group_size = prefill_4x128_ ? hy4_prefill_group_size(reqs + r, num_reqs - r, ragged_prefill_) : 1;
+                    group_size = prefill_group_ > 1
+                        ? hy4_prefill_group_size(reqs + r, num_reqs - r, ragged_prefill_, prefill_group_, max_chunk_tokens_)
+                        : 1;
                     group_end = r + group_size;
                     if (trace_prefill_) {
                         std::fprintf(stderr, "[Hy4 P2] batch=%d start=%d group=%d rows=%d prefix=%d final=%d",
@@ -1180,6 +1188,7 @@ public:
                 }
                 if (n_hit * 2 >= B) {
                     ctx.stats.total_suffix_skips += 1;
+                    if (verify_tau_ > 0.0f) upload_verify_len(d_verify_len_, B, true, s);
                     return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*used_suffix=*/true, s);
                 }
                 return run_target_w1_step(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*suffix_already_prepped=*/true, s);
@@ -1781,6 +1790,7 @@ private:
             if (*h_suffix_all_skip_ == 1) {
                 // Full 7-token GPU Suffix Match across ALL requests -> SKIP 5L DFly2.1 Draft (saves 1.8-3.1 ms/step)!
                 ctx.stats.total_suffix_skips += 1;
+                if (verify_tau_ > 0.0f) upload_verify_len(d_verify_len_, B, true, s);
                 return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, /*used_suffix=*/true, s);
             }
             for (int b = 0; b < B; ++b) {
@@ -1797,6 +1807,9 @@ private:
                 cudaMemcpyHostToDevice, s
             ));
         }
+
+        // The confidence head scores DFly drafts only. Rows that a suffix match overwrites keep W=8.
+        if (verify_tau_ > 0.0f) upload_verify_len(d_verify_min_len_, B, any_suffix_hit, s);
 
         // ---- Graph A: 5L DFly2.1 Draft (query_width=7) + Batched BF16 lm_head + 7-step Logit Correction ----
         const int dfly_bucket = (seq_bucket == 0) ? 0 : 1;
@@ -1903,6 +1916,13 @@ private:
                     ctx.streams, d_dfly_lc_act_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_down_w),
                     nullptr, d_dfly_lc_low_, B, HY4_DFLY_LC_RANK, HY4_DFLY_LC_INTER, false, s
                 );
+                if (verify_tau_ > 0.0f) {
+                    hy4_dfly_confidence_sm120(
+                        d_dfly_h_ + static_cast<size_t>(step) * HY4_HIDDEN, HY4_DFLY_QUERY_WIDTH * HY4_HIDDEN,
+                        d_dfly_lc_low_, reinterpret_cast<const __nv_bfloat16*>(dw.conf_w),
+                        reinterpret_cast<const __nv_bfloat16*>(dw.conf_b), d_dfly_conf_ + step * B, B, s
+                    );
+                }
                 hy4_scale_bf16_scalar_sm120(d_dfly_lc_low_, lc_ss_bf16 + step, static_cast<int64_t>(B) * HY4_DFLY_LC_RANK, s);
                 hy4_bf16_linear_sm120(
                     ctx.streams, d_dfly_lc_low_, reinterpret_cast<const __nv_bfloat16*>(dw.lc_out_w),
@@ -1916,6 +1936,9 @@ private:
                     B, HY4_VOCAB, s
                 );
             }
+            if (verify_tau_ > 0.0f) {
+                hy4_dfly_verify_len_sm120(d_dfly_conf_, d_verify_min_len_, verify_tau_, d_verify_len_, B, s);
+            }
         }, s);
 
         if (any_suffix_hit) {
@@ -1927,6 +1950,15 @@ private:
             );
         }
         return run_verify_w8_after_draft(ctx, reqs, B, seq_bucket, graph_seq_len, out_results, any_suffix_hit, s);
+    }
+
+    // 8 rows for requests with a suffix match, else only the anchor row.
+    void upload_verify_len(int32_t* dst, int B, bool suffix, cudaStream_t s) {
+        for (int b = 0; b < B; ++b) {
+            const bool hit = suffix && static_cast<int32_t>(h_suffix_best_keys_[b] >> 32) >= suffix_min_match_;
+            h_verify_len_[b] = hit ? HY4_DFLY_VERIFY_WIDTH : 1;
+        }
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(dst, h_verify_len_, B * sizeof(int32_t), cudaMemcpyHostToDevice, s));
     }
 
     // Shared Lossless Target W=8 Verify (supports BOTH B=1..8 DFly2.1 AND B=1..32 GPU Suffix Mode 1A!)
@@ -1970,7 +2002,9 @@ private:
         }
 
         // ---- Graph C: Target 42L W=8 Verify + Lossless Rejection Sampling + Exact GPU State Commit ----
+        const int32_t* verify_len = verify_tau_ > 0.0f ? d_verify_len_ : nullptr;
         run_or_capture_graph(GraphKey{2, B, seq_bucket}, [&]() {
+            moe_sc_.row_len = verify_len;
             hy4_build_kv_slots_decode_sm120(
                 d_page_table_, max_pages_per_req_, d_req_slots_, d_past_lens_,
                 d_kv_slots_, d_pos_, d_row_req_slots_, B, HY4_DFLY_VERIFY_WIDTH, s
@@ -2017,7 +2051,8 @@ private:
                 ctx.streams, d_verify_final_h_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
                 nullptr, d_logits_f32_, R_ver, HY4_VOCAB, HY4_HIDDEN, /*out_fp32=*/true, s
             );
-            hy4_verify_w8_sm120(d_logits_f32_, d_verify_toks_, d_sample_cfg_, d_step_ctrs_, d_verify_out_, B, HY4_VOCAB, s);
+            hy4_verify_w8_sm120(d_logits_f32_, d_verify_toks_, d_sample_cfg_, d_step_ctrs_, d_verify_out_, B, HY4_VOCAB, s, verify_len);
+            moe_sc_.row_len = nullptr;
 
             // Exact GPU Commit: DFly2.1 target_h, target_topk[0..4], 30L SWA rings, and 12L DSA IndexPool raw_tail!
             hy4_verify_commit_states_sm120(
@@ -2148,6 +2183,7 @@ private:
         const size_t sz_tail_p3   = align256(static_cast<size_t>(max_state_slots_) * 3 * sizeof(int32_t));
         const size_t sz_pref_p3   = align256(static_cast<size_t>(3) * C * sizeof(int32_t));
         const size_t sz_suf_b     = align256(static_cast<size_t>(max_verify_batch_) * sizeof(int32_t));
+        const size_t sz_df_conf   = align256(static_cast<size_t>(max_df_batch_) * HY4_DFLY_NUM_SPEC * sizeof(float));
         const size_t sz_suf_b8    = align256(static_cast<size_t>(max_verify_batch_) * 8 * sizeof(int32_t));
 
         const size_t persist_bytes =
@@ -2156,7 +2192,7 @@ private:
             sz_pt + 8 * sz_meta + sz_scfg + sz_sout + sz_vout +
             sz_df_th + sz_df_tk + sz_df_tl + sz_df_h + sz_df_skv + 3 * sz_df_ids +
             sz_ver_tk + sz_ver_tl + sz_ver_khw + sz_ver_tbak + sz_swa_vkv +
-            sz_mrope_d + sz_tail_p3 + sz_pref_p3 + 2 * sz_suf_b + sz_suf_b8;
+            sz_mrope_d + sz_tail_p3 + sz_pref_p3 + 4 * sz_suf_b + sz_suf_b8 + sz_df_conf;
 
         MAGNON_CUDA_CHECK(cudaMalloc(&d_persist_slab_, persist_bytes));
         MAGNON_CUDA_CHECK(cudaMemset(d_persist_slab_, 0, persist_bytes));
@@ -2209,6 +2245,9 @@ private:
         d_suffix_anchors_   = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
         d_suffix_acc_lens_  = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
         d_suffix_acc_toks_  = reinterpret_cast<int32_t*>(carve_p(sz_suf_b8));
+        d_verify_len_       = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
+        d_verify_min_len_   = reinterpret_cast<int32_t*>(carve_p(sz_suf_b));
+        d_dfly_conf_        = reinterpret_cast<float*>(carve_p(sz_df_conf));
 
         // GPU Suffix Mode 1A 64K Ring History Workspace (~9.5 MB for 37 state slots!)
         size_t suffix_bytes = 0;
@@ -2404,6 +2443,7 @@ private:
         MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_all_skip_, sizeof(int32_t)));
         MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_acc_toks_, static_cast<size_t>(max_verify_batch_) * 8 * sizeof(int32_t)));
         MAGNON_CUDA_CHECK(cudaMallocHost(&h_suffix_acc_lens_, static_cast<size_t>(max_verify_batch_) * sizeof(int32_t)));
+        MAGNON_CUDA_CHECK(cudaMallocHost(&h_verify_len_, static_cast<size_t>(max_verify_batch_) * sizeof(int32_t)));
     }
 
     void sync_page_table(int req_slot, const int32_t* host_pages, int num_pages, bool force_full, cudaStream_t s) {
@@ -3026,7 +3066,7 @@ private:
         const uint16_t* vis_embeds = nullptr, int vis_rem = 0, int* out_vis_used = nullptr,
         const MagnonPrefillReq* group = nullptr, int group_size = 1
     ) {
-        std::array<PrefillSegment, kHy4Group> layout;
+        std::array<PrefillSegment, kHy4MaxGroup> layout;
         const int single_rows = T;
         T = 0;
         for (int i = 0; i < group_size; ++i) {
@@ -3035,7 +3075,8 @@ private:
             T += rows;
         }
         const std::span<const PrefillSegment> segments(layout.data(), group_size);
-        std::vector<int32_t> h_rs(std::min(T, HY4_ATTN_TILE));
+        // Attention tiles of one request reuse its first HY4_ATTN_TILE entries.
+        std::vector<int32_t> h_rs(group ? T : std::min(T, HY4_ATTN_TILE));
         for (const auto [i, t, rows] : segments) {
             const int rs = group ? group[i].req_slot : req_slot;
             const int ss = group ? group[i].mamba_slot : state_slot;
@@ -3140,6 +3181,7 @@ private:
         ch(h_suffix_all_skip_);
         ch(h_suffix_acc_toks_);
         ch(h_suffix_acc_lens_);
+        ch(h_verify_len_);
         for (int ei = 0; ei < HY4_NUM_ENGRAM_LAYERS; ++ei) {
             ch(h_eng_rows_[ei]);
             ch(h_eng_hashes_[ei]);
@@ -3158,13 +3200,14 @@ private:
     int    max_chunk_tokens_  = 4096;
     int    max_pages_per_req_ = 32776;
     int    max_kv_pages_      = 0;
-    int    max_df_batch_      = HY4_MAX_DF_BATCH;
+    int    max_df_batch_      = HY4_DF_BATCH;
+    float  verify_tau_        = 0.0f;  // 0 keeps all 8 verify rows
     int    max_verify_batch_  = 32;
     bool   enable_suffix_draft_ = true;
     int    suffix_min_match_  = 6;
     bool   force_w4a16_       = false;
     bool   ordered_dsa_       = false;
-    bool   prefill_4x128_     = false;
+    int    prefill_group_     = 1;
     bool   ragged_prefill_   = true;
     bool   trace_prefill_    = false;
     bool   enable_cuda_graph_ = true;
@@ -3299,6 +3342,10 @@ private:
     __nv_bfloat16* d_dfly_lc_gu_        = nullptr;
     __nv_bfloat16* d_dfly_lc_act_       = nullptr;
     __nv_bfloat16* d_dfly_lc_low_       = nullptr;
+    float*         d_dfly_conf_         = nullptr; // [7, B]
+    int32_t*       d_verify_len_        = nullptr; // [B] verify rows kept per request
+    int32_t*       d_verify_min_len_    = nullptr; // [B]
+    int32_t*       h_verify_len_        = nullptr; // [B] host staging
     __nv_bfloat16* d_dfly_base_logits_  = nullptr;
     __nv_bfloat16* d_dfly_delta_logits_ = nullptr;
 

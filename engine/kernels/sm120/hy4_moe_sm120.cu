@@ -358,7 +358,7 @@ __global__ void __launch_bounds__(512) hy4_moe_topk_prefix_scatter_smallt_k(
     int32_t*             __restrict__ sorted_tok,    // [T * 16]
     float*               __restrict__ sorted_w,      // [T * 16]
     int32_t* __restrict__ sorted_route,
-    int T, int tile_m
+    int T, int tile_m, const int32_t* __restrict__ row_len
 ) {
     const int tid  = threadIdx.x; // 0..511
     const int wid  = tid >> 5;    // 0..15 (1 warp per token for T <= 16!)
@@ -374,7 +374,7 @@ __global__ void __launch_bounds__(512) hy4_moe_topk_prefix_scatter_smallt_k(
     __syncthreads();
 
     // 1. Top-16 per token (wid < T)
-    if (wid < T) {
+    if (wid < T && (!row_len || (wid & 7) < row_len[wid >> 3])) {
         const __nv_bfloat16* row = router_logits + static_cast<int64_t>(wid) * 512;
         float sc[16], ch[16];
         #pragma unroll
@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(512) hy4_moe_topk_prefix_scatter_smallt_k(
     __syncthreads();
 
     // 3. Scatter all T*16 assignments into sorted_tok / sorted_w in SMEM-accelerated parallel!
-    if (tid < T * 16) {
+    if (tid < T * 16 && (!row_len || ((tid >> 4) & 7) < row_len[tid >> 7])) {
         int t = tid >> 4;
         int k = tid & 15;
         int e = s_tid[t][k];
@@ -494,11 +494,15 @@ __global__ void __launch_bounds__(128) hy4_moe_router_topk16_k(
     int32_t*             __restrict__ topk_ids,      // [T, 16]
     float*               __restrict__ topk_weights,  // [T, 16]
     int32_t*             __restrict__ exp_counts,    // [512] (zeroed before launch!)
-    int T
+    int T, const int32_t* __restrict__ row_len
 ) {
     const int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (wid >= T) return;
+    if (row_len && (wid & 7) >= row_len[wid >> 3]) {
+        if (lane < 16) topk_ids[static_cast<int64_t>(wid) * 16 + lane] = -1; // no assignment
+        return;
+    }
 
     const __nv_bfloat16* row = router_logits + static_cast<int64_t>(wid) * 512;
     float sc[16], ch[16];
@@ -646,6 +650,7 @@ __global__ void __launch_bounds__(256) hy4_moe_scatter_tokens_k(
     if (idx >= T * 16) return;
     int t = idx >> 4;
     int e = topk_ids[idx];
+    if (e < 0) return;
     float w = topk_weights[idx];
     int pos = atomicAdd(&exp_cursors[e], 1);
     if (sorted_route) sorted_route[pos] = idx;
@@ -1456,6 +1461,7 @@ __global__ void __launch_bounds__(256) hy4_moe_quant_nvfp4_k(
     if (bid >= static_cast<int64_t>(total_assigns) * 96) return;
     const int assign = static_cast<int>(bid / 96);
     const int blk    = static_cast<int>(bid - static_cast<int64_t>(assign) * 96);
+    if (assign >= exp_offsets[512]) return; // fewer than T * 16 assignments with row_len
 
     // Binary search expert e from exp_offsets[513] (only 9 iterations in registers!)
     int lo = 0, hi = 512;
@@ -1907,13 +1913,17 @@ static void launch_moe_w2_gemv(dim3 grid, const Hy4MoeScratch& sc,
 // row and the final reduction always visits ranks in router order.
 __global__ void hy4_moe_ordered_sum_k(const float* __restrict__ partials,
                                        float* __restrict__ out,
-                                       __nv_bfloat16* __restrict__ bf16, int n) {
+                                       __nv_bfloat16* __restrict__ bf16, int n,
+                                       const int32_t* __restrict__ row_len) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int base = (i / 1536) * 16 * 1536 + i % 1536;
+    const int row = i / 1536;
+    const int base = row * 16 * 1536 + i % 1536;
     float acc = 0.f;
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) acc = __fadd_rn(acc, partials[base + k * 1536]);
+    if (!row_len || (row & 7) < row_len[row >> 3]) { // skipped rows hold stale partials
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) acc = __fadd_rn(acc, partials[base + k * 1536]);
+    }
     out[i] = acc;
     if (bf16) bf16[i] = __float2bfloat16(acc);
 }
@@ -1922,7 +1932,7 @@ static void finish_moe(const Hy4MoeScratch& sc, __nv_bfloat16* routed_lat, int T
     const int n = T * 1536;
     if (sc.w2_partials) {
         hy4_moe_ordered_sum_k<<<(n + 255) / 256, 256, 0, stream>>>(
-            sc.w2_partials, sc.routed_f32, routed_lat, n);
+            sc.w2_partials, sc.routed_f32, routed_lat, n, sc.row_len);
     } else if (routed_lat) {
         hy4_f32_to_bf16_k<<<(n + 255) / 256, 256, 0, stream>>>(sc.routed_f32, routed_lat, n);
     }
@@ -1981,7 +1991,7 @@ void hy4_latent_moe_routed_sm120(
             sc.router_logits, moe.gate_bias,
             sc.exp_offsets, sc.active_exps, sc.num_active,
             sc.tile_expert, sc.tile_m_off, sc.num_tiles,
-            sc.sorted_tok, sc.sorted_w, sc.sorted_route, T, tile_m
+            sc.sorted_tok, sc.sorted_w, sc.sorted_route, T, tile_m, sc.row_len
         );
         const int total_assigns = T * 16;
         const int q_blocks = static_cast<int>((static_cast<int64_t>(total_assigns) * 96 + 255) / 256);
@@ -2032,7 +2042,7 @@ void hy4_latent_moe_routed_sm120(
     cudaMemsetAsync(sc.exp_counts, 0, 512 * sizeof(int32_t), stream);
     if (!sc.w2_partials) cudaMemsetAsync(sc.routed_f32, 0, static_cast<size_t>(T) * 1536 * sizeof(float), stream);
     hy4_moe_router_topk16_k<<<(T + 3) / 4, 128, 0, stream>>>(
-        sc.router_logits, moe.gate_bias, sc.topk_ids, sc.topk_weights, sc.exp_counts, T
+        sc.router_logits, moe.gate_bias, sc.topk_ids, sc.topk_weights, sc.exp_counts, T, sc.row_len
     );
 
     // Choose dispatch regime:
