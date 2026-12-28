@@ -826,8 +826,10 @@ async fn main() -> Result<()> {
                 let eq = got_text == exp_text;
                 println!("  TEXT MATCH: {eq}");
                 if !eq {
-                    println!("    EXP: {:?}", &exp_text[..exp_text.len().min(200)]);
-                    println!("    GOT: {:?}", &got_text[..got_text.len().min(200)]);
+                    let exp_snip: String = exp_text.chars().take(120).collect();
+                    let got_snip: String = got_text.chars().take(120).collect();
+                    println!("    EXP: {exp_snip:?}");
+                    println!("    GOT: {got_snip:?}");
                 }
             }
             }

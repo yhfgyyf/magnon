@@ -697,6 +697,13 @@ __device__ __forceinline__ uint2 ld_global_cs_v2(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 ld_global_cs_v4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
 __global__ void __launch_bounds__(256)
 quant_tok_with_gate_k(
     const __nv_bfloat16* __restrict__ X,
@@ -1077,19 +1084,32 @@ align_pad_k(const int32_t* __restrict__ ec, const int32_t* __restrict__ ets,
     for (int i = c + threadIdx.x; i < pad; i += blockDim.x) sl[base + i] = R;
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(128)
 sum_red_k(const __nv_bfloat16* __restrict__ c2, __nv_bfloat16* __restrict__ out, int M, int topk, int H) {
-    int row = blockIdx.x, hb = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    int row = blockIdx.x, hb = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (row >= M || hb >= H) return;
     float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-    for (int k = 0; k < topk; ++k) {
-        uint2 raw = *reinterpret_cast<const uint2*>(c2 + (static_cast<int64_t>(row) * topk + k) * H + hb);
+    float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+    const __nv_bfloat16* base = c2 + static_cast<int64_t>(row) * topk * H + hb;
+    auto acc_k = [&](int k) {
+        uint4 raw = ld_global_cs_v4(base + static_cast<int64_t>(k) * H);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
         float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+        float2 f2 = __bfloat1622float2(b2[2]), f3 = __bfloat1622float2(b2[3]);
         s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+        s4 += f2.x; s5 += f2.y; s6 += f3.x; s7 += f3.y;
+    };
+    if (topk == 8) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc_k(k);
+    } else {
+        for (int k = 0; k < topk; ++k) acc_k(k);
     }
-    __nv_bfloat162 o[2] = {__floats2bfloat162_rn(s0, s1), __floats2bfloat162_rn(s2, s3)};
-    *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row) * H + hb) = *reinterpret_cast<const uint2*>(o);
+    __nv_bfloat162 o[4] = {
+        __floats2bfloat162_rn(s0, s1), __floats2bfloat162_rn(s2, s3),
+        __floats2bfloat162_rn(s4, s5), __floats2bfloat162_rn(s6, s7)
+    };
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * H + hb) = *reinterpret_cast<const uint4*>(o);
 }
 
 __global__ void __launch_bounds__(256)
@@ -1244,7 +1264,7 @@ f32_slab_convert_and_zero_add_shared_k(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(128)
 sum_red_add_shared_k(
     const __nv_bfloat16* __restrict__ c2,
     const __nv_bfloat16* __restrict__ shared_out,
@@ -1252,24 +1272,37 @@ sum_red_add_shared_k(
     __nv_bfloat16* __restrict__ out,
     int M, int topk, int H
 ) {
-    int row = blockIdx.x, hb = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    int row = blockIdx.x, hb = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (row >= M || hb >= H) return;
     float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-    for (int k = 0; k < topk; ++k) {
-        uint2 raw = *reinterpret_cast<const uint2*>(c2 + (static_cast<int64_t>(row) * topk + k) * H + hb);
+    float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+    const __nv_bfloat16* base = c2 + static_cast<int64_t>(row) * topk * H + hb;
+    auto acc_k = [&](int k) {
+        uint4 raw = ld_global_cs_v4(base + static_cast<int64_t>(k) * H);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
         float2 f0 = __bfloat1622float2(b2[0]), f1 = __bfloat1622float2(b2[1]);
+        float2 f2 = __bfloat1622float2(b2[2]), f3 = __bfloat1622float2(b2[3]);
         s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
+        s4 += f2.x; s5 += f2.y; s6 += f3.x; s7 += f3.y;
+    };
+    if (topk == 8) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc_k(k);
+    } else {
+        for (int k = 0; k < topk; ++k) acc_k(k);
     }
     float g = shared_gate[row];
-    uint2 sr = ld_global_cs_v2(shared_out + static_cast<int64_t>(row) * H + hb);
+    uint4 sr = ld_global_cs_v4(shared_out + static_cast<int64_t>(row) * H + hb);
     const __nv_bfloat162* sh2 = reinterpret_cast<const __nv_bfloat162*>(&sr);
     float2 sf0 = __bfloat1622float2(sh2[0]), sf1 = __bfloat1622float2(sh2[1]);
-    __nv_bfloat162 o[2] = {
+    float2 sf2 = __bfloat1622float2(sh2[2]), sf3 = __bfloat1622float2(sh2[3]);
+    __nv_bfloat162 o[4] = {
         __floats2bfloat162_rn(fmaf(g, sf0.x, s0), fmaf(g, sf0.y, s1)),
-        __floats2bfloat162_rn(fmaf(g, sf1.x, s2), fmaf(g, sf1.y, s3))
+        __floats2bfloat162_rn(fmaf(g, sf1.x, s2), fmaf(g, sf1.y, s3)),
+        __floats2bfloat162_rn(fmaf(g, sf2.x, s4), fmaf(g, sf2.y, s5)),
+        __floats2bfloat162_rn(fmaf(g, sf3.x, s6), fmaf(g, sf3.y, s7))
     };
-    *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row) * H + hb) = *reinterpret_cast<const uint2*>(o);
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * H + hb) = *reinterpret_cast<const uint4*>(o);
 }
 
 template <int BM, int STAGES>
@@ -3739,10 +3772,10 @@ void nvfp4_moe_forward_sm89(
                 ws.inter_buf, w2_mma, w2s_mma, w2_s2, topk_weights, c2_bf16, sl, teid, nt, R, topk, H, I);
             if (has_shared) {
                 wait_sh_event();
-                sum_red_add_shared_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+                sum_red_add_shared_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                     c2_bf16, shared_out, sh_gate_p, out_bf16, M, topk, H);
             } else {
-                sum_red_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+                sum_red_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                     c2_bf16, out_bf16, M, topk, H);
             }
             return;
@@ -3776,10 +3809,10 @@ void nvfp4_moe_forward_sm89(
             quant_tok_with_gate_k<<<(M + 7) / 8, 256, 0, stream>>>(
                 x_bf16, ws.a1_q, ws.a1_s, shared_gate_w, ws.shared_gate_f32, M, H);
             wait_sh_event();
-            sum_red_add_shared_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+            sum_red_add_shared_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                 c2, shared_out, ws.shared_gate_f32, out_bf16, M, topk, H);
         } else {
-            sum_red_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+            sum_red_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                 c2, out_bf16, M, topk, H);
         }
         return;
@@ -3825,7 +3858,7 @@ void nvfp4_moe_forward_sm89(
     bool fused_prep = use_red && (M <= 256) && (R <= 2048) && (E <= 256);
     static int det_mode = []() {
         const char* env = std::getenv("MAGNON_MOE_DET_C2");
-        return env ? std::atoi(env) : 0;
+        return env ? std::atoi(env) : 1;
     }();
     bool det_c2_red = (det_mode == 1) && use_red && (BM == 16 || BM == 32) &&
                       (static_cast<size_t>(R) * H * sizeof(__nv_bfloat16) <= Nvfp4MoeWorkspace::SLAB_F32_BYTES);
@@ -3906,10 +3939,10 @@ void nvfp4_moe_forward_sm89(
         }
         if (has_shared) {
             wait_sh_event();
-            sum_red_add_shared_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+            sum_red_add_shared_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                 c2, shared_out, sh_gate_p, out_bf16, M, topk, H);
         } else {
-            sum_red_k<<<dim3(M, (H / 4 + 255) / 256), 256, 0, stream>>>(
+            sum_red_k<<<dim3(M, (H / 8 + 127) / 128), 128, 0, stream>>>(
                 c2, out_bf16, M, topk, H);
         }
     } else if (use_red) {
