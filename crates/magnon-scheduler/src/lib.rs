@@ -27,6 +27,8 @@ pub const QWEN4_EOS_ENDOFTEXT: u32 = 248046;
 pub const MUSE_EOS_END_OF_TEXT: u32 = 200001;
 pub const MUSE_EOS_EOT: u32 = 200008;
 pub const HY4_EOS_END: u32 = 120025;
+const HY4_THINK_BEGIN: i32 = 120029;
+const HY4_THINK_END: i32 = 120030;
 
 /// Model-agnostic runtime specification queried from the loaded C++ `IModelRuntime`.
 #[derive(Debug, Clone)]
@@ -1101,6 +1103,7 @@ struct PausedSession {
 /// Cloneable async handle to submit generation requests to the dedicated GPU engine thread.
 #[derive(Clone)]
 pub struct SchedulerHandle {
+    progress_epoch: Option<Instant>,
     cmd_tx: mpsc::UnboundedSender<SchedulerCmd>,
     join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     pub metrics: Arc<SchedulerMetrics>,
@@ -1242,6 +1245,16 @@ impl SchedulerHandle {
             .as_ref()
             .map_or(0.0, |s| s.quota_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
         let is_tiered = cfg.kv_arch != 0;
+        let interleave_tokens = hy4_interleave_tokens(
+            cfg.model_arch,
+            is_tiered,
+            std::env::var("MAGNON_HY4_INTERLEAVE_TOKENS")
+                .ok()
+                .as_deref(),
+        );
+        let progress_epoch = (cfg.model_arch == magnon_ffi::MagnonModelArch::Hy4Flash as i32
+            && std::env::var("MAGNON_HY4_PROGRESS").as_deref() == Ok("1"))
+        .then(Instant::now);
         let join_handle = std::thread::Builder::new()
             .name("magnon-gpu-scheduler".to_owned())
             .spawn(move || {
@@ -1262,17 +1275,21 @@ impl SchedulerHandle {
                     hy4_prefill,
                     prefix,
                     is_tiered,
+                    interleave_tokens,
+                    progress_epoch,
                 );
             })?;
 
         info!(
-            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_L2_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, L3_nvme={nvme_quota_gib:.1}GiB, chunk={chunk_size}, hy4_group_wait={collect_hy4}, hy4_prefill={hy4_prefill:?}, prefix={prefix:?}",
+            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_L2_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, L3_nvme={nvme_quota_gib:.1}GiB, chunk={chunk_size}, hy4_group_wait={collect_hy4}, hy4_prefill={hy4_prefill:?}, prefix={prefix:?}, hy4_interleave_tokens={interleave_tokens}, hy4_progress={}",
             spec.max_spec_tokens,
             max_kv_pages * page_size,
             l2_kv_pages * page_size,
+            progress_epoch.is_some(),
         );
 
         Ok(Self {
+            progress_epoch,
             cmd_tx,
             join_handle: Arc::new(std::sync::Mutex::new(Some(join_handle))),
             metrics,
@@ -1285,6 +1302,13 @@ impl SchedulerHandle {
 
     pub fn submit(&self, req: GenerationRequest) -> Result<mpsc::UnboundedReceiver<StreamEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
+        if let Some(epoch) = self.progress_epoch {
+            info!(
+                "HY4_QUEUED req_id={} t_us={}",
+                req.req_id,
+                epoch.elapsed().as_micros()
+            );
+        }
         self.cmd_tx
             .send(SchedulerCmd::Submit { req, tx })
             .map_err(|_| anyhow::anyhow!("scheduler thread terminated"))?;
@@ -1311,6 +1335,7 @@ impl SchedulerHandle {
 
 struct PoolAllocator {
     free_pages: Vec<i32>,
+    quarantined: Vec<i32>,
     free_req_slots: Vec<i32>,
     free_mamba_slots: Vec<i32>,
     total_pages: usize,
@@ -1340,6 +1365,7 @@ impl PoolAllocator {
         page_size: usize,
     ) -> Self {
         Self {
+            quarantined: Vec::new(),
             free_pages: (0..max_kv_pages as i32).rev().collect(),
             free_req_slots: (0..max_running as i32).rev().collect(),
             free_mamba_slots: (0..max_mamba as i32).rev().collect(),
@@ -1359,11 +1385,27 @@ impl PoolAllocator {
     /// so reused logical page IDs never read stale GPU hot-pool entries!
     #[inline]
     fn free_logical_pages(&mut self, pages: &[i32], engine: &mut EngineHandle) {
-        if pages.is_empty() {
-            return;
+        self.recycle_pages(pages, |ids| engine.invalidate_kv_pages(ids));
+    }
+
+    fn recycle_pages(&mut self, pages: &[i32], mut invalidate: impl FnMut(&[i32]) -> Result<()>) {
+        // Invalidation is idempotent. Only return a failed batch after a later
+        // successful fence, independently of pages released by other requests.
+        if !self.quarantined.is_empty() && invalidate(&self.quarantined).is_ok() {
+            self.free_pages.append(&mut self.quarantined);
         }
-        let _ = engine.invalidate_kv_pages(pages);
-        self.free_pages.extend_from_slice(pages);
+        if !pages.is_empty() {
+            match invalidate(pages) {
+                Ok(()) => self.free_pages.extend_from_slice(pages),
+                Err(e) => {
+                    self.quarantined.extend_from_slice(pages);
+                    error!(
+                        "KV invalidation failed, {} pages quarantined: {e}",
+                        self.quarantined.len()
+                    );
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1395,7 +1437,12 @@ impl PoolAllocator {
         }
     }
 
-    fn ensure_nvme_space(&mut self, need_disk_bytes: u64, metrics: &SchedulerMetrics) -> bool {
+    fn ensure_nvme_space(
+        &mut self,
+        need_disk_bytes: u64,
+        metrics: &SchedulerMetrics,
+        engine: &mut EngineHandle,
+    ) -> bool {
         let Some(quota) = self.nvme_store.as_ref().map(|s| s.quota_bytes()) else {
             return false;
         };
@@ -1409,7 +1456,7 @@ impl PoolAllocator {
             let Some((p1, m1, p2, m2, nv)) = self.radix.remove_leaf_all_nvme(lid) else {
                 return false;
             };
-            self.free_pages.extend(p1);
+            self.free_logical_pages(&p1, engine);
             if let Some(m) = m1 {
                 self.free_mamba_slots.push(m);
             }
@@ -1444,7 +1491,7 @@ impl PoolAllocator {
         let gpu_ms = self.radix.nodes[vid].mamba_slot;
         let st_bytes = if gpu_ms.is_some() { self.nvme_state_bytes } else { 0 };
         let disk_b = NvmeKvStore::segment_disk_bytes(n_pages, self.nvme_bytes_per_page, st_bytes);
-        if !self.ensure_nvme_space(disk_b, metrics) {
+        if !self.ensure_nvme_space(disk_b, metrics, engine) {
             return false;
         }
         let Ok(mut buf) = AlignedBuf::alloc(disk_b as usize) else {
@@ -1544,7 +1591,7 @@ impl PoolAllocator {
         ar.shared_page_count = pages;
     }
 
-    fn alloc_l2_pages(&mut self, count: usize) -> Option<Vec<i32>> {
+    fn alloc_l2_pages(&mut self, count: usize, engine: &mut EngineHandle) -> Option<Vec<i32>> {
         if count == 0 {
             return Some(Vec::new());
         }
@@ -1558,7 +1605,7 @@ impl PoolAllocator {
             let Some((p1, m1, p2, m2)) = self.radix.remove_leaf_all(lid) else {
                 return None;
             };
-            self.free_pages.extend(p1);
+            self.free_logical_pages(&p1, engine);
             if let Some(m) = m1 {
                 self.free_mamba_slots.push(m);
             }
@@ -1578,7 +1625,7 @@ impl PoolAllocator {
         Some(out)
     }
 
-    fn alloc_l2_mamba(&mut self) -> Option<i32> {
+    fn alloc_l2_mamba(&mut self, engine: &mut EngineHandle) -> Option<i32> {
         if self.total_l2_mamba == 0 {
             return None;
         }
@@ -1588,7 +1635,7 @@ impl PoolAllocator {
         let vid = self.radix.find_l2_mamba_evict_lru()?;
         if self.radix.nodes[vid].children.is_empty() && !self.radix.nodes[vid].is_kv_in_l1() {
             let (p1, m1, p2, m2) = self.radix.remove_leaf_all(vid)?;
-            self.free_pages.extend(p1);
+            self.free_logical_pages(&p1, engine);
             if let Some(m) = m1 {
                 self.free_mamba_slots.push(m);
             }
@@ -1604,6 +1651,9 @@ impl PoolAllocator {
         engine: &mut EngineHandle,
         metrics: &SchedulerMetrics,
     ) -> Option<Vec<i32>> {
+        if self.free_pages.len() < count && !self.quarantined.is_empty() {
+            self.free_logical_pages(&[], engine);
+        }
         while self.free_pages.len() < count {
             let Some(vid) = self.radix.find_l1_kv_evict_lru() else {
                 return None;
@@ -1611,10 +1661,10 @@ impl PoolAllocator {
             let n_pages = self.radix.nodes[vid].kv_pages.len();
             let mut offloaded = false;
             if self.total_l2_pages > 0 && n_pages > 0 && n_pages <= self.total_l2_pages {
-                if let Some(l2_pages) = self.alloc_l2_pages(n_pages) {
+                if let Some(l2_pages) = self.alloc_l2_pages(n_pages, engine) {
                     let gpu_ms = self.radix.nodes[vid].mamba_slot;
                     let l2_ms = if gpu_ms.is_some() {
-                        self.alloc_l2_mamba()
+                        self.alloc_l2_mamba(engine)
                     } else {
                         None
                     };
@@ -1693,7 +1743,7 @@ impl PoolAllocator {
         let gpu_ms = self.radix.nodes[vid].mamba_slot?;
         // With HiCache enabled, offload ONLY the Mamba checkpoint to L2 Host while keeping KV hot in L1!
         if self.total_l2_mamba > 0 {
-            if let Some(l2_ms) = self.alloc_l2_mamba() {
+            if let Some(l2_ms) = self.alloc_l2_mamba(engine) {
                 if engine.hicache_offload_mamba(gpu_ms, l2_ms).is_ok() {
                     self.radix.nodes[vid].mamba_slot = None;
                     self.radix.nodes[vid].host_mamba_slot = Some(l2_ms);
@@ -2002,7 +2052,34 @@ fn finish_request(
         .store(pools.used_pages() as i64, Ordering::Relaxed);
 }
 
-/// Offload one running decoding request's private KV pages + state to L3 NVMe so active peers can continue.
+// Pausing private tails alone cannot help if the pinned checkpoints leave
+// too little space for even one decoder to reach its requested length.
+fn can_keep_paused_prefix(
+    running: &[ActiveRequest],
+    free: usize,
+    page_size: usize,
+    max_spec: usize,
+) -> bool {
+    let mut decoders = running.iter().filter(|r| r.phase == ReqPhase::Decode);
+    let reclaimable = free
+        + decoders
+            .clone()
+            .map(|r| r.kv_pages.len() - r.shared_page_count)
+            .sum::<usize>();
+    decoders.any(|r| {
+        let remaining = r.req.max_tokens.saturating_sub(r.completion_tokens);
+        let end = r.seq_len.saturating_add(remaining).saturating_add(max_spec);
+        end.div_ceil(page_size) <= reclaimable + r.shared_page_count
+    })
+}
+
+// Wait for enough headroom for one more page per running request. When
+// idle, let the allocator reclaim unused checkpoints to resume the queue.
+fn can_resume_pages(need: usize, free: usize, active: usize) -> bool {
+    active == 0 || free > need + active
+}
+
+/// Offload one decoding request. Normally its shared prefix stays pinned.
 fn pause_victim_to_nvme(
     running: &mut Vec<ActiveRequest>,
     paused: &mut VecDeque<PausedSession>,
@@ -2023,11 +2100,23 @@ fn pause_victim_to_nvme(
     else {
         return false;
     };
-    let priv_pages = &running[vidx].kv_pages[running[vidx].shared_page_count..];
-    let n_pages = priv_pages.len();
+    let victim = &running[vidx];
+    let keep_prefix = can_keep_paused_prefix(
+        running,
+        pools.free_pages.len(),
+        pools.radix.page_size,
+        metrics.max_spec_tokens.load(Ordering::Relaxed) as usize,
+    );
+    let start = if keep_prefix {
+        victim.shared_page_count
+    } else {
+        0
+    };
+    let snapshot = &victim.kv_pages[start..];
+    let n_pages = snapshot.len();
     let st_b = pools.nvme_state_bytes;
     let disk_b = NvmeKvStore::segment_disk_bytes(n_pages, pools.nvme_bytes_per_page, st_b);
-    if !pools.ensure_nvme_space(disk_b, metrics) {
+    if !pools.ensure_nvme_space(disk_b, metrics, engine) {
         return false;
     }
     let Ok(mut buf) = AlignedBuf::alloc(disk_b as usize) else {
@@ -2036,7 +2125,7 @@ fn pause_victim_to_nvme(
     let pages_len = n_pages * (pools.nvme_bytes_per_page as usize);
     if engine
         .export_pages_to_host(
-            priv_pages,
+            snapshot,
             &mut buf.as_mut_slice()[NVME_HEADER_BYTES..NVME_HEADER_BYTES + pages_len],
         )
         .is_err()
@@ -2059,9 +2148,15 @@ fn pause_victim_to_nvme(
         return false;
     };
 
-    let ar = running.remove(vidx);
-    let priv_owned = ar.kv_pages[ar.shared_page_count..].to_vec();
-    pools.free_logical_pages(&priv_owned, engine);
+    let mut ar = running.remove(vidx);
+    pools.free_logical_pages(&ar.kv_pages[ar.shared_page_count..], engine);
+    if !keep_prefix && ar.radix_node != 0 {
+        // The complete snapshot is durable. Release only this reference.
+        // Any live siblings retain their mappings through the radix tree.
+        pools.radix.dec_ref(ar.radix_node);
+        ar.radix_node = 0;
+        ar.shared_page_count = 0;
+    }
     pools.free_req_slots.push(ar.req_slot);
     pools.free_mamba_slots.push(ar.mamba_slot);
     metrics
@@ -2092,6 +2187,12 @@ fn pause_victim_to_nvme(
     true
 }
 
+// Busy schedulers defer to the next round. An idle scheduler has no
+// other requests to free capacity, so a persistent failure must surface.
+fn restore_with_idle_retry(idle: bool, mut restore: impl FnMut() -> bool) -> bool {
+    restore() || (idle && restore())
+}
+
 fn try_resume_paused_session(
     paused: &mut VecDeque<PausedSession>,
     running: &mut Vec<ActiveRequest>,
@@ -2110,6 +2211,10 @@ fn try_resume_paused_session(
                 pools.radix.dec_ref(ps.radix_node);
             }
             continue;
+        }
+        if !can_resume_pages(ps.seg_info.num_pages, pools.free_pages.len(), running.len()) {
+            paused.push_front(ps);
+            break;
         }
         let Some(req_slot) = pools.free_req_slots.pop() else {
             paused.push_front(ps);
@@ -2335,6 +2440,97 @@ fn hy4_groups_prefill(group: Option<&str>, four: Option<&str>) -> bool {
     }
 }
 
+fn hy4_interleave_tokens(arch: i32, tiered: bool, value: Option<&str>) -> usize {
+    if !tiered || arch != magnon_ffi::MagnonModelArch::Hy4Flash as i32 {
+        return 0;
+    }
+    value
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| matches!(n, 512 | 1024 | 2048 | 4096 | 8192))
+        .unwrap_or(0)
+}
+
+// A decode consisting only of reasoning delimiters can leave a text
+// stream waiting across two prefills. Bound just the next one without
+// changing token emission or depending on the HTTP consumer's timing.
+fn hy4_followup_limit(limit: usize, accepted: &[i32]) -> usize {
+    if !accepted.is_empty()
+        && accepted
+            .iter()
+            .all(|&id| matches!(id, HY4_THINK_BEGIN | HY4_THINK_END))
+    {
+        limit.min(512)
+    } else {
+        limit
+    }
+}
+
+// One dispatch per turn, including batched short prefills. Preserve both
+// queues' relative order and move the reply channel with its request.
+fn next_prefill(
+    running: &mut [ActiveRequest],
+    chunk_size: usize,
+    limit: usize,
+    decode_due: &mut bool,
+) -> Option<(usize, usize)> {
+    let first = running.iter().position(|r| r.phase == ReqPhase::Prefill);
+    let mixed = limit != 0
+        && first.is_some()
+        && running.iter().any(|r| r.phase == ReqPhase::Decode)
+        && running.iter().all(|r| plain_text(&r.req));
+    if !mixed {
+        *decode_due = false;
+        return first.map(|idx| (idx, chunk_size));
+    }
+    *decode_due = !*decode_due;
+    if *decode_due {
+        first.map(|idx| (idx, chunk_size.min(limit)))
+    } else {
+        running.sort_by_key(|r| r.phase == ReqPhase::Prefill);
+        None
+    }
+}
+
+// A pause or cancellation during page reservation can shrink this prefix.
+fn decode_prefix_len(running: &[ActiveRequest]) -> usize {
+    running.partition_point(|r| r.phase == ReqPhase::Decode)
+}
+
+fn decode_slots_match(batch: &[ActiveRequest], results: &[MagnonStepResult]) -> bool {
+    results.len() == batch.len()
+        && results
+            .iter()
+            .zip(batch)
+            .all(|(res, ar)| res.req_slot == ar.req_slot)
+}
+
+fn log_progress(
+    epoch: Instant,
+    start_us: u128,
+    ar: &ActiveRequest,
+    input: usize,
+    before: usize,
+    result: &MagnonStepResult,
+) {
+    let phase = if input == 0 { "decode" } else { "prefill" };
+    let accepted = if input == 0 {
+        result.num_accepted
+    } else {
+        i32::from(ar.prefill_pos == ar.req.prompt_tokens.len())
+    };
+    let ids = &result.accepted_tokens[..ar.completion_tokens - before];
+    info!(
+        "HY4_PROGRESS req_id={} t_us={} start_us={start_us} phase={phase} prompt={} cached={} input={input} emitted={} accepted={accepted} suffix={} bypass={} ids={ids:?}",
+        ar.req.req_id,
+        epoch.elapsed().as_micros(),
+        ar.req.prompt_tokens.len(),
+        ar.cached_prefix_len,
+        ar.completion_tokens,
+        result.used_suffix,
+        result.used_bypass,
+    );
+}
+
 fn quiet_window_us(hy4_burst: bool, pending: usize) -> u128 {
     if hy4_burst && !pending.is_multiple_of(4) {
         1500
@@ -2361,7 +2557,11 @@ fn run_scheduler_loop(
     hy4_prefill: Hy4Prefill,
     prefix: PrefixCheckpoints,
     is_tiered: bool,
+    interleave_tokens: usize,
+    progress_epoch: Option<Instant>,
 ) {
+    let mut decode_due = false;
+    let mut next_limit = interleave_tokens;
     let page_size = spec.kv_page_size;
     let max_spec = spec.max_spec_tokens;
     let mut pools = PoolAllocator::new(
@@ -2476,15 +2676,19 @@ fn run_scheduler_loop(
             .iter()
             .any(|r| r.phase == ReqPhase::Prefill && r.cached_prefix_len == 0 && !r.radix_ckpt_saved);
 
+        let mut blocked_by = "max_running";
         while running.len() < max_running && !waiting.is_empty() {
-            if has_cold_prefill && running.len() >= 1 {
+            if has_cold_prefill {
+                blocked_by = "cold_prefill";
                 break;
             }
             let Some(req_slot) = pools.free_req_slots.pop() else {
+                blocked_by = "request_slot";
                 break;
             };
             let Some(mamba_slot) = pools.alloc_mamba_slot(engine, &metrics) else {
                 pools.free_req_slots.push(req_slot);
+                blocked_by = "state_slot";
                 break;
             };
             let Some((mut req, tx)) = waiting.pop_front() else {
@@ -2536,11 +2740,20 @@ fn run_scheduler_loop(
             };
 
             if needs_l2_restore && radix_node != 0 {
-                if !pools.restore_prefix_to_l1(radix_node, engine, &metrics) {
+                if !restore_with_idle_retry(running.is_empty(), || {
+                    pools.restore_prefix_to_l1(radix_node, engine, &metrics)
+                }) {
                     pools.radix.dec_ref(radix_node);
                     pools.free_req_slots.push(req_slot);
                     pools.free_mamba_slots.push(mamba_slot);
+                    if running.is_empty() {
+                        let _ = tx.send(StreamEvent::Error(
+                            "KV prefix restore failed after retry".into(),
+                        ));
+                        continue;
+                    }
                     waiting.push_front((req, tx));
+                    blocked_by = "prefix_restore";
                     break;
                 }
             }
@@ -2573,6 +2786,7 @@ fn run_scheduler_loop(
                     continue;
                 }
                 waiting.push_front((req, tx));
+                blocked_by = "kv_pages";
                 break;
             };
 
@@ -2716,6 +2930,13 @@ fn run_scheduler_loop(
                     prompt_len < 129 && !has_sibling_prefix
                 };
 
+            if let Some(epoch) = progress_epoch {
+                info!(
+                    "HY4_ADMIT req_id={} t_us={} prompt={prompt_len} cached={matched_toks} slot={req_slot}",
+                    req.req_id,
+                    epoch.elapsed().as_micros(),
+                );
+            }
             running.push(ActiveRequest {
                 req,
                 tx,
@@ -2740,8 +2961,19 @@ fn run_scheduler_loop(
 
             if will_cold_prefill {
                 // Let this request run its prefill & populate the Radix prefix cache first!
+                blocked_by = "cold_prefill";
                 break;
             }
+        }
+        if let Some(epoch) = progress_epoch
+            && let Some((req, _)) = waiting.front()
+        {
+            info!(
+                "HY4_BLOCKED req_id={} t_us={} reason={blocked_by} waiting={}",
+                req.req_id,
+                epoch.elapsed().as_micros(),
+                waiting.len(),
+            );
         }
 
         metrics
@@ -2759,7 +2991,10 @@ fn run_scheduler_loop(
         }
 
         // 4. Execute Prefill (Single-Pass Ragged Short Prefill, Fixed-W Batched Tail, OR Single Chunked Prefill!)
-        if let Some(pf_idx) = running.iter().position(|r| r.phase == ReqPhase::Prefill) {
+        let limit = std::mem::replace(&mut next_limit, interleave_tokens);
+        if let Some((pf_idx, budget)) =
+            next_prefill(&mut running, chunk_size, limit, &mut decode_due)
+        {
             // Collect all text-only short prefill requests eligible for batched execution
             let short_pf_indices: Vec<usize> = running
                 .iter()
@@ -2774,6 +3009,7 @@ fn run_scheduler_loop(
                 .map(|(idx, _)| idx)
                 .collect();
 
+            let batch_limit = if decode_due { budget.min(2048) } else { 2048 };
             let mut batch_plan: Option<(Vec<(usize, usize)>, PrefillStep)> = None;
             if short_pf_indices.len() >= 2 {
                 // Finish tails first, then prefill page-aligned checkpoints.
@@ -2793,7 +3029,7 @@ fn run_scheduler_loop(
                             continue;
                         }
                         let width = (if pending { end } else { len }) - ar.prefill_pos;
-                        if (1..=512).contains(&width) && rows + width <= 2048 {
+                        if (1..=512).contains(&width) && rows + width <= batch_limit {
                             items.push((i, width));
                             rows += width;
                         }
@@ -2888,10 +3124,12 @@ fn run_scheduler_loop(
                     .collect();
 
                 let mut done_list: Vec<(usize, FinishReason)> = Vec::new();
+                let start = progress_epoch.map(|t| t.elapsed().as_micros());
                 match engine.prefill_batch(&prefill_reqs) {
                     Ok(results) => {
                         for (&(idx, step_w), res) in batch_items.iter().zip(results.iter()) {
                             let ar = &mut running[idx];
+                            let before = ar.completion_tokens;
                             ar.prefill_pos += step_w;
                             ar.seq_len = ar.prefill_pos;
                             if step == PrefillStep::Checkpoint && !ar.radix_ckpt_saved {
@@ -2920,6 +3158,9 @@ fn run_scheduler_loop(
                                 } else {
                                     ar.phase = ReqPhase::Decode;
                                 }
+                            }
+                            if let (Some(epoch), Some(t)) = (progress_epoch, start) {
+                                log_progress(epoch, t, ar, step_w, before, res);
                             }
                         }
                     }
@@ -2966,8 +3207,11 @@ fn run_scheduler_loop(
                     {
                         checkpoint = pos;
                     }
-                    let target_end = (ar.prefill_pos + chunk_size)
-                        .min(if can_ckpt { checkpoint } else { prompt_len });
+                    let target_end = (ar.prefill_pos + budget).min(if can_ckpt {
+                        checkpoint
+                    } else {
+                        prompt_len
+                    });
                     let cur = target_end - ar.prefill_pos;
                     let is_final = target_end == prompt_len;
 
@@ -3024,8 +3268,10 @@ fn run_scheduler_loop(
                         sampling: ar.req.sampling,
                     };
 
+                    let start = progress_epoch.map(|t| t.elapsed().as_micros());
                     match engine.prefill_batch(&[prefill_req]) {
                         Ok(results) => {
+                            let before = ar.completion_tokens;
                             ar.vis_consumed += chunk_vis;
                             ar.prefill_pos = target_end;
                             ar.seq_len = target_end;
@@ -3057,6 +3303,9 @@ fn run_scheduler_loop(
                                     ar.phase = ReqPhase::Decode;
                                 }
                             }
+                            if let (Some(epoch), Some(t)) = (progress_epoch, start) {
+                                log_progress(epoch, t, ar, cur, before, &results[0]);
+                            }
                         }
                         Err(e) => {
                             error!("Prefill error for {}: {e}", ar.req.req_id);
@@ -3083,7 +3332,7 @@ fn run_scheduler_loop(
         // If L1+L2 is full under high concurrency and L3 NVMe is enabled, preempt a peer to NVMe cleanly!
         let mut aborted_indices = Vec::new();
         let mut idx = 0usize;
-        while idx < running.len() {
+        while idx < running.len() && running[idx].phase == ReqPhase::Decode {
             if running[idx].tx.is_closed() {
                 aborted_indices.push((idx, FinishReason::Aborted));
                 idx += 1;
@@ -3105,6 +3354,10 @@ fn run_scheduler_loop(
                     .min(max_req_pages.saturating_sub(running[idx].kv_pages.len()));
                 if extra > 0 {
                     let mut got = pools.alloc_pages(extra, engine, &metrics);
+                    let required = need_pages - running[idx].kv_pages.len();
+                    if got.is_none() && extra > required {
+                        got = pools.alloc_pages(required, engine, &metrics);
+                    }
                     if got.is_none() && pause_victim_to_nvme(&mut running, &mut paused, &mut pools, engine, &metrics) {
                         // Restart scan since `running` shrank
                         aborted_indices.clear();
@@ -3127,14 +3380,16 @@ fn run_scheduler_loop(
             let ar = running.remove(idx);
             finish_request(ar, fr, &mut pools, engine, &metrics);
         }
-        if running.is_empty() {
+        let n_decode = decode_prefix_len(&running);
+        if n_decode == 0 {
             continue;
         }
-
+        let mixed = interleave_tokens != 0 && n_decode < running.len();
+        let batch = &mut running[..n_decode];
         if hy4_prefill != Hy4Prefill::Off {
-            order_hy4_first_decode(&mut running, hy4_prefill);
+            order_hy4_first_decode(batch, hy4_prefill);
         }
-        let decode_reqs: Vec<MagnonDecodeReq> = running
+        let decode_reqs: Vec<MagnonDecodeReq> = batch
             .iter()
             .map(|ar| MagnonDecodeReq {
                 req_slot: ar.req_slot,
@@ -3148,7 +3403,13 @@ fn run_scheduler_loop(
             .collect();
 
         let step_t0 = Instant::now();
-        match engine.decode_batch(&decode_reqs) {
+        let decoded = engine.decode_batch(&decode_reqs).and_then(|results| {
+            if interleave_tokens != 0 && !decode_slots_match(batch, &results) {
+                anyhow::bail!("HY4 decode result slot mismatch");
+            }
+            Ok(results)
+        });
+        match decoded {
             Ok(results) => {
                 let step_dt_s = step_t0.elapsed().as_secs_f64();
                 let mut done_list: Vec<(usize, FinishReason)> = Vec::new();
@@ -3158,7 +3419,8 @@ fn run_scheduler_loop(
                 let mut any_suffix_skip = false;
                 let mut any_bypass = false;
 
-                for (idx, (ar, res)) in running.iter_mut().zip(results.iter()).enumerate() {
+                for (idx, (ar, res)) in batch.iter_mut().zip(results.iter()).enumerate() {
+                    let before = ar.completion_tokens;
                     let n_acc = (res.num_accepted.clamp(1, max_spec as i32)) as usize;
                     ar.seq_len += n_acc;
                     if res.used_suffix != 0 {
@@ -3188,8 +3450,20 @@ fn run_scheduler_loop(
                             break;
                         }
                     }
+                    if let Some(epoch) = progress_epoch {
+                        log_progress(
+                            epoch,
+                            step_t0.duration_since(epoch).as_micros(),
+                            ar,
+                            0,
+                            before,
+                            res,
+                        );
+                    }
                     if let Some(fr) = req_done {
                         done_list.push((idx, fr));
+                    } else if mixed {
+                        next_limit = hy4_followup_limit(next_limit, &res.accepted_tokens[..n_acc]);
                     }
                 }
 
@@ -3240,10 +3514,7 @@ fn run_scheduler_loop(
                     let gen_tps = win_gen_toks as f64 / win_decode_s;
                     info!(
                         "Decode batch, #running-req: {}, accept len: {:.2}, accept rate: {:.2}, gen throughput (token/s): {:.2}",
-                        running.len(),
-                        al,
-                        ar,
-                        gen_tps
+                        n_decode, al, ar, gen_tps
                     );
                     win_steps = 0;
                     win_spec_reqs = 0;
@@ -3264,7 +3535,7 @@ fn run_scheduler_loop(
             }
             Err(e) => {
                 error!("Batched decode_step failed: {e}");
-                for ar in running.drain(..) {
+                for ar in running.drain(..n_decode) {
                     let _ = ar.tx.send(StreamEvent::Error(format!("Decode failed: {e}")));
                     finish_request(ar, FinishReason::Aborted, &mut pools, engine, &metrics);
                 }
@@ -3275,6 +3546,67 @@ fn run_scheduler_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_restore_retry_is_bounded() {
+        for (idle, succeeds_at, expected_calls, expected) in [
+            (true, 1, 1, true),
+            (true, 2, 2, true),
+            (true, 3, 2, false),
+            (false, 2, 1, false),
+        ] {
+            let mut calls = 0;
+            let ok = restore_with_idle_retry(idle, || {
+                calls += 1;
+                calls == succeeds_at
+            });
+            assert_eq!((ok, calls), (expected, expected_calls));
+        }
+    }
+
+    #[test]
+    fn nvme_pause_must_leave_one_decoder_room_to_finish() {
+        for (length, keep) in [(21760, false), (21504, true)] {
+            let mut running: Vec<_> = (0..3).map(request).collect();
+            for r in &mut running {
+                r.req.max_tokens = 512;
+                r.seq_len = length;
+                r.shared_page_count = length / 16 - 1;
+                r.kv_pages.resize(length / 16 + 2, 0);
+                r.phase = ReqPhase::Decode;
+            }
+            let free = 4096 - 3 * (length / 16 + 2);
+            assert_eq!(can_keep_paused_prefix(&running, free, 16, 8), keep);
+            // Do not immediately import the same three pages when there is
+            // still no space to grow the next decode batch.
+            assert!(!can_resume_pages(3, 3, 2));
+            assert!(can_resume_pages(3, 6, 2));
+            assert!(can_resume_pages(3, 0, 0));
+        }
+    }
+
+    #[test]
+    fn quarantine_until_invalidation_completes() {
+        let mut pool = PoolAllocator::new(1, 1, 3, 0, 0, None, 0, 0, 16);
+        pool.free_pages.clear();
+        pool.recycle_pages(&[1, 2], |_| anyhow::bail!("injected failure"));
+        assert!(pool.free_pages.is_empty());
+        assert_eq!(pool.quarantined, [1, 2]);
+        pool.recycle_pages(&[0], |pages| {
+            if pages == [1, 2] {
+                anyhow::bail!("still busy");
+            }
+            Ok(())
+        });
+        assert_eq!(pool.free_pages, [0]);
+        pool.recycle_pages(&[], |pages| {
+            assert_eq!(pages, [1, 2]);
+            Ok(())
+        });
+        pool.recycle_pages(&[], |_| panic!("released twice"));
+        assert_eq!(pool.free_pages, [0, 1, 2]);
+        assert!(pool.quarantined.is_empty());
+    }
+
     fn hy4_checkpoint(len: usize, cached: usize, chunk: usize, page: usize) -> Option<usize> {
         PrefixCheckpoints::new(magnon_ffi::MagnonModelArch::Hy4Flash as i32, chunk, 3, None, true)
             .boundary(len, cached, page)
@@ -3376,10 +3708,8 @@ mod tests {
         assert_eq!(slots.len(), 3);
     }
 
-    #[test]
-    fn hy4_first_decode_handles_short_tails_without_reordering_active_requests() {
-        use super::*;
-        let request = |slot: i32| ActiveRequest {
+    fn request(slot: i32) -> ActiveRequest {
+        ActiveRequest {
             req: GenerationRequest {
                 req_id: slot.to_string(),
                 prompt_tokens: vec![slot as u32; 128],
@@ -3408,7 +3738,177 @@ mod tests {
             num_vision_tokens: 0,
             vis_consumed: 0,
             radix_ckpt_saved: true,
-        };
+        }
+    }
+
+    #[test]
+    fn hy4_marker_only_decode_shortens_one_mixed_turn() {
+        assert_eq!(hy4_followup_limit(4096, &[120029]), 512);
+        assert_eq!(hy4_followup_limit(4096, &[120030]), 512);
+        assert_eq!(hy4_followup_limit(8192, &[120029, 120030]), 512);
+        assert_eq!(hy4_followup_limit(4096, &[120030, 42]), 4096);
+        assert_eq!(hy4_followup_limit(4096, &[]), 4096);
+        assert_eq!(hy4_followup_limit(0, &[120030]), 0);
+        assert_eq!(hy4_followup_limit(512, &[42]), 512);
+    }
+
+    #[test]
+    fn hy4_interleave_is_opt_in_for_tiered_hy4() {
+        use magnon_ffi::MagnonModelArch as Arch;
+        let hy4 = Arch::Hy4Flash as i32;
+        for setting in [
+            None,
+            Some("0"),
+            Some("1"),
+            Some("513"),
+            Some("65536"),
+            Some("a"),
+        ] {
+            assert_eq!(hy4_interleave_tokens(hy4, true, setting), 0);
+        }
+        for limit in [512, 1024, 2048, 4096, 8192] {
+            let text = limit.to_string();
+            assert_eq!(hy4_interleave_tokens(hy4, true, Some(&text)), limit);
+        }
+        assert_eq!(hy4_interleave_tokens(hy4, false, Some("512")), 0);
+        for model in [Arch::MuseGlimmer30B, Arch::Qwen435BNvfp4] {
+            assert_eq!(hy4_interleave_tokens(model as i32, true, Some("512")), 0);
+        }
+    }
+
+    #[test]
+    fn hy4_interleave_only_caps_mixed_plain_text() {
+        let mut due = false;
+        let mut batch = [request(1), request(2)];
+        assert_eq!(next_prefill(&mut [], 8192, 512, &mut due), None);
+        assert_eq!(next_prefill(&mut batch, 8192, 512, &mut due), None);
+        batch[0].phase = ReqPhase::Prefill;
+        batch[1].phase = ReqPhase::Prefill;
+        assert_eq!(
+            next_prefill(&mut batch, 8192, 512, &mut due),
+            Some((0, 8192))
+        );
+        batch[0].phase = ReqPhase::Decode;
+        assert_eq!(next_prefill(&mut batch, 8192, 0, &mut due), Some((1, 8192)));
+        batch[0].req.positions_3d = Some(vec![0; 384]);
+        assert_eq!(
+            next_prefill(&mut batch, 8192, 512, &mut due),
+            Some((1, 8192))
+        );
+        batch[0].req.positions_3d = None;
+        batch[1].req.radix_keys = Some(vec![]);
+        assert_eq!(
+            next_prefill(&mut batch, 8192, 512, &mut due),
+            Some((1, 8192))
+        );
+        batch[1].req.radix_keys = None;
+        assert!(!due);
+        assert_eq!(
+            next_prefill(&mut batch, 2048, 8192, &mut due),
+            Some((1, 2048))
+        );
+        assert!(due);
+    }
+
+    #[test]
+    fn hy4_interleave_bounds_both_phases_and_keeps_checkpoint() {
+        let mut due = false;
+        let mut batch = [request(7), request(2), request(9)];
+        for ar in &mut batch[..2] {
+            ar.phase = ReqPhase::Prefill;
+            ar.prefill_pos = 0;
+            ar.req.prompt_tokens.resize(4681, 1);
+        }
+        let mut events = vec![];
+        let mut clock = 0;
+        for _ in 0..20 {
+            match next_prefill(&mut batch, 8192, 512, &mut due) {
+                Some((idx, budget)) => {
+                    let ar = &mut batch[idx];
+                    let len = ar.req.prompt_tokens.len();
+                    let end = hy4_checkpoint(len, 0, 8192, 16)
+                        .filter(|&p| p > ar.prefill_pos)
+                        .unwrap_or_else(|| aligned_checkpoint(len, 16));
+                    ar.prefill_pos = (ar.prefill_pos + budget).min(end);
+                    clock += 7;
+                    events.push((clock, ar.prefill_pos));
+                }
+                None => {
+                    assert_eq!(batch[0].req_slot, 9);
+                    assert_eq!(batch[1].req_slot, 7);
+                    assert_eq!(batch[2].req_slot, 2);
+                    clock += 2;
+                }
+            }
+        }
+        assert_eq!(events.len(), 10);
+        assert!(events.windows(2).all(|w| w[1].0 - w[0].0 == 9));
+        assert_eq!(events[7].1, 4096);
+        assert_eq!(events[9].1, 4672);
+    }
+
+    #[test]
+    fn hy4_interleave_rebuilds_decode_batch_after_removal() {
+        let mut batch = vec![request(5), request(4), request(7), request(2), request(6)];
+        batch[0].phase = ReqPhase::Prefill;
+        batch[2].phase = ReqPhase::Prefill;
+        let mut due = true;
+        assert_eq!(next_prefill(&mut batch, 8192, 512, &mut due), None);
+        assert_eq!(decode_prefix_len(&batch), 3);
+        // Preempt the newest decode, then cancel the oldest.
+        assert_eq!(batch.remove(2).req_slot, 6);
+        assert_eq!(batch.remove(0).req_slot, 4);
+        let n = decode_prefix_len(&batch);
+        assert_eq!(n, 1);
+        assert_eq!((batch[0].req_slot, batch[0].mamba_slot), (2, 12));
+        // A decode error must finish only the participating requests.
+        batch.drain(..n);
+        assert_eq!(decode_prefix_len(&batch), 0);
+        assert_eq!(
+            next_prefill(&mut batch, 8192, 512, &mut due),
+            Some((0, 8192))
+        );
+        assert_eq!((batch[0].req_slot, batch[1].req_slot), (5, 7));
+    }
+
+    #[test]
+    fn hy4_interleave_handles_new_prefills_and_reversed_completions() {
+        let mut batch = vec![request(1), request(7), request(4)];
+        let mut due = false;
+        for slot in 9..16 {
+            let mut cold = request(slot);
+            cold.phase = ReqPhase::Prefill;
+            batch.push(cold);
+            assert_eq!(
+                next_prefill(&mut batch, 8192, 1024, &mut due),
+                Some((3, 1024))
+            );
+            // Another short prefill arrives after a long chunk.
+            let mut tail = request(slot + 10);
+            tail.phase = ReqPhase::Prefill;
+            batch.push(tail);
+            assert_eq!(next_prefill(&mut batch, 8192, 1024, &mut due), None);
+            let n = decode_prefix_len(&batch);
+            assert_eq!(n, 3);
+            let mut results: Vec<_> = batch[..n]
+                .iter()
+                .map(|ar| MagnonStepResult {
+                    req_slot: ar.req_slot,
+                    ..Default::default()
+                })
+                .collect();
+            assert!(decode_slots_match(&batch[..n], &results));
+            results.swap(0, 1);
+            assert!(!decode_slots_match(&batch[..n], &results));
+            assert!(!decode_slots_match(&batch[..n], &results[..0]));
+            // Cancel both prefills in reverse order. The next arrival starts a fresh turn.
+            assert_eq!(batch.pop().unwrap().req_slot, slot + 10);
+            assert_eq!(batch.pop().unwrap().req_slot, slot);
+        }
+    }
+
+    #[test]
+    fn hy4_first_decode_handles_short_tails_without_reordering_active_requests() {
         let mut peer = [request(0)];
         let mut sibling = request(1);
         sibling.req.prompt_tokens[..32].fill(0);

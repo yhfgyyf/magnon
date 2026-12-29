@@ -245,6 +245,18 @@ MAGNON_HY4_PREFILL_GROUP=16 ./target/release/magnon serve \
 | `MAGNON_HY4_VERIFY_TAU=<0..1>` | 只验证联合置信度达到阈值的前若干个 DFly2.1 草稿。整批共用一个阈值，置信度高的请求会得到更多验证行。建议从 `0.3` 开始，`0` 表示保留全部 8 行。 |
 | `MAGNON_HY4_MAX_DF_BATCH=<1..32>` | 仍使用 DFly2.1 起草的最大并发请求数（默认 `8`）。大于 8 时吞吐更高，但每个 token 在更宽的批次中计算，logits 与默认的单 token 路径有小幅差异。 |
 
+#### Hy4 分层 KV 与长短请求混跑
+
+Hy4.1-flash 在 `serve`、`audit-bf16` 和 `audit-dflash2` 中默认使用 `--kv-arch uva_comp --kv-evict lru --kv-host-gb 16`。16 GiB 主存预算只包括压缩 KV 历史和原文回退池，Engram、词嵌入和其他主存开销另计。启动日志会显示实际架构、逻辑 token 容量和锁页量。
+
+多文档场景下，主存充裕时可用 `--kv-host-gb 32` 保留更多独立前缀。要按主存容量自动选择架构和预算，传入 `--kv-arch auto --kv-host-gb 0`。UVA 注册失败时，引擎会回退到 DMA。
+
+- 仅对同时有预填充和解码就绪的 Hy4 分层纯文本请求，设置 `MAGNON_HY4_INTERLEAVE_TOKENS=4096` 可在一个预填充块后派发一轮解码。支持 512、1024、2048、4096 和 8192，默认关闭。如果有一路本轮只产生思考起止标记，下一块上限暂降为 512。实际输出间隔取决于上下文、硬件和客户端可见内容。
+- `MAGNON_HY4_PREFILL_PROBE=0` 可关闭长预填充的缺失组计数，始终按保守行数分批。默认共享临时区为 32,768 组。运行上限不超过 48 时，可用 `MAGNON_HY4_TRANSIENT_GROUPS=24576` 对照较小临时区。
+- 诊断时可用 `MAGNON_HY4_KV_TRACE=1` 查看每层累计计数。阶段 0 到 3 依次为预填充、普通解码、草稿与验证。字节计数表示请求的数据量。用 `MAGNON_HY4_PROGRESS=1` 记录排队、调度与输出时间，日志包含请求和输出 token ID，仅用于受控测试。
+- [测试脚本](tests/bench_hy4_kv.py) 会清理所连接服务的前缀缓存。只在独立测试实例运行，例如 `python3 tests/bench_hy4_kv.py --port 30100 --cases warmup,C1,C2 --out run-1`。服务打开进度日志后，可追加 `--progress-log server.log` 同时核对服务端提交间隔。
+- 做单路确定性审计时，用 `MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1` 启动服务。脚本加 `--cases D1 --require-replay-match` 后会对同一份 100 万 token 输入逐个核对冷跑和热重放的全部 512 个输出 ID。
+
 #### 常用启动参数（`magnon serve`）
 
 | 参数 | 默认值 | 说明 |
@@ -255,8 +267,10 @@ MAGNON_HY4_PREFILL_GROUP=16 ./target/release/magnon serve \
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE 监听地址与端口 |
 | `--max-running-requests <N>` | `32` | 最大并发请求数。上方 Muse 示例使用 `64`。 |
 | `--kv-dtype <MODE>` | `auto` | Hy4 默认 `bf16`，Muse 默认 `nvfp4_swa_fp8`，Qwen4 默认 `fp4` |
-| `--kv-arch <MODE>` | `auto` | 分层稀疏 KV 架构：`auto`、`full_gpu`、`uva_raw`、`dma_raw`、`uva_comp`、`dma_comp`（`auto` 下 Hy4 默认 `uva_comp` 解锁 1M 无损上下文，Qwen4/Muse 默认 `full_gpu`） |
+| `--kv-arch <MODE>` | Hy4 用 `uva_comp`，其他模型用 `full_gpu` | 支持 `full_gpu`、`uva_raw`、`dma_raw`、`uva_comp`、`dma_comp` 和 `auto`。Hy4 显式指定 `auto` 时按主存容量选择架构。 |
 | `--kv-evict <POLICY>` | `lru` | 分层 KV 的 GPU 热池淘汰策略：`lru`、`freq_decay`、`fair_quota` |
+| `--kv-host-gb <GiB>` | Hy4 的 `uva_comp` 用 `16`，其他情况用 `0` | 分层 KV 主存预算，0 表示自动分配 |
+| `--kv-hot-groups <N>` | `0` | 每层热组上限，0 表示按剩余显存分配 |
 | `--kv-nvme-dir <PATH>` / `--kv-nvme-gb <GiB>` | 关闭 / `64` | 可选 L3 NVMe 冷 KV 缓存目录与配额（建议配合高速 NVMe SSD 使用） |
 | `--hicache-host-gb <GiB>` | `-1`（自动） | `full_gpu` 模式下 L2 内存前缀缓存上限（`-1` 自动最高 16 GiB，`0` 关闭） |
 | `--no-dflash2` | `false` | 关闭投机解码 |

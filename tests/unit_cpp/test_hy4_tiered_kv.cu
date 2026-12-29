@@ -145,6 +145,43 @@ static void test_exp4_bit_exact_and_speed() {
     cudaFree(d_in); cudaFree(d_out); cudaFree(d_comp); cudaFree(d_ov); cudaFree(d_ov_ctr); cudaFree(d_stats);
 }
 
+// An encoder that wraps its raw counter will silently replace the first live group.
+static void test_exp4_capacity() {
+    constexpr int n = 5;
+    uint16_t* in;
+    uint8_t *comp, *raw;
+    uint32_t* count;
+    CHECK_CUDA(cudaMallocManaged(&in, n * HY4_GRP_RAW_BYTES));
+    CHECK_CUDA(cudaMallocManaged(&comp, n * EXP4_SLOT_STRIDE));
+    CHECK_CUDA(cudaMallocManaged(&raw, 2 * HY4_GRP_RAW_BYTES));
+    CHECK_CUDA(cudaMallocManaged(&count, sizeof(uint32_t)));
+    *count = 0;
+    for (int g = 0; g < n; ++g) {
+        const int escapes = 159 + g;
+        for (int j = 0; j < HY4_GRP_ELEMS; ++j) {
+            int e = j < escapes ? 32 + j : j % 15;
+            in[g * HY4_GRP_ELEMS + j] = static_cast<uint16_t>((e << 7) | g);
+        }
+    }
+    for (int g = 0; g < n; ++g) {
+        hy4_exp4_encode_batch_sm120(reinterpret_cast<__nv_bfloat16*>(in + g * HY4_GRP_ELEMS),
+            comp + g * EXP4_SLOT_STRIDE, raw, count, 2, nullptr, 1, nullptr);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    for (int g = 0; g < 4; ++g) {
+        auto* h = reinterpret_cast<Exp4GroupHeader*>(comp + g * EXP4_SLOT_STRIDE);
+        if (g < 2) {
+            CHECK_TRUE(h->flag == EXP4_FLAG_COMP && h->total_esc == 159 + g, "escape cutoff");
+        } else {
+            CHECK_TRUE(h->flag == EXP4_FLAG_RAW, "expected raw record");
+            CHECK_TRUE(std::memcmp(raw + (g - 2) * HY4_GRP_RAW_BYTES, in + g * HY4_GRP_ELEMS,
+                                   HY4_GRP_RAW_BYTES) == 0, "full raw pool overwrote live history");
+        }
+    }
+    CHECK_TRUE(*count > 2, "standalone encoder did not report exhaustion");
+    cudaFree(in); cudaFree(comp); cudaFree(raw); cudaFree(count);
+}
+
 static void test_tiered_directory_uva_and_policies(bool is_comp, int evict_policy, const char* label) {
     printf("[Test 2 - %s] 3-Phase Directory, Deduplication, Pinning, Eviction, Overflow & Verify Rollback\n", label);
     const int max_host_pages  = 256;
@@ -318,6 +355,64 @@ static void test_tiered_directory_uva_and_policies(bool is_comp, int evict_polic
     printf("  PASS: 0 bit diffs across %d resolved tokens | hits=%u unique_misses=%u (<=100) overflows=%u | invalidation=OK\n",
            R * K_GRP * 4, nh, nm, nov);
 
+    if (is_comp && evict_policy == 0) {
+        // Exercise the mapped-host production writer, including repeated import
+        // of a live GID, re-encoding to inline, and duplicate invalidations.
+        CHECK_CUDA(cudaMalloc(&ld.error_flags, sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&ld.raw_slot_by_gid, max_host_groups * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&ld.raw_owner, 8 * sizeof(uint32_t)));
+        for (int cap : {2, 8}) {
+            ld.raw_ov_cap = cap;
+            hy4_tiered_layer_reset_sm120(ld, nullptr);
+            for (auto& layer : h_layers12) layer = ld;
+            CHECK_CUDA(cudaMemcpy(d_layers12, h_layers12, sizeof(h_layers12), cudaMemcpyHostToDevice));
+            auto write = [&](int page, bool raw) {
+                std::vector<uint16_t> group(HY4_GRP_ELEMS, 0x3f80);
+                if (raw) {
+                    for (int j = 0; j < HY4_GRP_ELEMS; ++j)
+                        group[j] = static_cast<uint16_t>((j % 256) << 7 | page);
+                }
+                CHECK_CUDA(cudaMemset(ld.error_flags, 0, sizeof(uint32_t)));
+                CHECK_CUDA(cudaMemcpy(d_new_kv, group.data(), HY4_GRP_RAW_BYTES, cudaMemcpyHostToDevice));
+                hy4_tiered_commit_prefill_groups_sm120(ld, sc, d_new_kv, 4, page * 16, 0, 0,
+                                                        d_pt, true, true, nullptr, 0, nullptr);
+                uint32_t err = 0;
+                CHECK_CUDA(cudaMemcpy(&err, ld.error_flags, sizeof(err), cudaMemcpyDeviceToHost));
+                return err;
+            };
+            auto release = [&](int page) {
+                CHECK_CUDA(cudaMemcpy(d_inv_pg, &page, sizeof(page), cudaMemcpyHostToDevice));
+                hy4_tiered_invalidate_pages_sm120(d_layers12, d_inv_pg, 1, nullptr);
+                hy4_tiered_invalidate_pages_sm120(d_layers12, d_inv_pg, 1, nullptr);
+            };
+            auto check = [&](int page) {
+                const auto* h = reinterpret_cast<Exp4GroupHeader*>(ld.h_host_kv + 4 * page * EXP4_SLOT_STRIDE);
+                const uint32_t slot = h->tok_esc_off[0] | (uint32_t(h->tok_esc_off[1]) << 16);
+                CHECK_TRUE(h->flag == EXP4_FLAG_RAW && slot < unsigned(cap), "invalid raw slot");
+                const auto* src = reinterpret_cast<uint16_t*>(ld.h_host_raw_ov + slot * HY4_GRP_RAW_BYTES);
+                for (int j = 0; j < HY4_GRP_ELEMS; ++j)
+                    CHECK_TRUE(src[j] == ((j % 256) << 7 | page), "live raw slot modified");
+            };
+            for (int p = 0; p < cap; ++p) CHECK_TRUE(!write(p, true), "premature exhaustion");
+            for (int i = 0; i < 100; ++i) {
+                CHECK_TRUE(!write(0, true), "re-encode should reuse slot");
+                CHECK_TRUE(write(cap, true) == HY4_RAW_FULL, "missing capacity error");
+                for (int p = 0; p < cap; ++p) check(p);
+                release(cap / 2);
+                CHECK_TRUE(!write(cap, true), "free slot not reused");
+                check(cap);
+                CHECK_TRUE(!write(cap, false), "inline rewrite");
+                CHECK_TRUE(!write(cap / 2, true), "lost slot on inline rewrite");
+            }
+            for (int p = 0; p <= cap; ++p) release(p);
+            uint32_t owners[8];
+            CHECK_CUDA(cudaMemcpy(owners, ld.raw_owner, cap * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < cap; ++i) CHECK_TRUE(!owners[i], "leaked raw owner");
+            printf("  PASS: production raw pool capacity=%d, 100 exhaustion/reuse cycles, owners=0\n", cap);
+        }
+        cudaFree(ld.error_flags); cudaFree(ld.raw_slot_by_gid); cudaFree(ld.raw_owner);
+    }
+
     cudaFree(d_layers12); cudaFree(d_inv_pg);
     cudaFree(d_lpos); cudaFree(d_tlen); cudaFree(d_rreq); cudaFree(d_rst); cudaFree(d_phys);
     cudaFree(d_new_kv); cudaFree(d_pt);
@@ -340,6 +435,7 @@ int main() {
         return 0;
     }
     test_exp4_bit_exact_and_speed();
+    test_exp4_capacity();
     test_tiered_directory_uva_and_policies(false, 0, "S1 UVA Raw + E1 GlobalLRU");
     test_tiered_directory_uva_and_policies(true,  0, "S3a UVA EXP4-EX + E1 GlobalLRU");
     test_tiered_directory_uva_and_policies(false, 1, "S1 UVA Raw + E2 FreqDecayBypass");

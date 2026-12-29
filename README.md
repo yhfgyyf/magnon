@@ -245,6 +245,18 @@ These switches are off by default and can be combined with each other and with s
 | `MAGNON_HY4_VERIFY_TAU=<0..1>` | Verify only the leading DFly2.1 drafts whose joint confidence reaches this threshold. One threshold for the whole batch gives more verify rows to the more confident requests. `0.3` is a good start, and `0` keeps all 8 rows. |
 | `MAGNON_HY4_MAX_DF_BATCH=<1..32>` | Highest number of concurrent requests that still use DFly2.1 drafting (default `8`). Above 8 it raises throughput but computes each token in a wider batch, so logits differ slightly from the default single-token path. |
 
+#### Hy4 tiered KV and mixed traffic
+
+Hy4.1-flash defaults to `--kv-arch uva_comp --kv-evict lru --kv-host-gb 16` in `serve`, `audit-bf16` and `audit-dflash2`. The 16 GiB host budget covers compressed KV history and raw fallback storage. Engram, embeddings and other host allocations use additional memory. Check the startup log for the effective backend, logical token capacity and pinned bytes.
+
+Use `--kv-host-gb 32` to retain more independent document prefixes when host memory allows. For RAM-based selection of both backend and budget, pass `--kv-arch auto --kv-host-gb 0`. If UVA registration fails, the engine falls back to DMA.
+
+- Set `MAGNON_HY4_INTERLEAVE_TOKENS=4096` to alternate one prefill dispatch with one decode step when both are ready. This applies to plain text on tiered Hy4 only. Valid limits are 512, 1024, 2048, 4096 and 8192 tokens. Interleaving defaults to off. If a stream emits only reasoning delimiters, the next prefill is capped at 512 tokens. Visible output intervals depend on context length, hardware and stream content.
+- Set `MAGNON_HY4_PREFILL_PROBE=0` to skip counting distinct misses on long prefills and use conservative row slices. The shared transient area holds 32,768 groups by default. Test `MAGNON_HY4_TRANSIENT_GROUPS=24576` with at most 48 running requests.
+- `MAGNON_HY4_KV_TRACE=1` logs cumulative per-layer counters. Phases 0 through 3 denote prefill, single-token decode, drafting and verification. Byte counters report requested payloads. Use `MAGNON_HY4_PROGRESS=1` only in controlled tests because the queue and commit logs include request IDs and output token IDs.
+- [The regression driver](tests/bench_hy4_kv.py) flushes the prefix cache. Run it against a dedicated test service, for example `python3 tests/bench_hy4_kv.py --port 30100 --cases warmup,C1,C2 --out run-1`. Add `--progress-log server.log` with progress logging enabled to check server commit gaps too.
+- For a deterministic single-request audit, start the service with `MAGNON_HY4_ORDERED_W2=1 MAGNON_HY4_ORDERED_DSA=1 MAGNON_HY4_FIXED_LT=1`. Run the driver with `--cases D1 --require-replay-match` to check all 512 output IDs against the cold run after replaying the same one-million-token input.
+
 #### Common CLI Flags (`magnon serve`)
 
 | Flag | Default | Description |
@@ -255,8 +267,10 @@ These switches are off by default and can be combined with each other and with s
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE bind address and port |
 | `--max-running-requests <N>` | `32` | Max concurrent active sequences. The Muse example uses `64`. |
 | `--kv-dtype <MODE>` | `auto` | Auto selects `bf16` for Hy4, `nvfp4_swa_fp8` for Muse and `fp4` for Qwen4 |
-| `--kv-arch <MODE>` | `auto` | Tiered sparse KV mode: `auto`, `full_gpu`, `uva_raw`, `dma_raw`, `uva_comp`, `dma_comp` (auto uses `uva_comp` for Hy4 1M lossless KV and `full_gpu` for Qwen4/Muse) |
+| `--kv-arch <MODE>` | `uva_comp` for Hy4, `full_gpu` otherwise | Choose `full_gpu`, `uva_raw`, `dma_raw`, `uva_comp`, `dma_comp` or `auto`. On Hy4, `auto` selects a backend based on host RAM. |
 | `--kv-evict <POLICY>` | `lru` | GPU hot-pool eviction policy for tiered KV: `lru`, `freq_decay`, `fair_quota` |
+| `--kv-host-gb <GiB>` | `16` for Hy4 `uva_comp`, `0` otherwise | Host budget for tiered KV. Zero uses automatic sizing. |
+| `--kv-hot-groups <N>` | `0` | Per-layer hot group limit. Zero uses available GPU memory. |
 | `--kv-nvme-dir <PATH>` / `--kv-nvme-gb <GiB>` | off / `64` | Optional L3 NVMe cold KV cache directory and quota (recommended for fast NVMe SSDs) |
 | `--hicache-host-gb <GiB>` | `-1` (auto) | Host RAM L2 prefix cache budget in GiB when `full_gpu` is used (`-1` = auto up to 16 GiB, `0` = disable) |
 | `--no-dflash2` | `false` | Disable speculative decoding |

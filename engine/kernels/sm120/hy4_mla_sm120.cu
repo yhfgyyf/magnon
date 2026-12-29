@@ -3516,12 +3516,15 @@ void hy4_mla_decode_absorbed_sm120(
     const int32_t*       positions,
     const int32_t*       req_slots,
     Hy4MlaSplitKScratch& sk,
-    cudaStream_t stream
+    cudaStream_t stream, int row_base, int row_count
 ) {
     if (R <= 0) return;
 
     // Step A: q_abs [R, H, 512] = q_nope [R, H, 192] @ W_UK [H, 192, 512] (zero-copy cuBLASLt StridedBatched!)
-    run_mla_bmm_lt(streams, kv_b_w, q_full, q_abs_buf, R, H, false, stream);
+    // Slice only attention. Q and output projections retain the original full batch plan.
+    const int rows = row_count ? row_count : R;
+    const int offset = row_base * H;
+    if (!row_base) run_mla_bmm_lt(streams, kv_b_w, q_full, q_abs_buf, R, H, false, stream);
 
     // Step B: Head-Batched BF16 Tensor Core Split-K FlashMLA (replaces scalar CUDA-core across ALL R!)
     const int eff_kv = is_swa ? std::min(max_kv_len, models::HY4_SWA_WINDOW) : std::min(max_kv_len, models::HY4_DSA_TOPK);
@@ -3533,7 +3536,7 @@ void hy4_mla_decode_absorbed_sm120(
         num_splits = std::max(1, std::min(target_s, std::min(max_s_buf, 32)));
     }
 
-    dim3 grid(num_splits, H / 16, R);
+    dim3 grid(num_splits, H / 16, rows);
     if (is_swa) {
         hy4_mla_tc_splitk_decode_k<1><<<grid, 256, 0, stream>>>(
             q_abs_buf, q_full, swa_kv_ring, nullptr, nullptr, nullptr, 0,
@@ -3542,16 +3545,18 @@ void hy4_mla_decode_absorbed_sm120(
         );
     } else {
         hy4_mla_tc_splitk_decode_k<0><<<grid, 256, 0, stream>>>(
-            q_abs_buf, q_full, dsa_kv_pool, nullptr, topk_slots, topk_lens, topk_stride,
-            nullptr, nullptr, 0, sink_f32, sk.partial_o, sk.partial_lse, attn_lat_buf,
-            R, H, num_splits
+            q_abs_buf + offset * 512, q_full + offset * 256, dsa_kv_pool, nullptr, topk_slots, topk_lens, topk_stride,
+            nullptr, nullptr, 0, sink_f32, sk.partial_o, sk.partial_lse, attn_lat_buf + offset * 512,
+            rows, H, num_splits
         );
     }
     if (num_splits > 1) {
-        hy4_mla_reduce_sink_k<<<R * H, 128, 0, stream>>>(
-            sk.partial_o, sk.partial_lse, sink_f32, attn_lat_buf, R, H, num_splits
+        hy4_mla_reduce_sink_k<<<rows * H, 128, 0, stream>>>(
+            sk.partial_o, sk.partial_lse, sink_f32, attn_lat_buf + offset * 512, rows, H, num_splits
         );
     }
+
+    if (row_base + rows < R) return;
 
     // Step C: attn_out [R, H, 256] = attn_lat [R, H, 512] @ W_UV^T [H, 512, 256]
     const __nv_bfloat16* w_uv = kv_b_w + 192 * 512;
@@ -3737,14 +3742,17 @@ void hy4_mla_prefill_tile_sm120(
     int                  lin_tile_off,
     int32_t*             d_tmp_pos,
     Hy4MlaSplitKScratch& sk,
-    cudaStream_t stream
+    cudaStream_t stream, int row_base, int row_count
 ) {
     if (M_tile <= 0) return;
 
     // Fast SM120 BF16 Tensor Core FlashMLA Prefill (Q-in-Reg + Double-Buffered cp.async + direct sink fold!)
     // Use 32-head (512t, 2x KV reuse -> 151+ TFLOP/s!) when (H/32)*M_tile >= 376 (2+ full waves on 188 SMs!), else 16-head!
     if (M_tile >= 16) {
-        run_mla_bmm_lt(streams, kv_b_w, q_full_tile, q_abs_buf, M_tile, H, false, stream);
+        // Keep both BMMs and the head tiling fixed even for a short final slice.
+        const int rows = row_count ? row_count : M_tile;
+        const int offset = row_base * H;
+        if (!row_base) run_mla_bmm_lt(streams, kv_b_w, q_full_tile, q_abs_buf, M_tile, H, false, stream);
         const bool use_32h = ((H % 32 == 0) && ((H / 32) * M_tile >= 376));
         if (!is_swa) {
             if (use_32h) {
@@ -3760,18 +3768,18 @@ void hy4_mla_prefill_tile_sm120(
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bn32));
                     dsa32_attr = true;
                 }
-                dim3 grid(H / 32, M_tile, 1);
+                dim3 grid(H / 32, rows, 1);
                 hy4_mla_tc_flash_prefill_32h_k<0><<<grid, 512, smem_bn32, stream>>>(
-                    q_abs_buf, q_full_tile, dsa_kv_pool,
+                    q_abs_buf + offset * 512, q_full_tile + offset * 256, dsa_kv_pool,
                     topk_slots, topk_lens, models::HY4_DSA_TOPK,
-                    nullptr, sink_f32, attn_lat_buf, M_tile, H
+                    nullptr, sink_f32, attn_lat_buf + offset * 512, rows, H
                 );
             } else {
-                dim3 grid(H / 16, M_tile, 1);
+                dim3 grid(H / 16, rows, 1);
                 hy4_mla_tc_flash_prefill_k<0><<<grid, 256, 0, stream>>>(
-                    q_abs_buf, q_full_tile, dsa_kv_pool, nullptr,
+                    q_abs_buf + offset * 512, q_full_tile + offset * 256, dsa_kv_pool, nullptr,
                     topk_slots, topk_lens, models::HY4_DSA_TOPK,
-                    nullptr, nullptr, 0, sink_f32, attn_lat_buf, M_tile, H
+                    nullptr, nullptr, 0, sink_f32, attn_lat_buf + offset * 512, rows, H
                 );
             }
         } else {
@@ -3804,6 +3812,7 @@ void hy4_mla_prefill_tile_sm120(
                 );
             }
         }
+        if (row_base + rows < M_tile) return;
         const __nv_bfloat16* w_uv = kv_b_w + 192 * 512;
         run_mla_bmm_lt(streams, w_uv, attn_lat_buf, attn_out_tile, M_tile, H, true, stream);
         return;
