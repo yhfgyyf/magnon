@@ -247,7 +247,9 @@ These switches are off by default and can be combined with each other and with s
 
 #### Hy4 tiered KV and mixed traffic
 
-For a single long request, try `--kv-arch uva_comp --kv-evict lru --kv-host-gb 16`. The budget covers tiered history and raw fallback storage. Engram, embeddings and other host allocations use additional memory. Check the selected backend, logical token capacity, hot groups per layer and pinned bytes at startup. Smaller budgets retain fewer independent document prefixes.
+Hy4.1-flash defaults to `--kv-arch uva_comp --kv-evict lru --kv-host-gb 16` in `serve`, `audit-bf16` and `audit-dflash2`. The 16 GiB host budget covers compressed KV history and raw fallback storage. Engram, embeddings and other host allocations use additional memory. Check the startup log for the effective backend, logical token capacity and pinned bytes.
+
+Use `--kv-host-gb 32` to retain more independent document prefixes when host memory allows. For RAM-based selection of both backend and budget, pass `--kv-arch auto --kv-host-gb 0`. If UVA registration fails, the engine falls back to DMA.
 
 - Set `MAGNON_HY4_INTERLEAVE_TOKENS=4096` to alternate one prefill dispatch with one decode step when both are ready. This applies to plain text on tiered Hy4 only. Valid limits are 512, 1024, 2048, 4096 and 8192 tokens. Interleaving defaults to off. If a stream emits only reasoning delimiters, the next prefill is capped at 512 tokens. Visible output intervals depend on context length, hardware and stream content.
 - Set `MAGNON_HY4_PREFILL_PROBE=0` to skip counting distinct misses on long prefills and use conservative row slices. The shared transient area holds 32,768 groups by default. Test `MAGNON_HY4_TRANSIENT_GROUPS=24576` with at most 48 running requests.
@@ -265,9 +267,9 @@ For a single long request, try `--kv-arch uva_comp --kv-evict lru --kv-host-gb 1
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE bind address and port |
 | `--max-running-requests <N>` | `32` | Max concurrent active sequences. The Muse example uses `64`. |
 | `--kv-dtype <MODE>` | `auto` | Auto selects `bf16` for Hy4, `nvfp4_swa_fp8` for Muse and `fp4` for Qwen4 |
-| `--kv-arch <MODE>` | `auto` | Tiered sparse KV mode: `auto`, `full_gpu`, `uva_raw`, `dma_raw`, `uva_comp`, `dma_comp` (auto uses `uva_comp` for Hy4 1M lossless KV and `full_gpu` for Qwen4/Muse) |
+| `--kv-arch <MODE>` | `uva_comp` for Hy4, `full_gpu` otherwise | Choose `full_gpu`, `uva_raw`, `dma_raw`, `uva_comp`, `dma_comp` or `auto`. On Hy4, `auto` selects a backend based on host RAM. |
 | `--kv-evict <POLICY>` | `lru` | GPU hot-pool eviction policy for tiered KV: `lru`, `freq_decay`, `fair_quota` |
-| `--kv-host-gb <GiB>` | `0` | Host budget for tiered KV. Zero uses automatic sizing. |
+| `--kv-host-gb <GiB>` | `16` for Hy4 `uva_comp`, `0` otherwise | Host budget for tiered KV. Zero uses automatic sizing. |
 | `--kv-hot-groups <N>` | `0` | Per-layer hot group limit. Zero uses available GPU memory. |
 | `--kv-nvme-dir <PATH>` / `--kv-nvme-gb <GiB>` | off / `64` | Optional L3 NVMe cold KV cache directory and quota (recommended for fast NVMe SSDs) |
 | `--hicache-host-gb <GiB>` | `-1` (auto) | Host RAM L2 prefix cache budget in GiB when `full_gpu` is used (`-1` = auto up to 16 GiB, `0` = disable) |
