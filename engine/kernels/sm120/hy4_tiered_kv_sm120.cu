@@ -44,11 +44,42 @@ __device__ __forceinline__ void copy_raw_group_cta128(
     if (tid < 32) d4[tid + 256] = s4[tid + 256];
 }
 
+__device__ __forceinline__ void tiered_error(uint32_t* flags, uint32_t bit) {
+    if (flags) atomicOr(flags, bit);
+}
+
+// A slot remains owned until its page is invalidated or the same group is re-encoded.
+// Group writes are serialized on the compute stream. Different groups may race for a free slot.
+__device__ __forceinline__ void release_raw(const Hy4TieredLayerDev& ld, int gid) {
+    if (!ld.raw_slot_by_gid || !ld.raw_slot_by_gid[gid]) return;
+    uint32_t slot = atomicExch(ld.raw_slot_by_gid + gid, 0u);
+    if (slot) {
+        auto* rec = ld.d_host_kv_uva + static_cast<int64_t>(gid) * EXP4_SLOT_STRIDE;
+        reinterpret_cast<Exp4GroupHeader*>(rec)->total_bytes = 0;
+        atomicCAS(ld.raw_owner + slot - 1, static_cast<uint32_t>(gid + 1), 0u);
+    }
+}
+
+__device__ __forceinline__ uint32_t reserve_raw(const Hy4TieredLayerDev& ld, int gid) {
+    if (ld.raw_slot_by_gid[gid]) return ld.raw_slot_by_gid[gid] - 1;
+    const uint32_t cap = static_cast<uint32_t>(ld.raw_ov_cap);
+    const uint32_t start = atomicAdd(ld.d_raw_ov_alloc_ctr, 1u) % cap;
+    for (uint32_t i = 0; i < cap; ++i) {
+        uint32_t slot = (start + i) % cap;
+        if (atomicCAS(ld.raw_owner + slot, 0u, static_cast<uint32_t>(gid + 1)) == 0u) {
+            ld.raw_slot_by_gid[gid] = slot + 1;
+            return slot;
+        }
+    }
+    tiered_error(ld.error_flags, HY4_RAW_FULL);
+    return DIR_INVALID;
+}
+
 // CTA-parallel (128 threads = 4 warps) EXP4-EX Lossless Encode:
 //   src_bf16: [2,304] BF16 (4 tokens x 576)
 //   dst_slot: [EXP4_SLOT_STRIDE] compressed slot (header + sm + nib + esc)
 //   If escapes > EXP4_MAX_ESC_INLINE: allocates raw overflow slot & writes raw 4,608 B verbatim!
-//   Returns actual encoded byte count (0 if overflowed to raw).
+//   Returns the encoded byte count or zero if a bounded raw pool was exhausted.
 __device__ __forceinline__ uint32_t exp4_encode_group_cta128(
     const uint16_t* __restrict__ src_u16,
     uint8_t*        __restrict__ dst_slot,
@@ -56,7 +87,8 @@ __device__ __forceinline__ uint32_t exp4_encode_group_cta128(
     uint32_t*       __restrict__ raw_ov_ctr,
     int32_t                      raw_ov_cap,
     uint32_t&                    out_is_raw,
-    uint32_t&                    out_total_esc
+    uint32_t&                    out_total_esc,
+    const Hy4TieredLayerDev*     layer = nullptr, int gid = -1
 ) {
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;  // 0..3 -> token 0..3
@@ -150,8 +182,10 @@ __device__ __forceinline__ uint32_t exp4_encode_group_cta128(
         s_total_esc = acc;
         if (acc > static_cast<uint32_t>(EXP4_MAX_ESC_INLINE)) {
             if (raw_ov_pool && raw_ov_ctr && raw_ov_cap > 0) {
-                uint32_t idx = atomicAdd(raw_ov_ctr, 1u);
-                s_ov_idx = (idx < static_cast<uint32_t>(raw_ov_cap)) ? idx : (idx % static_cast<uint32_t>(raw_ov_cap));
+                // Standalone encoder callers inspect the counter before decoding.
+                const uint32_t idx = layer && layer->raw_owner
+                    ? reserve_raw(*layer, gid) : atomicAdd(raw_ov_ctr, 1u);
+                s_ov_idx = idx < static_cast<uint32_t>(raw_ov_cap) ? idx : DIR_INVALID;
             } else {
                 s_ov_idx = 0xFFFFFFFFu;
             }
@@ -165,6 +199,8 @@ __device__ __forceinline__ uint32_t exp4_encode_group_cta128(
         // Rare verbatim raw fallback (100% lossless!)
         out_is_raw = 1u;
         uint32_t ov_idx = s_ov_idx;
+        // A null pool is the inline DMA format. A full pool must never publish an invalid index.
+        if (raw_ov_pool && ov_idx == DIR_INVALID) return 0;
         if (tid == 0) {
             s_hdr.flag = EXP4_FLAG_RAW;
             s_hdr.rsv0 = 0u;
@@ -187,6 +223,7 @@ __device__ __forceinline__ uint32_t exp4_encode_group_cta128(
         return HY4_GRP_RAW_BYTES;
     }
 
+    if (tid == 0 && layer) release_raw(*layer, gid);
     out_is_raw = 0u;
     const uint32_t raw_comp_b = static_cast<uint32_t>(EXP4_ESC_OFF) + total_esc;
     const uint32_t aligned_b  = (raw_comp_b + 15u) & ~15u;
@@ -265,7 +302,8 @@ template <bool FIXED_STRIDE = true>
 __device__ __forceinline__ void exp4_decode_group_cta128(
     const uint8_t* __restrict__ src_slot,
     const uint8_t* __restrict__ raw_ov_pool,
-    uint16_t*      __restrict__ dst_u16
+    uint16_t*      __restrict__ dst_u16,
+    const Hy4TieredLayerDev* layer = nullptr, int gid = -1, uint64_t* stats = nullptr
 ) {
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -296,6 +334,13 @@ __device__ __forceinline__ void exp4_decode_group_cta128(
         uint32_t ov_idx = static_cast<uint32_t>(hdr->tok_esc_off[0])
                         | (static_cast<uint32_t>(hdr->tok_esc_off[1]) << 16);
         if (raw_ov_pool) {
+            if (layer && (ov_idx >= static_cast<uint32_t>(layer->raw_ov_cap) ||
+                          (layer->raw_owner && layer->raw_owner[ov_idx] != static_cast<uint32_t>(gid + 1)))) {
+                if (tid == 0) tiered_error(layer->error_flags, HY4_BAD_MAPPING);
+                return;
+            }
+            if (tid == 0 && stats)
+                atomicAdd(reinterpret_cast<unsigned long long*>(stats + 4), HY4_GRP_RAW_BYTES);
             copy_raw_group_cta128(raw_ov_pool + static_cast<int64_t>(ov_idx) * HY4_GRP_RAW_BYTES, dst_u16);
         }
         __syncthreads();
@@ -357,12 +402,13 @@ __device__ __forceinline__ uint32_t allocate_victim_slot_dev(
     int active_batch_size,
     int evict_policy,
     bool is_prefill,
-    uint32_t& did_evict
+    uint32_t& did_evict,
+    bool demand = false
 ) {
     did_evict = 0u;
     // E2 (FreqDecayBypass): Prefill misses bypass directly into overflow ring when space permits,
     // preventing Prefill from thrashing active Decode working sets!
-    if (is_prefill && evict_policy == static_cast<int>(EvictPolicy::FreqDecayBypass)) {
+    if (demand && is_prefill && evict_policy == static_cast<int>(EvictPolicy::FreqDecayBypass)) {
         if (ld.overflow_cap > 0) {
             uint32_t ov = atomicAdd(sc.ov_cursor, 1u);
             if (ov < static_cast<uint32_t>(ld.overflow_cap)) {
@@ -385,11 +431,6 @@ __device__ __forceinline__ uint32_t allocate_victim_slot_dev(
             pool_cap = ld.decode_hot_cap;
         }
     }
-    if (pool_cap <= 0) {
-        uint32_t ov = atomicAdd(sc.ov_cursor, 1u) % static_cast<uint32_t>(max(1, ld.overflow_cap));
-        return DIR_OVERFLOW_BIT | ov;
-    }
-
     // E3 Fair Quota floor: protect requests whose resident count is <= floor_quota
     const int fair_floor = (evict_policy == static_cast<int>(EvictPolicy::FairQuotaQos) && !is_prefill && active_batch_size > 1)
                          ? min(511, max(64, pool_cap / (active_batch_size * 2)))
@@ -451,7 +492,7 @@ __device__ __forceinline__ uint32_t allocate_victim_slot_dev(
             did_evict = 1u;
         }
         ld.slot_owner_gid[slot] = new_gid;
-        ld.slot_owner_req[slot] = req_slot;
+        ld.slot_owner_req[slot] = evict_policy == static_cast<int>(EvictPolicy::FairQuotaQos) ? req_slot : -1;
         ld.slot_freq[slot]      = 1u;
         if (evict_policy == static_cast<int>(EvictPolicy::FairQuotaQos) && ld.req_hot_counts && req_slot >= 0) {
             atomicAdd(&ld.req_hot_counts[req_slot], 1);
@@ -459,12 +500,14 @@ __device__ __forceinline__ uint32_t allocate_victim_slot_dev(
         return slot;
     }
 
-    // Fallback when ALL hot slots are pinned in the current step (extreme giant batch union): use transient overflow!
-    uint32_t ov = atomicAdd(sc.ov_cursor, 1u);
-    if (ld.overflow_cap > 0 && ov < static_cast<uint32_t>(ld.overflow_cap)) {
-        return DIR_OVERFLOW_BIT | ov;
+    // Warming and speculative prefetch can be skipped. They must not reserve demand scratch.
+    if (!demand) return DIR_INVALID;
+    if (!(is_prefill && evict_policy == static_cast<int>(EvictPolicy::FreqDecayBypass))) {
+        const uint32_t ov = atomicAdd(sc.ov_cursor, 1u);
+        if (ov < static_cast<uint32_t>(ld.overflow_cap)) return DIR_OVERFLOW_BIT | ov;
     }
-    return DIR_OVERFLOW_BIT | (ov % static_cast<uint32_t>(max(1, ld.overflow_cap)));
+    tiered_error(sc.error_flags, HY4_TRANSIENT_FULL);
+    return DIR_INVALID;
 }
 
 // ============================================================================
@@ -506,6 +549,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_invalidate_pages_k(
     const Hy4TieredLayerDev& ld = layers[l];
     int gid = (pg << 2) + g4;
     if (gid >= 0 && gid < ld.max_host_groups) {
+        release_raw(ld, gid);
         uint32_t old = atomicExch(&ld.dir[gid], DIR_INVALID);
         if (old != DIR_INVALID && old != DIR_CLAIMED && (old & DIR_OVERFLOW_BIT) == 0u) {
             uint32_t slot = old & DIR_SLOT_MASK;
@@ -531,10 +575,36 @@ __global__ void __launch_bounds__(256) hy4_tiered_decay_freq_k(uint8_t* slot_fre
 // 4. Phase 1: Pin All Hits + O(1) Lock-Free Deduplication of Missing Groups
 // ============================================================================
 
+// The prefill tile belongs to one sequence. Reuse the idle DMA offsets
+// as a bitset keyed by logical group, avoiding a second set of directory claims.
+__global__ void __launch_bounds__(256) hy4_count_prefill_misses_k(
+    Hy4TieredLayerDev ld, Hy4TieredScratchDev sc, const int32_t* logical,
+    const int32_t* lengths, int stride, const int32_t* pt, int committed
+) {
+    const int r = blockIdx.x;
+    const int n = (min(lengths[r], stride) + 3) >> 2;
+    unsigned count = 0;
+    for (int i = threadIdx.x; i < n; i += 256) {
+        const int pos = logical[r * stride + 4 * i];
+        if (pos < 0 || pos >= (committed & ~3)) continue;
+        const int pg = pt[pos >> 4];
+        if (pg < 0 || pg >= ld.max_host_groups / 4) {
+            tiered_error(sc.error_flags, HY4_BAD_MAPPING);
+            continue;
+        }
+        const int g = pos >> 2;
+        if (ld.dir[pg * 4 + (g & 3)] >= static_cast<uint32_t>(ld.hot_cap)) {
+            const uint32_t mask = 1u << (g & 31);
+            if (!(atomicOr(sc.d_dma_offsets + (g >> 5), mask) & mask)) ++count;
+        }
+    }
+    if (count) atomicAdd(sc.num_misses, count);
+}
+
 __global__ void __launch_bounds__(256) hy4_tiered_begin_step_k(Hy4TieredScratchDev sc) {
     if (threadIdx.x == 0) {
         *sc.step_counter += 1u;
-        if (*sc.step_counter == 0u) *sc.step_counter = 1u;
+        if (*sc.step_counter == 0u || *sc.step_counter == PIN_PREFETCHED) *sc.step_counter = 1u;
         *sc.num_misses    = 0u;
         *sc.num_hits      = 0u;
         *sc.num_evicts    = 0u;
@@ -565,6 +635,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_pin_and_collect_k(
     const int tid = threadIdx.x;
     const int len = topk_lens[r];
     if (len <= 0) return;
+    if (len > topk_stride) tiered_error(sc.error_flags, HY4_BAD_MAPPING);
 
     const int rs = row_req_slots[r];
     if (rs < 0) return;
@@ -577,13 +648,19 @@ __global__ void __launch_bounds__(256) hy4_tiered_pin_and_collect_k(
     const uint32_t cur_step = *sc.step_counter;
 
     // Each completed history group occupies 4 contiguous entries in pos_row (starting at k*4)!
-    const int n_groups = len >> 2;
-    uint32_t local_hits = 0u;
+    // A causal prefill row can reference just 1..3 tokens of the last
+    // group, even though the entire group was committed by this chunk.
+    const int n_groups = (min(len, topk_stride) + 3) >> 2;
+    uint32_t local_hits = 0u, refs = 0u, unique_hits = 0u;
     for (int g_i = tid; g_i < n_groups; g_i += 256) {
         int tok0 = pos_row[g_i * 4];
         if (tok0 < 0 || tok0 >= comm_end_tok) continue;
         int pg = __ldg(pt_row + (tok0 >> 4));
-        if (pg < 0) continue;
+        if (pg < 0 || pg >= ld.max_host_groups / 4) {
+            tiered_error(sc.error_flags, HY4_BAD_MAPPING);
+            continue;
+        }
+        ++refs;
         int host_gid = (pg << 2) + ((tok0 >> 2) & 3);
         if (host_gid < 0 || host_gid >= ld.max_host_groups) continue;
 
@@ -591,6 +668,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_pin_and_collect_k(
         if (entry < static_cast<uint32_t>(ld.hot_cap)) {
             // HIT in GPU Hot Pool! Pin immediately for this step so Phase 2 CANNOT evict it!
             uint32_t prev_p = atomicExch(&ld.slot_pin_step[entry], cur_step);
+            unique_hits += prev_p != cur_step;
             if (prev_p == PIN_PREFETCHED && sc.cum_stats) {
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[10]), 1ull);
             }
@@ -608,6 +686,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_pin_and_collect_k(
                     sc.miss_gids[m_idx]      = host_gid;
                     sc.miss_req_slots[m_idx] = rs;
                 } else {
+                    tiered_error(sc.error_flags, HY4_QUEUE_FULL);
                     atomicCAS(&ld.dir[host_gid], DIR_CLAIMED, DIR_INVALID);
                 }
             } else if (old < static_cast<uint32_t>(ld.hot_cap)) {
@@ -617,6 +696,17 @@ __global__ void __launch_bounds__(256) hy4_tiered_pin_and_collect_k(
             }
         }
         // If entry == DIR_CLAIMED: another row already queued this exact host_gid in this step -> deduped!
+    }
+    if (sc.trace_stats && sc.cum_stats && refs) {
+        auto* stats = reinterpret_cast<unsigned long long*>(sc.cum_stats);
+        if (unique_hits) atomicAdd(stats + 11, static_cast<unsigned long long>(unique_hits));
+        atomicAdd(stats + 12, static_cast<unsigned long long>(refs));
+        if (sc.phase_stats) {
+            auto* phase = reinterpret_cast<unsigned long long*>(sc.phase_stats);
+            if (unique_hits) atomicAdd(phase + 1, static_cast<unsigned long long>(unique_hits));
+            atomicAdd(phase + 2, static_cast<unsigned long long>(refs));
+            if (local_hits) atomicAdd(phase + 3, static_cast<unsigned long long>(local_hits));
+        }
     }
     if (local_hits > 0u) {
         atomicAdd(sc.num_hits, local_hits);
@@ -651,19 +741,20 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_alloc_fetch_uva_k(
             int32_t rs  = sc.miss_req_slots[m];
             uint32_t did_evict = 0u;
             uint32_t dst_entry = allocate_victim_slot_dev(
-                ld, sc, cur_step, gid, rs, active_batch_size, evict_policy, is_prefill, did_evict
+                ld, sc, cur_step, gid, rs, active_batch_size, evict_policy, is_prefill, did_evict, true
             );
             sc.miss_dst_slots[m] = static_cast<int32_t>(dst_entry);
             // Publish mapping into dir[gid] (note: overflow entries are cleared after remap or left ephemeral!)
             ld.dir[gid] = dst_entry;
             if (did_evict) atomicAdd(sc.num_evicts, 1u);
-            if ((dst_entry & DIR_OVERFLOW_BIT) != 0u) atomicAdd(sc.num_overflows, 1u);
+            if (dst_entry != DIR_INVALID && (dst_entry & DIR_OVERFLOW_BIT) != 0u) atomicAdd(sc.num_overflows, 1u);
             s_dst_entry = dst_entry;
             s_host_gid  = gid;
         }
         __syncthreads();
 
         const uint32_t dst_entry = s_dst_entry;
+        if (dst_entry == DIR_INVALID) { __syncthreads(); continue; }
         const int32_t  gid       = s_host_gid;
         const uint32_t slot      = dst_entry & DIR_SLOT_MASK;
         const int64_t  tok_base  = ((dst_entry & DIR_OVERFLOW_BIT) != 0u)
@@ -676,26 +767,43 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_alloc_fetch_uva_k(
             copy_raw_group_cta128(src_uva, dst_kv);
         } else {
             const uint8_t* src_uva = ld.d_host_kv_uva + static_cast<int64_t>(gid) * EXP4_SLOT_STRIDE;
-            exp4_decode_group_cta128(src_uva, ld.d_host_raw_ov_uva, reinterpret_cast<uint16_t*>(dst_kv));
+            exp4_decode_group_cta128(src_uva, ld.d_host_raw_ov_uva, reinterpret_cast<uint16_t*>(dst_kv), &ld, gid, sc.cum_stats);
         }
         __syncthreads();
     }
 }
 
+__device__ __forceinline__ void record_pressure(Hy4TieredScratchDev sc) {
+    const uint64_t misses = *sc.num_misses;
+    const uint64_t transient = *sc.num_overflows;
+    sc.cum_stats[13] = max(sc.cum_stats[13], misses);
+    sc.cum_stats[14] = max(sc.cum_stats[14], transient);
+    ++sc.cum_stats[15];
+    if (sc.phase_stats) {
+        sc.phase_stats[0] += misses;
+        sc.phase_stats[4] = max(sc.phase_stats[4], misses);
+        sc.phase_stats[5] = max(sc.phase_stats[5], transient);
+        ++sc.phase_stats[6];
+    }
+}
+
 // Accumulate step telemetry into 64-bit cumulative stats (tiny 1-thread kernel, CUDA Graph safe!)
 __global__ void __launch_bounds__(32) hy4_tiered_accum_stats_k(
-    Hy4TieredScratchDev sc, uint32_t bytes_per_miss_est
+    Hy4TieredScratchDev sc, uint32_t bytes_per_miss
 ) {
     if (threadIdx.x == 0 && sc.cum_stats) {
         uint32_t h  = *sc.num_hits;
         uint32_t m  = min(*sc.num_misses, static_cast<uint32_t>(sc.max_misses));
         uint32_t ev = *sc.num_evicts;
         uint32_t ov = *sc.num_overflows;
+        record_pressure(sc);
         sc.cum_stats[0] += h;
         sc.cum_stats[1] += m;
         sc.cum_stats[2] += ev;
         sc.cum_stats[3] += ov;
-        sc.cum_stats[4] += (bytes_per_miss_est > 0u) ? (static_cast<uint64_t>(m) * bytes_per_miss_est) : 0ull;
+        // The optional prefetch stream updates the same byte counter.
+        atomicAdd(reinterpret_cast<unsigned long long*>(sc.cum_stats + 4),
+                  static_cast<unsigned long long>(m) * bytes_per_miss);
     }
 }
 
@@ -707,6 +815,7 @@ __global__ void __launch_bounds__(32) hy4_tiered_accum_stats_exact_k(
         uint32_t m  = min(*sc.num_misses, static_cast<uint32_t>(sc.max_misses));
         uint32_t ev = *sc.num_evicts;
         uint32_t ov = *sc.num_overflows;
+        record_pressure(sc);
         sc.cum_stats[0] += h;
         sc.cum_stats[1] += m;
         sc.cum_stats[2] += ev;
@@ -733,12 +842,12 @@ __global__ void __launch_bounds__(128) hy4_tiered_alloc_victims_only_k(
         int32_t rs  = sc.miss_req_slots[m];
         uint32_t did_evict = 0u;
         uint32_t dst_entry = allocate_victim_slot_dev(
-            ld, sc, cur_step, gid, rs, active_batch_size, evict_policy, is_prefill, did_evict
+            ld, sc, cur_step, gid, rs, active_batch_size, evict_policy, is_prefill, did_evict, true
         );
         sc.miss_dst_slots[m] = static_cast<int32_t>(dst_entry);
         ld.dir[gid] = dst_entry;
         if (did_evict) atomicAdd(sc.num_evicts, 1u);
-        if ((dst_entry & DIR_OVERFLOW_BIT) != 0u) atomicAdd(sc.num_overflows, 1u);
+        if (dst_entry != DIR_INVALID && (dst_entry & DIR_OVERFLOW_BIT) != 0u) atomicAdd(sc.num_overflows, 1u);
     }
 }
 
@@ -753,6 +862,7 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_unpack_dma_k(
     const int m = blockIdx.x;
     if (m >= num_misses) return;
     const uint32_t dst_entry = static_cast<uint32_t>(sc.miss_dst_slots[m]);
+    if (dst_entry == DIR_INVALID) return;
     const uint32_t slot      = dst_entry & DIR_SLOT_MASK;
     const int64_t  tok_base  = ((dst_entry & DIR_OVERFLOW_BIT) != 0u)
                              ? (static_cast<int64_t>(ld.overflow_tok_base) + static_cast<int64_t>(slot) * 4)
@@ -804,7 +914,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_remap_slots_k(
     int scalar_committed_len,
     int32_t*       __restrict__ out_phys_slots,    // [R, topk_stride]
     int R,
-    int W_verify
+    int W_verify, int row_base
 ) {
     const int r = blockIdx.x;
     if (r >= R) return;
@@ -814,7 +924,7 @@ __global__ void __launch_bounds__(256) hy4_tiered_remap_slots_k(
     const int ss  = row_state_slots ? row_state_slots[r] : scalar_state_slot;
     const int comm_len = row_committed_len ? row_committed_len[r] : scalar_committed_len;
     const int comm_end_tok = comm_len & ~3;
-    const int req_b = (W_verify > 0) ? (r / W_verify) : 0;
+    const int req_b = (W_verify > 0) ? ((row_base + r) / W_verify) : 0;
 
     const int32_t* pt_row = (rs >= 0) ? (page_table + static_cast<int64_t>(rs) * max_pages_per_req) : nullptr;
     const int32_t* src    = logical_tok_pos + static_cast<int64_t>(r) * topk_stride;
@@ -826,20 +936,29 @@ __global__ void __launch_bounds__(256) hy4_tiered_remap_slots_k(
             continue;
         }
         int tok = src[i];
-        if (tok < 0) {
+        if (tok < 0 || rs < 0 || ss < 0) {
             dst[i] = -1;
-        } else if (tok < comm_end_tok && pt_row) {
+        } else if (tok < comm_end_tok) {
             int pg = __ldg(pt_row + (tok >> 4));
+            if (pg < 0 || pg >= ld.max_host_groups / 4) {
+                tiered_error(ld.error_flags, HY4_BAD_MAPPING);
+                dst[i] = -1;
+                continue;
+            }
             int host_gid = (pg << 2) + ((tok >> 2) & 3);
             uint32_t entry = ld.dir[host_gid];
-            if (entry != DIR_INVALID && entry != DIR_CLAIMED) {
-                uint32_t slot = entry & DIR_SLOT_MASK;
+            const uint32_t slot = entry & DIR_SLOT_MASK;
+            const bool valid = (entry & DIR_OVERFLOW_BIT)
+                ? slot < static_cast<uint32_t>(ld.overflow_cap)
+                : slot < static_cast<uint32_t>(ld.hot_cap) && ld.slot_owner_gid[slot] == host_gid;
+            if (valid) {
                 int base_tok = ((entry & DIR_OVERFLOW_BIT) != 0u)
                              ? (ld.overflow_tok_base + static_cast<int>(slot) * 4)
                              : (static_cast<int>(slot) * 4);
                 dst[i] = base_tok + (tok & 3);
             } else {
-                dst[i] = -1; // Should never happen after Phase 2
+                tiered_error(ld.error_flags, HY4_BAD_MAPPING);
+                dst[i] = -1;
             }
         } else if (tok < comm_len) {
             // Committed open incomplete tail (< 4 tokens) in TAIL_BASE!
@@ -877,6 +996,10 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_prefill_k(
     const int grp = first_group + gi;
     const int pos0 = grp * 4;
     const int pg = pt_row[grp >> 2];
+    if (pg < 0 || pg >= ld.max_host_groups / 4) {
+        if (tid == 0) tiered_error(ld.error_flags, HY4_BAD_MAPPING);
+        return;
+    }
     const int host_gid = (pg << 2) + (grp & 3);
 
     const uint32_t cur_step = max(1u, *sc.step_counter);
@@ -908,10 +1031,11 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_prefill_k(
             uint32_t b = exp4_encode_group_cta128(
                 s_u16,
                 ld.d_host_kv_uva + static_cast<int64_t>(host_gid) * EXP4_SLOT_STRIDE,
-                ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc
+                ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc, &ld, host_gid
             );
+            if (!b) return;
             if (tid == 0 && sc.cum_stats) {
-                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), b);
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? b + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                 if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), b);
@@ -929,7 +1053,7 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_prefill_k(
             );
             if (is_raw) copy_raw_group_cta128(s_grp, slot_dst + EXP4_HDR_BYTES);
             if (tid == 0 && sc.cum_stats) {
-                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), b);
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? b + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                 if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), b);
@@ -1005,16 +1129,18 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_decode_w1_k(
     if (b >= B) return;
     const int tid = threadIdx.x;
     const int pos = d_past_lens[b];
-    if ((pos & 3) != 3) {
-        if (tid == 0 && d_dma_gids) d_dma_gids[b] = -1;
-        return;
-    }
+    if (tid == 0 && d_dma_gids) d_dma_gids[b] = -1;
+    if (pos < 0 || (pos & 3) != 3) return;
     const int rs = d_req_slots[b];
     const int ss = d_state_slots[b];
     if (rs < 0 || ss < 0) return;
 
     const int grp = pos >> 2;
     const int pg  = page_table[static_cast<int64_t>(rs) * max_pages_per_req + (grp >> 2)];
+    if (pg < 0 || pg >= ld.max_host_groups / 4) {
+        if (tid == 0) tiered_error(ld.error_flags, HY4_BAD_MAPPING);
+        return;
+    }
     const int host_gid = (pg << 2) + (grp & 3);
     const uint32_t cur_step = max(1u, *sc.step_counter);
 
@@ -1050,10 +1176,10 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_decode_w1_k(
             uint32_t nb = exp4_encode_group_cta128(
                 reinterpret_cast<const uint16_t*>(src_tail),
                 ld.d_host_kv_uva + static_cast<int64_t>(host_gid) * EXP4_SLOT_STRIDE,
-                ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc
+                ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc, &ld, host_gid
             );
             if (tid == 0 && sc.cum_stats) {
-                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), nb);
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? nb + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                 if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), nb);
@@ -1071,7 +1197,7 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_decode_w1_k(
             );
             if (is_raw) copy_raw_group_cta128(src_tail, slot_dst + 32);
             if (tid == 0 && sc.cum_stats) {
-                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), nb);
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? nb + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                 if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                 atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), nb);
@@ -1131,6 +1257,10 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_verify_w8_k(
         if (off4 == 3) {
             const int grp = pos >> 2;
             const int pg  = pt_row[grp >> 2];
+            if (pg < 0 || pg >= ld.max_host_groups / 4) {
+                if (tid == 0) tiered_error(ld.error_flags, HY4_BAD_MAPPING);
+                return;
+            }
             const int host_gid = (pg << 2) + (grp & 3);
             if (tid == 0) {
                 uint32_t did_ev = 0u;
@@ -1162,10 +1292,10 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_verify_w8_k(
                     uint32_t nb = exp4_encode_group_cta128(
                         reinterpret_cast<const uint16_t*>(tail_base),
                         ld.d_host_kv_uva + static_cast<int64_t>(host_gid) * EXP4_SLOT_STRIDE,
-                        ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc
+                        ld.d_host_raw_ov_uva, ld.d_raw_ov_alloc_ctr, ld.raw_ov_cap, is_raw, esc, &ld, host_gid
                     );
                     if (tid == 0 && sc.cum_stats) {
-                        atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), nb);
+                        atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? nb + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                         atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                         if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                         atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), nb);
@@ -1183,7 +1313,7 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_commit_verify_w8_k(
                     );
                     if (is_raw) copy_raw_group_cta128(tail_base, slot_dst + 32);
                     if (tid == 0 && sc.cum_stats) {
-                        atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), nb);
+                        atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[5]), WRITE_UVA ? nb + (is_raw ? EXP4_HDR_BYTES : 0) : EXP4_DMA_RAW_STRIDE);
                         atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[6]), 1ull);
                         if (is_raw) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[7]), 1ull);
                         atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[8]), nb);
@@ -1295,7 +1425,11 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_prefetch_fetch_uva_k(
             s_slot = DIR_INVALID;
         } else {
             next_ld.dir[gid] = slot;
-            if (sc.cum_stats) atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[9]), 1ull);
+            if (sc.cum_stats) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[9]), 1ull);
+                atomicAdd(reinterpret_cast<unsigned long long*>(&sc.cum_stats[4]),
+                          IS_COMP ? EXP4_SLOT_STRIDE : HY4_GRP_RAW_BYTES);
+            }
             s_slot = slot;
         }
     }
@@ -1308,7 +1442,7 @@ __global__ void __launch_bounds__(128, 4) hy4_tiered_prefetch_fetch_uva_k(
     } else {
         exp4_decode_group_cta128(
             next_ld.d_host_kv_uva + static_cast<int64_t>(gid) * EXP4_SLOT_STRIDE,
-            next_ld.d_host_raw_ov_uva, reinterpret_cast<uint16_t*>(dst_kv)
+            next_ld.d_host_raw_ov_uva, reinterpret_cast<uint16_t*>(dst_kv), &next_ld, gid, sc.cum_stats
         );
     }
 }
@@ -1418,6 +1552,10 @@ __global__ void __launch_bounds__(128) hy4_tiered_idx_pages_xfer_k(
 // ============================================================================
 
 void hy4_tiered_layer_reset_sm120(const Hy4TieredLayerDev& ld, cudaStream_t stream) {
+    if (ld.raw_owner) {
+        cudaMemsetAsync(ld.raw_owner, 0, ld.raw_ov_cap * sizeof(uint32_t), stream);
+        cudaMemsetAsync(ld.raw_slot_by_gid, 0, ld.max_host_groups * sizeof(uint32_t), stream);
+    }
     if (ld.dir && ld.max_host_groups > 0) {
         hy4_tiered_reset_dir_k<<<(ld.max_host_groups + 255) / 256, 256, 0, stream>>>(ld.dir, ld.max_host_groups);
     }
@@ -1432,6 +1570,17 @@ void hy4_tiered_invalidate_pages_sm120(
     if (num_pages <= 0) return;
     int total = num_pages * 4 * 12;
     hy4_tiered_invalidate_pages_k<<<(total + 255) / 256, 256, 0, stream>>>(d_layers_12, d_host_pages, num_pages);
+}
+
+void hy4_tiered_count_prefill_misses_sm120(
+    const Hy4TieredLayerDev& ld, const Hy4TieredScratchDev& sc,
+    const int32_t* logical, const int32_t* lengths, int stride,
+    const int32_t* page_table_row, int committed, int rows, cudaStream_t stream
+) {
+    cudaMemsetAsync(sc.d_dma_offsets, 0, ((committed / 4 + 31) / 32) * sizeof(uint32_t), stream);
+    cudaMemsetAsync(sc.num_misses, 0, sizeof(uint32_t), stream);
+    hy4_count_prefill_misses_k<<<rows, 256, 0, stream>>>(
+        ld, sc, logical, lengths, stride, page_table_row, committed);
 }
 
 void hy4_tiered_pin_and_collect_sm120(
@@ -1461,7 +1610,7 @@ void hy4_tiered_alloc_and_fetch_uva_sm120(
     } else {
         hy4_tiered_alloc_fetch_uva_k<true><<<g, 128, 0, stream>>>(ld, sc, active_batch_size, evict_policy, is_prefill);
     }
-    hy4_tiered_accum_stats_k<<<1, 32, 0, stream>>>(sc, is_compressed ? static_cast<uint32_t>(3520) : static_cast<uint32_t>(HY4_GRP_RAW_BYTES));
+    hy4_tiered_accum_stats_k<<<1, 32, 0, stream>>>(sc, is_compressed ? static_cast<uint32_t>(EXP4_SLOT_STRIDE) : static_cast<uint32_t>(HY4_GRP_RAW_BYTES));
 }
 
 void hy4_tiered_alloc_victims_only_sm120(
@@ -1494,13 +1643,13 @@ void hy4_tiered_remap_slots_sm120(
     const int32_t* page_table, int max_pages_per_req,
     const int32_t* row_req_slots, const int32_t* row_state_slots, int scalar_state_slot,
     const int32_t* row_committed_len, int scalar_committed_len,
-    int32_t* out_phys_slots, int R, int W_verify, cudaStream_t stream
+    int32_t* out_phys_slots, int R, int W_verify, cudaStream_t stream, int row_base
 ) {
     if (R <= 0) return;
     hy4_tiered_remap_slots_k<<<R, 256, 0, stream>>>(
         ld, logical_tok_pos, topk_lens, topk_stride,
         page_table, max_pages_per_req, row_req_slots, row_state_slots, scalar_state_slot,
-        row_committed_len, scalar_committed_len, out_phys_slots, R, W_verify
+        row_committed_len, scalar_committed_len, out_phys_slots, R, W_verify, row_base
     );
 }
 

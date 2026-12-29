@@ -572,7 +572,7 @@ void hy4_mla_decode_absorbed_sm120(
     const int32_t*       positions,     // [R] token positions
     const int32_t*       req_slots,     // [R] request slot per row
     Hy4MlaSplitKScratch& sk,
-    cudaStream_t stream
+    cudaStream_t stream, int row_base = 0, int row_count = 0
 );
 
 // Absorbed DFly2.1 5L MLA Attention (KV_MODE=3): attends to Target DSA KV pool via target_topk
@@ -656,7 +656,7 @@ void hy4_mla_prefill_tile_sm120(
     int                  lin_tile_off,  // linear index of first query in linear_swa_kv
     int32_t*             d_tmp_pos,     // [M_tile] scratch int32
     Hy4MlaSplitKScratch& sk,
-    cudaStream_t stream
+    cudaStream_t stream, int row_base = 0, int row_count = 0
 );
 
 // ============================================================================

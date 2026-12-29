@@ -28,7 +28,7 @@ enum class TieredKvArch : int32_t {
 
 enum class EvictPolicy : int32_t {
     GlobalLru       = 0, // E1: Per-layer Clock/LRU (pin-protected)
-    FreqDecayBypass = 1, // E2: 4-bit Frequency+Decay + Prefill Streaming Bypass into transient ring
+    FreqDecayBypass = 1, // E2: 4-bit Frequency+Decay + Prefill Streaming Bypass into transient storage
     FairQuotaQos    = 2, // E3: Per-request minimum working-set floor + Prefill/Decode hard partition
 };
 
@@ -54,9 +54,7 @@ static constexpr int HY4_GRP_RAW_U4       = HY4_GRP_RAW_BYTES / 16;       // 288
 //   [32 .. 2335]    : 2,304 B verbatim sign+mantissa bytes (4 tokens x 576 B)
 //   [2336 .. 3487]  : 1,152 B 4-bit exponent codes (4 tokens x 288 B; 0..14=LUT, 15=escape)
 //   [3488 .. 3488+E]: E escape raw 8-bit exponent bytes (padded to 16 B)
-// Fixed O(1) compressed slot stride = 3,840 B (240 x 16 B, E <= 352 B = 15.3% outliers, 1.20x guaranteed RAM savings)
-// Compact stride option = 3,648 B (228 x 16 B, E <= 160 B = 6.9% outliers, 1.263x RAM savings; rare E>160 -> raw overflow!)
-// Note: PCIe read always transfers exact `total_bytes` (~3,520 B = 1.31x PCIe savings)!
+// UVA reads a fixed 3,648 B slot. DMA packs only the aligned payload.
 static constexpr int EXP4_HDR_BYTES       = 32;
 static constexpr int EXP4_SM_OFF          = EXP4_HDR_BYTES;                       // 32
 static constexpr int EXP4_NIB_OFF         = EXP4_SM_OFF + HY4_GRP_ELEMS;          // 2,336
@@ -84,8 +82,13 @@ static_assert(sizeof(Exp4GroupHeader) == EXP4_HDR_BYTES, "Exp4GroupHeader must b
 // Directory special sentinel values (uint32_t per (layer, host_gid))
 static constexpr uint32_t DIR_INVALID          = 0xFFFFFFFFu;
 static constexpr uint32_t DIR_CLAIMED          = 0xFFFFFFFEu;
-static constexpr uint32_t DIR_OVERFLOW_BIT     = 0x80000000u; // bit 31 = in transient overflow ring
+static constexpr uint32_t DIR_OVERFLOW_BIT     = 0x80000000u; // bit 31 = in shared transient storage
 static constexpr uint32_t DIR_SLOT_MASK        = 0x7FFFFFFFu;
+enum Hy4TieredError : uint32_t {
+    HY4_QUEUE_FULL = 1, HY4_TRANSIENT_FULL = 2, HY4_BAD_MAPPING = 4, HY4_RAW_FULL = 8
+};
+// One row can require 511 historical groups plus a complete current group.
+static constexpr int HY4_GROUPS_PER_ROW = 512;
 
 // ============================================================================
 // Device-Side Per-Layer Tiered State (All Plain Pointers — 100% CUDA Graph Safe!)
@@ -95,14 +98,14 @@ struct Hy4TieredLayerDev {
     //   [0 .. hot_cap*4 - 1]                              : GPU Hot Group Pool (hot_cap groups x 4 tokens)
     //   [tail_tok_base .. tail_tok_base + max_states*4-1] : Active Open Tail (max_state_slots x 4 tokens)
     //   [verify_tok_base .. verify_tok_base + max_ver*8-1]: Speculative W=8 Verify Staging (uncommitted!)
-    //   [overflow_tok_base .. + overflow_cap*4 - 1]       : Transient Overflow / Prefill Bypass Ring
+    //   [overflow_tok_base .. + overflow_cap*4 - 1]       : shared transient storage, relative to this slab
     __nv_bfloat16* dsa_kv_slab     = nullptr;
     int32_t        hot_cap         = 0; // total GPU hot groups for this layer
     int32_t        decode_hot_cap  = 0; // decode-reserved hot groups (E3 partition; == hot_cap for E1/E2)
     int32_t        tail_tok_base   = 0; // in tokens (= hot_cap * 4)
     int32_t        verify_tok_base = 0; // in tokens
     int32_t        overflow_tok_base = 0; // in tokens
-    int32_t        overflow_cap    = 0; // in groups (e.g. 512 or 2048)
+    int32_t        overflow_cap    = 0; // in groups
 
     // O(1) Direct Group Directory: dir[host_gid] -> hot_slot (or DIR_INVALID / DIR_CLAIMED / DIR_OVERFLOW_BIT|ov)
     uint32_t*      dir             = nullptr; // [max_host_groups]
@@ -127,6 +130,9 @@ struct Hy4TieredLayerDev {
     uint8_t*       h_host_raw_ov       = nullptr;
     uint32_t*      d_raw_ov_alloc_ctr  = nullptr; // [1] atomic overflow slot allocator
     int32_t        raw_ov_cap          = 0;
+    uint32_t*      raw_slot_by_gid     = nullptr; // [max_host_groups] slot+1, zero if compressed/free
+    uint32_t*      raw_owner           = nullptr; // [raw_ov_cap] gid+1, zero if unused
+    uint32_t*      error_flags         = nullptr; // sticky until the API call completes
 };
 
 // Shared Scratch for 3-Phase Tiered Resolution (reused across all 12 DSA layers sequentially)
@@ -138,13 +144,17 @@ struct Hy4TieredScratchDev {
     uint32_t*      num_hits        = nullptr; // [1] GPU atomic counter (per-call hits)
     uint32_t*      num_evicts      = nullptr; // [1] GPU atomic counter
     uint32_t*      num_overflows   = nullptr; // [1] GPU atomic counter
-    uint32_t*      ov_cursor       = nullptr; // [1] transient overflow ring cursor
+    uint32_t*      ov_cursor       = nullptr; // [1] next transient slot
     uint32_t*      step_counter    = nullptr; // [1] monotonically increasing GPU step counter (graph-safe!)
     int32_t        max_misses      = 0;
+    uint32_t*      error_flags     = nullptr;
+    bool           trace_stats     = false;
+    uint64_t*      phase_stats     = nullptr;
 
     // Cumulative GPU-side telemetry counters (64-bit, read back on get_stats / metrics)
     // [0]=hits, [1]=misses, [2]=evictions, [3]=overflows, [4]=pcie_h2d_bytes, [5]=pcie_d2h_bytes,
     // [6]=comp_encoded_groups, [7]=comp_raw_fallbacks, [8]=comp_encoded_bytes, [9]=prefetch_issued, [10]=prefetch_hits
+    // [11]=unique hits, [12]=group references (trace only), [13]=max misses, [14]=max transient, [15]=resolves
     uint64_t*      cum_stats       = nullptr; // [16]
 
     // DMA bounce buffers (for S2/S3-DMA CPU-aggregated transfer & Prefill D2H commits)
@@ -178,6 +188,14 @@ void hy4_tiered_invalidate_pages_sm120(
     const int32_t* d_host_pages,          // [num_pages]
     int num_pages,
     cudaStream_t stream
+);
+
+// Single-request prefill only. Counts distinct nonresident logical groups
+// without pinning slots or mutating the directory. Result in sc.num_misses.
+void hy4_tiered_count_prefill_misses_sm120(
+    const Hy4TieredLayerDev& ld, const Hy4TieredScratchDev& sc,
+    const int32_t* logical, const int32_t* lengths, int stride,
+    const int32_t* page_table_row, int committed, int rows, cudaStream_t stream
 );
 
 // Phase 1: Pin all GPU Hot Pool hits across R rows & O(1) lock-free deduplicate unique missing host_gids!
@@ -260,7 +278,8 @@ void hy4_tiered_remap_slots_sm120(
     int32_t* out_phys_slots,          // [R, topk_stride]
     int R,
     int W_verify,                     // 0 for Prefill/Decode/DFly, 8 for Verify W=8
-    cudaStream_t stream
+    cudaStream_t stream,
+    int row_base = 0
 );
 
 // Commit newly completed 4-token groups from Prefill linear buffer / Decode tail / Verify W=8 accepted tokens:
@@ -345,7 +364,7 @@ void hy4_exp4_encode_batch_sm120(
     const __nv_bfloat16* d_raw_groups, // [N, 2304]
     uint8_t*             d_comp_slots, // [N, EXP4_SLOT_STRIDE]
     uint8_t*             d_raw_ov,     // [ov_cap, 4608]
-    uint32_t*            d_ov_ctr,     // [1]
+    uint32_t*            d_ov_ctr,     // [1] reset before encoding, reject output if > ov_cap
     int32_t              ov_cap,
     uint64_t*            d_stats_out,  // optional [4]: encoded_cnt, raw_fallback_cnt, total_comp_bytes, total_esc_sum
     int                  N,
