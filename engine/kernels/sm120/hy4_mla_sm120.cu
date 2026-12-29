@@ -6,6 +6,7 @@
 //     with exact FP32 learnable_sink_param folding and zero-copy StridedBatched W_UK / W_UV!
 
 #include "magnon/kernels/hy4_sm120.hpp"
+#include "hy4_codegen.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -451,6 +452,7 @@ __global__ void __launch_bounds__(128) hy4_indexpool_prefill_norm_tail_k(
 }
 
 // 1 CTA (256 threads = 8 warps) per completed 4-token group (100% coalesced float4 loads!)
+template <typename = Hy4PtxasTag<true>>
 __global__ void __launch_bounds__(256) hy4_indexpool_prefill_pool_k(
     const __nv_bfloat16* __restrict__ khw_proj,       // [T, 144]
     const __nv_bfloat16* __restrict__ tk_norm,        // [128]
@@ -715,9 +717,9 @@ __global__ void __launch_bounds__(256) hy4_indexpool_fill_all_causal_k(
 
 // Native SM120 FP8 Tensor Core IndexPool Scorer v2 (mma.sync.m16n8k32.e4m3.e4m3):
 //   - Persistent K-group loop (g_per_cta = 256..512 -> 8x s_q SMEM reuse, 8x fewer Q reloads!)
-//   - Keeps <= 64 regs -> 63% Occupancy (4 CTAs/SM = 32 warps/SM hides idx_k_pool latency naturally!)
+//   - RQ=8 uses 80 registers per thread with the tuned CUDA 13.2.51 build.
 //   - Order-preserving 16-bit sortable uint16 scores (2x less DRAM write + 6x less TopK read!)
-template <int RQ>
+template <int RQ, typename = Hy4PtxasTag<RQ == 8>>
 __global__ void __launch_bounds__(256, 3) hy4_indexpool_score_tc_k(
     const uint8_t* __restrict__ q_fp8,      // [R, 16, 128]
     const float*   __restrict__ w_f32,      // [R, 16]
@@ -2552,7 +2554,7 @@ __global__ void __launch_bounds__(128) hy4_mla_wuv_gemv_m1_k(
 // Opt-D2: Head-Batched BF16 Tensor Core Split-K MLA Decode Kernel (replaces scalar CUDA-core splitk on W=1 & DFly W=8!)
 // Batches 16 Heads sharing the SAME c_KV [576] on mma.sync.m16n8k16 + double-buffered cp.async + XOR swizzle (0 spills!)
 // When num_splits == 1: folds learnable_sink_param directly into attn_lat (ZERO hy4_mla_reduce_sink_k launch!).
-template <int KV_MODE>
+template <int KV_MODE, typename = Hy4PtxasTag<KV_MODE == 1>>
 __global__ void __launch_bounds__(256, 2) hy4_mla_tc_splitk_decode_k(
     const __nv_bfloat16* __restrict__ q_abs,       // [R, H, 512]
     const __nv_bfloat16* __restrict__ q_full,      // [R, H, 256] (q_pe at +192)

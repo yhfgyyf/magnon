@@ -180,6 +180,8 @@ cmake --build build -j$(nproc)
 MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 ```
 
+使用 NVCC 13.2.51 且仅编译 `120a` 时，Hy4.1-flash 默认对五个内核实例启用函数名优化，无需安装 CUTLASS。向 CMake 传入 `-DMAGNON_HY4_PTXAS_TUNING=OFF` 并重新编译即可关闭。
+
 ---
 
 ## 快速开始与使用方式

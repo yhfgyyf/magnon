@@ -6,6 +6,7 @@
 
 #include "magnon/kernels/hy4_sm120.hpp"
 #include "magnon/kernels/muse_sm120.hpp"
+#include "hy4_codegen.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -505,7 +506,8 @@ __global__ void __launch_bounds__(768, 1) hy4_ihc_fused_k(
 }
 
 // Prefill Multi-Token iHC Fused Kernel (BT=4 tokens/CTA, 384t uint4 -> 2 blocks/SM, 77% DRAM BW, 0 spills!)
-template <int BT, bool HAS_PREV_OUT, bool HAS_OUT_NORM>
+template <int BT, bool HAS_PREV_OUT, bool HAS_OUT_NORM,
+          typename = Hy4PtxasTag<BT == 4 && !HAS_PREV_OUT && !HAS_OUT_NORM>>
 __global__ void __launch_bounds__(384, (BT <= 4 ? 2 : 1)) hy4_ihc_fused_prefill_k(
     const __nv_bfloat16* __restrict__ sub_out,
     const __nv_bfloat16* __restrict__ out_norm_w,
@@ -1479,7 +1481,10 @@ __device__ __forceinline__ void ops_ldmatrix_x2(
 // CTA walks n_slices / split_k consecutive slices and restarts its accumulators at every
 // slice boundary. Partials are added in the same order, so the output is bit-exact for
 // every split_k that divides n_slices.
-template <int M_TILE, int N_WARPS, bool SPLIT_K_BARRIER, bool FUSE_SIGMOID_MUL, bool X_SF_SWIZZLED = false, bool ALIGNED = false>
+template <int M_TILE, int N_WARPS, bool SPLIT_K_BARRIER, bool FUSE_SIGMOID_MUL,
+          bool X_SF_SWIZZLED = false, bool ALIGNED = false,
+          typename = Hy4PtxasTag<M_TILE == 64 && N_WARPS == 2 && SPLIT_K_BARRIER &&
+                                 !FUSE_SIGMOID_MUL && X_SF_SWIZZLED && !ALIGNED>>
 __global__ void __launch_bounds__((N_WARPS * 128), (N_WARPS == 1 ? 5 : 3)) hy4_mxfp8_gemm_w8a8_mxf8tc_smem_k(
     const uint8_t* __restrict__ X_q,       // [M, K] FP8-E4M3
     const uint8_t* __restrict__ X_sf,      // [M, K/32] linear UE8M0 (or 128x4 swizzled)

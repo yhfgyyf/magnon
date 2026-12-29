@@ -74,6 +74,14 @@ add_library(magnon_engine SHARED
 
 if(MAGNON_BUILD_SM120)
     target_compile_definitions(magnon_engine PUBLIC MAGNON_HAS_SM120=1)
+    option(MAGNON_HY4_PTXAS_TUNING "Use measured Hy4 kernel names on SM120a with CUDA 13.2.51" ON)
+    set(MAGNON_HY4_PTXAS_ACTIVE OFF)
+    if(MAGNON_HY4_PTXAS_TUNING AND MAGNON_CUDA_ARCHS STREQUAL "120a"
+       AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_EQUAL "13.2.51")
+        set(MAGNON_HY4_PTXAS_ACTIVE ON)
+        set_property(SOURCE engine/kernels/sm120/hy4_mla_sm120.cu engine/kernels/sm120/hy4_ops_sm120.cu
+                     APPEND PROPERTY COMPILE_DEFINITIONS MAGNON_HY4_PTXAS_TUNING=1)
+    endif()
 endif()
 
 target_include_directories(magnon_engine PUBLIC
@@ -102,6 +110,11 @@ set_target_properties(magnon_engine PROPERTIES
 
 # Unit tests for CUDA/C++ kernels
 enable_testing()
+if(MAGNON_BUILD_SM120 AND EXISTS "${CUDAToolkit_BIN_DIR}/cuobjdump" AND EXISTS "${CUDAToolkit_BIN_DIR}/cu++filt")
+    add_test(NAME test_hy4_codegen COMMAND ${CMAKE_COMMAND}
+        -DENGINE=$<TARGET_FILE:magnon_engine> -DCUDA_BIN=${CUDAToolkit_BIN_DIR}
+        -DTUNED=${MAGNON_HY4_PTXAS_ACTIVE} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_cpp/test_hy4_codegen.cmake)
+endif()
 file(GLOB MAGNON_UNIT_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit_cpp/test_*.cu")
 foreach(test_src ${MAGNON_UNIT_TESTS})
     get_filename_component(test_name ${test_src} NAME_WE)

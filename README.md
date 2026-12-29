@@ -180,6 +180,8 @@ cmake --build build -j$(nproc)
 MAGNON_ENGINE_BUILD_DIR=$PWD/build cargo build --release --workspace
 ```
 
+For Hy4.1-flash, NVCC 13.2.51 builds targeting only `120a` use tuned kernel names for five specializations. Pass `-DMAGNON_HY4_PTXAS_TUNING=OFF` to CMake and rebuild to disable this optimization. It adds no CUTLASS dependency.
+
 ---
 
 ## Quick Start & API Usage
