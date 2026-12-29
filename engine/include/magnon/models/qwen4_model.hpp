@@ -15,10 +15,12 @@
 #include "magnon/kernels/suffix_sm89.hpp"
 #include "magnon/kernels/tree_verify_sm89.hpp"
 #include "magnon/kernels/w4_lmhead_sm89.hpp"
+#include "magnon/kv/qwen4_tiered_kv.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -180,8 +182,34 @@ struct Qwen4Runtime {
     int dummy_mamba_slot = -1;
     int max_kv_tokens = 0;
     int max_kv_pages = 0;        // max_kv_tokens / 4
+    int kv_slab_tokens = 0;      // physical GPU slab tokens per QSA layer (== max_kv_tokens in S0 full_gpu!)
     int max_pages_per_req = 0;   // min(max_kv_pages, 262144) (1,048,576 tokens)
     int max_rope_len = 1048576;
+
+    // Tiered Sparse KV Cache state (S1-S4; completely inactive when is_tiered_ == false / S0 full_gpu!)
+    kv::TieredKvArch kv_arch_              = kv::TieredKvArch::FullGpu;
+    kv::EvictPolicy  evict_policy_         = kv::EvictPolicy::GlobalLru;
+    bool             is_tiered_            = false;
+    bool             kv_prefetch_          = false;
+    bool             prefill_chunk_union_  = false;
+    int              kv_hot_groups_cap_    = 0;
+    uint64_t         kv_host_budget_bytes_ = 0;
+    uint64_t         decode_step_counter_  = 0;
+    uint8_t*         tiered_host_mmap_     = nullptr;
+    size_t           tiered_host_mmap_len_ = 0;
+    bool             tiered_host_uva_reg_  = false;
+    size_t           tiered_gpu_index_bytes_ = 0;
+    size_t           tiered_gpu_hot_bytes_   = 0;
+    size_t           tiered_host_kv_bytes_   = 0;
+    int32_t*         d_tiered_pt_all_      = nullptr; // [max_slots, max_pages_per_req] virtualized GPU slab PT
+    kv::Q4TieredLayerDev  tiered_layers_[Qwen4Config::NUM_QSA_LAYERS]{};
+    kv::Q4TieredScratchDev tiered_sc_{};
+    hal::StaticGpuArena    tiered_meta_arena;
+    cudaEvent_t      prefetch_start_evt_[Qwen4Config::NUM_QSA_LAYERS]{};
+    cudaEvent_t      prefetch_done_evt_[Qwen4Config::NUM_QSA_LAYERS]{};
+    std::vector<int32_t> page_table_mirror_[40];
+    struct DmaPoolImpl;
+    std::unique_ptr<DmaPoolImpl> dma_pool_;
 
     // Precomputed FP32 RoPE inv_freq [32] stored in rope_cos (exact on-the-fly sincosf -> unlimited ctx, 0 OOB, -64MB VRAM!)
     float* rope_cos = nullptr;
@@ -307,6 +335,7 @@ struct Qwen4Runtime {
     uint8_t*       kv_v_fp4  = nullptr;
     uint8_t*       kv_v_sf   = nullptr;
 
+    Qwen4Runtime();
     ~Qwen4Runtime();
     void bind_weights(const std::unordered_map<std::string, ir::TensorView>& tensors);
     void repack_moe_weights_inplace(cudaStream_t stream);
@@ -315,7 +344,20 @@ struct Qwen4Runtime {
     void pack_fp8_b128_weights(cudaStream_t stream);
     void pack_fp8_prefill_weights(cudaStream_t stream);
     void detach_freed_dense_bf16(const void* tmp_base, uint64_t tmp_bytes);
-    void allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots);
+    void allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots, uint64_t host_ple_bytes = 0);
+    void release_tiered_kv();
+    void reset_tiered_stats(cudaStream_t stream);
+    void invalidate_tiered_pages(const int32_t* host_pages, int num_pages, cudaStream_t stream);
+    void dma_store_block_host(int qi, int32_t host_gid, const uint8_t* h_rec);
+    void resolve_tiered_qsa_prefill(
+        int qi, const int32_t* topk_blocks, const int32_t* pt_row,
+        int req_slot, int mamba_slot, int past_len, int T, bool is_prefill_bypass, cudaStream_t s
+    );
+    void resolve_tiered_qsa_batched(
+        int qi, const int32_t* topk_blocks, const int32_t* pt_all,
+        int B, int W, int max_total_len, bool is_ragged, const int32_t* d_cu_seqlens, cudaStream_t s
+    );
+    void drain_dma_commit_verify(int B, cudaStream_t s);
     void reset_slot(int mamba_slot, cudaStream_t stream);
     void reset_req_slot(int req_slot, cudaStream_t stream);
     void clone_mamba_state(int src_mamba_slot, int dst_mamba_slot, cudaStream_t stream);

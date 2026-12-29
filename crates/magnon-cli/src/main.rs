@@ -17,6 +17,96 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+fn read_host_mem_total_gib() -> f64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .map(|kb| kb as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
+}
+
+fn parse_kv_arch_flag(flag: &str, arch: ModelArch) -> Result<i32> {
+    let val = std::env::var("MAGNON_KV_ARCH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let env_k = match arch {
+                ModelArch::Hy4Flash => "MAGNON_HY4_KV_ARCH",
+                ModelArch::Qwen4 => "MAGNON_QWEN4_KV_ARCH",
+                ModelArch::MuseGlimmer => "MAGNON_MUSE_KV_ARCH",
+            };
+            std::env::var(env_k).ok().filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| flag.to_string());
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => {
+            if arch == ModelArch::Hy4Flash {
+                let ram_gib = read_host_mem_total_gib();
+                if ram_gib >= 180.0 {
+                    Ok(3) // S3a: GPU IndexPool + Hot Pool + Pinned UVA Lossless EXP4-EX (fastest 1M & contention)
+                } else if ram_gib >= 140.0 {
+                    Ok(4) // S3b: Unpinned Lazy THP DMA Lossless EXP4-EX (0 GiB pinned, +10.8 GB RSS at 1M)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        "full_gpu" | "s0" | "0" => Ok(0),
+        "uva_raw" | "s1" | "1" => Ok(1),
+        "dma_raw" | "s2" | "2" => Ok(2),
+        "uva_comp" | "s3a" | "3" => Ok(3),
+        "dma_comp" | "s3b" | "4" => Ok(4),
+        other => bail!("unsupported --kv-arch '{other}' (expected auto|full_gpu|uva_raw|dma_raw|uva_comp|dma_comp)"),
+    }
+}
+
+fn parse_kv_evict_flag(flag: &str) -> Result<i32> {
+    let val = std::env::var("MAGNON_KV_EVICT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("MAGNON_HY4_KV_EVICT").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| flag.to_string());
+    match val.to_ascii_lowercase().as_str() {
+        "lru" | "global_lru" | "e1" | "0" => Ok(0),
+        "freq_decay" | "freq_decay_bypass" | "e2" | "1" => Ok(1),
+        "fair_quota" | "fair_quota_qos" | "e3" | "2" => Ok(2),
+        other => bail!("unsupported --kv-evict '{other}' (expected lru|freq_decay|fair_quota)"),
+    }
+}
+
+fn print_tiered_kv_summary(engine: &EngineHandle, arch: ModelArch) {
+    if let Ok(ts) = engine.get_tiered_kv_stats() {
+        if ts.kv_arch != 0 {
+            let tot = ts.hot_hits + ts.hot_misses;
+            let hit_pct = if tot > 0 { 100.0 * ts.hot_hits as f64 / tot as f64 } else { 0.0 };
+            let raw_unit = if arch == ModelArch::Qwen4 { 4096.0 } else { 4608.0 };
+            let cratio = if ts.comp_encoded_groups > 0 && ts.comp_encoded_bytes > 0 {
+                (ts.comp_encoded_groups as f64 * raw_unit) / ts.comp_encoded_bytes as f64
+            } else {
+                1.0
+            };
+            println!(
+                "TIERED KV TELEMETRY: arch={} evict={} prefetch={} | logical_cap={} tok (max_req={}) hot_grp/L={} | \
+                 hits={} misses={} (hit_rate={hit_pct:.2}%) evicts={} ovf={} | H2D={:.2} MB D2H={:.2} MB | \
+                 EXP4(units={} fallbacks={} ratio={cratio:.4}x) | pref(issued={} hits={})",
+                ts.kv_arch, ts.evict_policy, ts.prefetch_enabled,
+                ts.logical_kv_tokens_capacity, ts.max_single_req_tokens, ts.gpu_hot_groups_per_layer,
+                ts.hot_hits, ts.hot_misses, ts.hot_evictions, ts.hot_overflows,
+                ts.pcie_h2d_bytes as f64 / 1e6, ts.pcie_d2h_bytes as f64 / 1e6,
+                ts.comp_encoded_groups, ts.comp_raw_fallbacks,
+                ts.prefetch_issued, ts.prefetch_hits,
+            );
+        }
+    }
+}
+
 fn resolve_draft_dir(
     model_dir: &Path,
     draft_dir: Option<&Path>,
@@ -164,6 +254,21 @@ enum Commands {
         repeat: usize,
         #[arg(long, default_value_t = 0)]
         max_steps: usize,
+        /// Tiered Sparse KV architecture: "auto", "full_gpu" (S0), "uva_raw" (S1), "dma_raw" (S2), "uva_comp" (S3a), "dma_comp" (S3b)
+        #[arg(long, default_value = "auto")]
+        kv_arch: String,
+        /// GPU Hot Pool eviction policy: "lru" (E1), "freq_decay" (E2), "fair_quota" (E3)
+        #[arg(long, default_value = "lru")]
+        kv_evict: String,
+        /// Enable S4 cross-layer predictive UVA prefetch
+        #[arg(long, default_value_t = false)]
+        kv_prefetch: bool,
+        /// Host L2 RAM budget in GiB for tiered KV (0 = auto up to 44 GiB)
+        #[arg(long, default_value_t = 0.0)]
+        kv_host_gb: f64,
+        /// Explicit GPU hot groups per DSA layer cap (0 = auto fill remaining VRAM budget)
+        #[arg(long, default_value_t = 0)]
+        kv_hot_groups: i32,
     },
     /// Audit DFlash2-FP8 speculative decoding (W=8): lossless greedy parity vs target-only + accept length + tok/s
     AuditDflash2 {
@@ -197,6 +302,21 @@ enum Commands {
         max_tokens: usize,
         #[arg(long)]
         cases: Option<String>,
+        /// Tiered Sparse KV architecture: "auto", "full_gpu" (S0), "uva_raw" (S1), "dma_raw" (S2), "uva_comp" (S3a), "dma_comp" (S3b)
+        #[arg(long, default_value = "auto")]
+        kv_arch: String,
+        /// GPU Hot Pool eviction policy: "lru" (E1), "freq_decay" (E2), "fair_quota" (E3)
+        #[arg(long, default_value = "lru")]
+        kv_evict: String,
+        /// Enable S4 cross-layer predictive UVA prefetch
+        #[arg(long, default_value_t = false)]
+        kv_prefetch: bool,
+        /// Host L2 RAM budget in GiB for tiered KV (0 = auto up to 44 GiB)
+        #[arg(long, default_value_t = 0.0)]
+        kv_host_gb: f64,
+        /// Explicit GPU hot groups per DSA layer cap (0 = auto fill remaining VRAM budget)
+        #[arg(long, default_value_t = 0)]
+        kv_hot_groups: i32,
     },
     /// Audit Vision Tower + 3D MRoPE (Qwen4 golden check, or Hy4.1-flash ViT parity dump + benchmark)
     AuditVision {
@@ -264,6 +384,27 @@ enum Commands {
         /// L2 Host RAM HiCache budget in GiB (-1 = auto up to 16 GiB from free RAM, 0 = disable)
         #[arg(long, default_value_t = -1.0)]
         hicache_host_gb: f64,
+        /// Tiered Sparse KV architecture: "auto", "full_gpu" (S0), "uva_raw" (S1), "dma_raw" (S2), "uva_comp" (S3a), "dma_comp" (S3b)
+        #[arg(long, default_value = "auto")]
+        kv_arch: String,
+        /// GPU Hot Pool eviction policy: "lru" (E1), "freq_decay" (E2), "fair_quota" (E3)
+        #[arg(long, default_value = "lru")]
+        kv_evict: String,
+        /// Enable S4 cross-layer predictive UVA prefetch
+        #[arg(long, default_value_t = false)]
+        kv_prefetch: bool,
+        /// Host L2 RAM budget in GiB for tiered KV (0 = auto up to 44 GiB)
+        #[arg(long, default_value_t = 0.0)]
+        kv_host_gb: f64,
+        /// Explicit GPU hot groups per DSA layer cap (0 = auto fill remaining VRAM budget)
+        #[arg(long, default_value_t = 0)]
+        kv_hot_groups: i32,
+        /// L3 NVMe cold KV cache directory (S5; enables NVMe cold prefixes & paused sessions when set with --kv-nvme-gb > 0)
+        #[arg(long)]
+        kv_nvme_dir: Option<PathBuf>,
+        /// L3 NVMe cold KV cache disk quota in GiB (0 = disable L3 NVMe)
+        #[arg(long, default_value_t = 0.0)]
+        kv_nvme_gb: f64,
     },
 }
 
@@ -509,6 +650,11 @@ async fn main() -> Result<()> {
             teacher_force,
             repeat,
             max_steps,
+            kv_arch,
+            kv_evict,
+            kv_prefetch,
+            kv_host_gb,
+            kv_hot_groups,
         } => {
             let tok = ModelTokenizer::from_model_dir(&model_dir)?;
             let arch = detect_model_arch(&model_dir);
@@ -538,6 +684,15 @@ async fn main() -> Result<()> {
             cfg.ssm_dtype = if bf16_ssm { 0 } else { 1 };
             cfg.df11_mode = 0;
             cfg.enable_dflash2 = 0;
+            cfg.kv_arch = parse_kv_arch_flag(&kv_arch, arch)?;
+            cfg.kv_evict_policy = parse_kv_evict_flag(&kv_evict)?;
+            cfg.kv_enable_prefetch = if kv_prefetch { 1 } else { 0 };
+            cfg.kv_host_budget_bytes = if kv_host_gb > 0.0 {
+                (kv_host_gb * (1024.0 * 1024.0 * 1024.0)) as u64
+            } else {
+                0
+            };
+            cfg.kv_hot_groups_per_layer = kv_hot_groups;
 
             let mut engine = EngineHandle::create(&cfg)?;
             let rep = load_weights(
@@ -698,6 +853,7 @@ async fn main() -> Result<()> {
                     "HY4 GOLDEN AUDIT SUMMARY: top1_vs_R1_W4A16={r1_w4a16_t1}/{} | top1_vs_R1_W4A4={r1_w4a4_t1}/{} | top5_vs_R1_W4A4={r1_w4a4_t5}/{}",
                     prompts.len(), prompts.len(), prompts.len()
                 );
+                print_tiered_kv_summary(&engine, arch);
                 return Ok(());
             }
             let resolved_key = if let Some(ref rk) = ref_key {
@@ -841,6 +997,7 @@ async fn main() -> Result<()> {
                 sum_lp_diff / total_steps.max(1) as f64,
                 max_lp_diff,
             );
+            print_tiered_kv_summary(&engine, arch);
         }
         Commands::AuditDflash2 {
             model_dir,
@@ -856,6 +1013,11 @@ async fn main() -> Result<()> {
             bf16_ssm,
             max_tokens,
             cases,
+            kv_arch,
+            kv_evict,
+            kv_prefetch,
+            kv_host_gb,
+            kv_hot_groups,
         } => {
             let tok = ModelTokenizer::from_model_dir(&model_dir)?;
             let arch = detect_model_arch(&model_dir);
@@ -887,6 +1049,15 @@ async fn main() -> Result<()> {
             cfg.ssm_dtype = if bf16_ssm { 0 } else { 1 };
             cfg.df11_mode = 0;
             cfg.enable_dflash2 = 1;
+            cfg.kv_arch = parse_kv_arch_flag(&kv_arch, arch)?;
+            cfg.kv_evict_policy = parse_kv_evict_flag(&kv_evict)?;
+            cfg.kv_enable_prefetch = if kv_prefetch { 1 } else { 0 };
+            cfg.kv_host_budget_bytes = if kv_host_gb > 0.0 {
+                (kv_host_gb * (1024.0 * 1024.0 * 1024.0)) as u64
+            } else {
+                0
+            };
+            cfg.kv_hot_groups_per_layer = kv_hot_groups;
 
             let mut engine = EngineHandle::create(&cfg)?;
             let rep = load_weights(
@@ -990,6 +1161,7 @@ async fn main() -> Result<()> {
                     "HY4 DFLY2.1 SUMMARY: steps={grand_steps} toks={grand_toks} mean_AL={g_al:.2} | aggregate_decode={g_tps:.1} tok/s ({:.2}ms/step)",
                     if grand_steps > 0 { (grand_dec_s * 1000.0) / grand_steps as f64 } else { 0.0 }
                 );
+                print_tiered_kv_summary(&engine, arch);
                 return Ok(());
             }
             let resolved_key = if let Some(ref rk) = ref_key {
@@ -1369,6 +1541,13 @@ async fn main() -> Result<()> {
             no_auto_bypass,
             no_vision,
             hicache_host_gb,
+            kv_arch,
+            kv_evict,
+            kv_prefetch,
+            kv_host_gb,
+            kv_hot_groups,
+            kv_nvme_dir,
+            kv_nvme_gb,
         } => {
             let t0 = std::time::Instant::now();
             let arch = detect_model_arch(&model_dir);
@@ -1406,6 +1585,15 @@ async fn main() -> Result<()> {
             cfg.enable_suffix_draft = if no_suffix { 0 } else { 1 };
             cfg.enable_auto_bypass = if no_auto_bypass { 0 } else { 1 };
             cfg.enable_vision = if no_vision { 0 } else { 1 };
+            cfg.kv_arch = parse_kv_arch_flag(&kv_arch, arch)?;
+            cfg.kv_evict_policy = parse_kv_evict_flag(&kv_evict)?;
+            cfg.kv_enable_prefetch = if kv_prefetch { 1 } else { 0 };
+            cfg.kv_host_budget_bytes = if kv_host_gb > 0.0 {
+                (kv_host_gb * (1024.0 * 1024.0 * 1024.0)) as u64
+            } else {
+                0
+            };
+            cfg.kv_hot_groups_per_layer = kv_hot_groups;
 
             let mut engine = EngineHandle::create(&cfg)?;
             load_weights(
@@ -1420,12 +1608,14 @@ async fn main() -> Result<()> {
 
             let st = engine.get_stats()?;
 
-            // Resolve L2 Host RAM HiCache budget (lazy mmap: 0 startup latency, 0 GPU VRAM!)
+            // Resolve L2 Host RAM HiCache budget (disabled when Tiered Sparse KV owns Host L2!)
             let eff_hc_gb = std::env::var("MAGNON_HICACHE_HOST_GB")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(hicache_host_gb);
-            cfg.host_hicache_bytes = if eff_hc_gb >= 0.0 {
+            cfg.host_hicache_bytes = if cfg.kv_arch != 0 {
+                0
+            } else if eff_hc_gb >= 0.0 {
                 (eff_hc_gb * (1024.0 * 1024.0 * 1024.0)) as u64
             } else {
                 // Auto-size from host total RAM minus resident Host PLE/Engram & 22 GiB OS headroom, capped at 16 GiB
@@ -1447,6 +1637,43 @@ async fn main() -> Result<()> {
                     0
                 }
             };
+
+            // Resolve optional L3 NVMe Cold KV Store (S5)
+            let eff_nvme_dir = kv_nvme_dir.or_else(|| {
+                std::env::var("MAGNON_KV_NVME_DIR")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+            let eff_nvme_gb = std::env::var("MAGNON_KV_NVME_GB")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(kv_nvme_gb);
+            let nvme_cfg = if let Some(dir) = eff_nvme_dir {
+                let qgb = if eff_nvme_gb > 0.0 { eff_nvme_gb } else { 64.0 };
+                // FNV-1a model fingerprint from model_arch + vocab_size + kv_dtype + model_dir filename
+                let mut fp: u64 = 0xcbf29ce484222325;
+                for b in format!(
+                    "{}:{}:{}:{}",
+                    cfg.model_arch,
+                    tok.vocab_size(),
+                    cfg.kv_dtype,
+                    model_dir.file_name().and_then(|s| s.to_str()).unwrap_or("model")
+                )
+                .as_bytes()
+                {
+                    fp ^= *b as u64;
+                    fp = fp.wrapping_mul(0x100000001b3);
+                }
+                Some(magnon_scheduler::NvmeSchedulerConfig {
+                    dir,
+                    quota_bytes: (qgb * (1024.0 * 1024.0 * 1024.0)) as u64,
+                    model_fingerprint: fp,
+                })
+            } else {
+                None
+            };
+
             let kv_label = match cfg.kv_dtype {
                 0 => "FP4_BLOCK16",
                 1 => "BF16",
@@ -1454,15 +1681,19 @@ async fn main() -> Result<()> {
                 _ => "FP8",
             };
             info!(
-                "Magnon Engine ready in {:.2}s (kv={}, max_kv_tokens={}, ssm={}, dflash2={}, suffix={}, vision={}, hicache_host={:.1}GiB)",
+                "Magnon Engine ready in {:.2}s (kv={}, kv_arch={}, kv_evict={}, kv_prefetch={}, max_kv_tokens={}, ssm={}, dflash2={}, suffix={}, vision={}, hicache_host={:.1}GiB, nvme_l3={:.1}GiB)",
                 t0.elapsed().as_secs_f64(),
                 kv_label,
+                cfg.kv_arch,
+                cfg.kv_evict_policy,
+                cfg.kv_enable_prefetch,
                 st.max_kv_tokens,
                 if cfg.ssm_dtype == 1 { "FP32" } else { "BF16-ReplaySSM" },
                 cfg.enable_dflash2,
                 cfg.enable_suffix_draft,
                 cfg.enable_vision,
                 cfg.host_hicache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                nvme_cfg.as_ref().map_or(0.0, |c| c.quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
             );
             let default_sampling = magnon_server::DefaultSampling::from_model_dir(&model_dir);
             info!(
@@ -1474,7 +1705,8 @@ async fn main() -> Result<()> {
                 ModelArch::MuseGlimmer => "Muse-Glimmer-1.5-30B-NVFP4".to_string(),
                 ModelArch::Qwen4 => "Qwen4-35B-A3B-NVFP4".to_string(),
             });
-            let scheduler = magnon_scheduler::SchedulerHandle::spawn(engine, cfg)?;
+            let scheduler = magnon_scheduler::SchedulerHandle::spawn_with_nvme(engine, cfg, nvme_cfg)?;
+            let sched_shutdown = scheduler.clone();
             let state = std::sync::Arc::new(magnon_server::ServerState {
                 served_model_name: resolved_model_name,
                 tokenizer: tok,
@@ -1482,7 +1714,9 @@ async fn main() -> Result<()> {
                 default_sampling,
                 ready: std::sync::atomic::AtomicBool::new(true),
             });
-            magnon_server::serve_http(&host, port, state).await?;
+            let res = magnon_server::serve_http(&host, port, state).await;
+            sched_shutdown.shutdown();
+            res?;
         }
     }
     Ok(())

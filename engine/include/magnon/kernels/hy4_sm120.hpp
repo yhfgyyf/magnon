@@ -418,6 +418,21 @@ void hy4_build_kv_slots_decode_sm120(
     int B, int W, cudaStream_t stream
 );
 
+// Build tiered DSA KV write slots [B*W] into dsa_kv_slab_:
+//   - W == 1 (Decode): TAIL_BASE + state_slot[b]*4 + (past_len[b] & 3)
+//   - W >  1 (Verify): VERIFY_BASE + b*W + w (never touches committed Tail/Hot/Host!)
+void hy4_build_tiered_write_slots_sm120(
+    const int32_t* d_req_slots, const int32_t* d_state_slots, const int32_t* d_past_lens,
+    int tail_tok_base, int verify_tok_base,
+    int32_t* out_slots, int32_t* out_pos, int32_t* out_row_req_slots,
+    int B, int W, cudaStream_t stream
+);
+
+// Expand d_past_lens[B] -> [B*W] committed_len per row (for Verify W=8 or DFly2.1)
+void hy4_expand_committed_lens_sm120(
+    const int32_t* d_past_lens, int32_t* out_row_comm_lens, int B, int W, int add_const, cudaStream_t stream
+);
+
 // Unpack last prev_n = min(past_len, 511) tokens from SWA ring[req_slot] into linear_kv[0..prev_n-1]
 void hy4_swa_ring_unpack_sm120(
     const __nv_bfloat16* swa_kv_ring, // [max_reqs, 512, 576]
@@ -516,7 +531,7 @@ void hy4_indexpool_select_sm120(
     uint8_t*             scratch_q_fp8, // [R, 16, 128]
     float*               scratch_w_f32, // [R, 16]
     float*               scratch_scores,// [R, max_groups] (only used when max_groups > 512)
-    int32_t*             out_topk_slots,// [R, 2048] physical KV slots (or -1)
+    int32_t*             out_topk_slots,// [R, 2048] physical KV slots OR logical tok_pos (when output_logical_pos=true)
     int32_t*             out_topk_lens, // [R] actual valid slot count <= 2048
     int R, int max_seq_len, cudaStream_t stream,
     bool same_req_slot = false,
@@ -524,7 +539,8 @@ void hy4_indexpool_select_sm120(
     int                  pos3d_stride       = 0,
     const int32_t*       state_mrope_deltas = nullptr,
     const int32_t*       row_state_slots    = nullptr,
-    bool ordered = false // stable logical ordering for ties and output groups
+    bool ordered = false, // stable logical ordering for ties and output groups
+    bool output_logical_pos = false // true => emit logical token positions 0..seq_len-1 for Tiered Sparse KV!
 );
 
 // Absorbed MLA Decode/Verify Attention (handles BOTH Target DSA/SWA and DFly2.1 5L!)

@@ -55,6 +55,20 @@ typedef enum MagnonDf11Mode {
     MAGNON_DF11_HUFF          = 2,  // 100% Bit-Exact 32-lane canonical Huffman (~10.9 b/w, -32% BW)
 } MagnonDf11Mode;
 
+typedef enum MagnonKvArch {
+    MAGNON_KV_ARCH_FULL_GPU        = 0,  // S0: Baseline coupled GPU KV + IndexPool
+    MAGNON_KV_ARCH_TIERED_UVA_RAW  = 1,  // S1: Decoupled GPU Index + Hot Pool + UVA Raw 4,608B BF16
+    MAGNON_KV_ARCH_TIERED_DMA_RAW  = 2,  // S2: Decoupled GPU Index + Hot Pool + Unpinned THP CPU-DMA Raw
+    MAGNON_KV_ARCH_TIERED_UVA_COMP = 3,  // S3a: Decoupled + UVA Lossless EXP4-EX + GPU Warp Decompress
+    MAGNON_KV_ARCH_TIERED_DMA_COMP = 4,  // S3b: Decoupled + Unpinned THP CPU-DMA Lossless EXP4-EX
+} MagnonKvArch;
+
+typedef enum MagnonKvEvictPolicy {
+    MAGNON_KV_EVICT_GLOBAL_LRU        = 0, // E1: Per-layer Clock/LRU (pin-protected)
+    MAGNON_KV_EVICT_FREQ_DECAY_BYPASS = 1, // E2: 4-bit Freq+Decay + Prefill Streaming Bypass
+    MAGNON_KV_EVICT_FAIR_QUOTA_QOS    = 2, // E3: Per-request floor reservation + Prefill/Decode isolation
+} MagnonKvEvictPolicy;
+
 typedef struct MagnonEngineConfig {
     int32_t  device_id;
     int32_t  max_running_requests;     // e.g. 32
@@ -80,8 +94,13 @@ typedef struct MagnonEngineConfig {
     int32_t  enable_vision;            // 1 = load Vision tower
     uint64_t host_hicache_bytes;       // 0 = disabled
     int32_t  model_arch;               // MagnonModelArch (0 = auto-detect)
-    int32_t  kv_page_size;             // 0 = model default (4 for Qwen4, 16 for Muse-Glimmer)
+    int32_t  kv_page_size;             // 0 = model default (4 for Qwen4, 16 for Muse-Glimmer/Hy4)
     int32_t  mlp_act_quant;            // MagnonMlpActQuant (0 = model optimal default)
+    int32_t  kv_arch;                  // MagnonKvArch (0 = S0 FullGpu, 1..4 = Tiered Sparse KV)
+    int32_t  kv_evict_policy;          // MagnonKvEvictPolicy (0 = E1, 1 = E2, 2 = E3)
+    int32_t  kv_enable_prefetch;       // 1 = S4 Cross-layer predictive prefetch
+    uint64_t kv_host_budget_bytes;     // Host L2 budget for tiered KV (0 = auto)
+    int32_t  kv_hot_groups_per_layer;  // 0 = auto fill remaining GPU KV budget; >0 = explicit cap
 } MagnonEngineConfig;
 
 typedef struct MagnonModelSpec {
@@ -359,11 +378,54 @@ MagnonStatus magnon_engine_eval_last_logits(
     int32_t vocab_size
 );
 
+typedef struct MagnonTieredKvStats {
+    int32_t  kv_arch;
+    int32_t  evict_policy;
+    int32_t  prefetch_enabled;
+    int32_t  gpu_hot_groups_per_layer;
+    int64_t  max_single_req_tokens;
+    int64_t  logical_kv_tokens_capacity;
+    int64_t  host_kv_tokens_capacity;
+    uint64_t gpu_index_bytes;
+    uint64_t gpu_dir_bytes;
+    uint64_t gpu_hot_kv_bytes;
+    uint64_t host_kv_bytes;
+    uint64_t host_kv_pinned_bytes;
+    uint64_t hot_hits;
+    uint64_t hot_misses;
+    uint64_t hot_evictions;
+    uint64_t hot_overflows;
+    uint64_t pcie_h2d_bytes;
+    uint64_t pcie_d2h_bytes;
+    uint64_t comp_encoded_groups;
+    uint64_t comp_raw_fallbacks;
+    uint64_t comp_encoded_bytes;
+    uint64_t prefetch_issued;
+    uint64_t prefetch_hits;
+} MagnonTieredKvStats;
+
 // State & Cache Management
 MagnonStatus magnon_engine_clone_mamba_state(MagnonEngine* engine, int32_t src_slot, int32_t dst_slot);
 MagnonStatus magnon_engine_reset_req_slot(MagnonEngine* engine, int32_t req_slot);
 MagnonStatus magnon_engine_get_stats(MagnonEngine* engine, MagnonEngineStats* out_stats);
 MagnonStatus magnon_engine_get_model_spec(MagnonEngine* engine, MagnonModelSpec* out_spec);
+MagnonStatus magnon_engine_get_tiered_kv_stats(MagnonEngine* engine, MagnonTieredKvStats* out_stats);
+MagnonStatus magnon_engine_invalidate_kv_pages(MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages);
+
+// L3 NVMe Persistence Helpers (canonical serialized logical pages & recurrent/SWA/DFly state)
+MagnonStatus magnon_engine_kv_page_export_bytes(MagnonEngine* engine, uint64_t* out_bytes_per_page, uint64_t* out_state_bytes);
+MagnonStatus magnon_engine_export_pages_to_host(
+    MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages, void* dst_host_buf, uint64_t dst_bytes
+);
+MagnonStatus magnon_engine_import_pages_from_host(
+    MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages, const void* src_host_buf, uint64_t src_bytes
+);
+MagnonStatus magnon_engine_export_state_to_host(
+    MagnonEngine* engine, int32_t mamba_slot, void* dst_host_buf, uint64_t dst_cap, uint64_t* out_written
+);
+MagnonStatus magnon_engine_import_state_from_host(
+    MagnonEngine* engine, int32_t mamba_slot, const void* src_host_buf, uint64_t src_bytes
+);
 
 // L2 Host RAM HiCache (Zero extra GPU VRAM: uses idle phase_slab bounce + pinned DMA)
 MagnonStatus magnon_engine_hicache_init(

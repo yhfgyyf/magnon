@@ -1,13 +1,17 @@
-//! Continuous Batching Scheduler + 4-Token-Page Radix Prefix Cache
-//! (KV pages + GDN/PLE/QSA/DFlash2/Suffix mamba_slot checkpoints).
+//! Continuous Batching Scheduler + Paged Radix Prefix Cache
+//! (L1 GPU Hot Pool + L2 Host RAM Tiered KV / HiCache + L3 NVMe Cold Store).
+
+pub mod nvme_store;
 
 use anyhow::Result;
 use magnon_ffi::{
     EngineHandle, MagnonDecodeReq, MagnonEngineConfig, MagnonPrefillReq, MagnonSamplingParams,
-    MagnonStepResult,
+    MagnonStepResult, MagnonTieredKvStats,
 };
+use nvme_store::{AlignedBuf, NVME_HEADER_BYTES, NvmeCacheConfig, NvmeKvStore, NvmeSegmentInfo};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -152,6 +156,7 @@ enum SchedulerCmd {
     FlushCache {
         reply: oneshot::Sender<usize>,
     },
+    Shutdown,
 }
 
 /// Lock-free atomic metrics exported at `/metrics` in SGLang-compatible Prometheus format.
@@ -181,9 +186,68 @@ pub struct SchedulerMetrics {
     pub hicache_restored_pages_total: AtomicU64,
     pub kv_page_size: AtomicI64,
     pub max_spec_tokens: AtomicI64,
+    // Tiered Sparse KV Cache telemetry (S1-S4)
+    pub tiered_kv_arch: AtomicI64,
+    pub tiered_evict_policy: AtomicI64,
+    pub tiered_prefetch_enabled: AtomicI64,
+    pub tiered_gpu_hot_groups_per_layer: AtomicI64,
+    pub tiered_max_single_req_tokens: AtomicI64,
+    pub tiered_logical_tokens_cap: AtomicI64,
+    pub tiered_gpu_index_bytes: AtomicU64,
+    pub tiered_gpu_dir_bytes: AtomicU64,
+    pub tiered_gpu_hot_bytes: AtomicU64,
+    pub tiered_host_kv_bytes: AtomicU64,
+    pub tiered_host_pinned_bytes: AtomicU64,
+    pub tiered_hot_hits: AtomicU64,
+    pub tiered_hot_misses: AtomicU64,
+    pub tiered_hot_evictions: AtomicU64,
+    pub tiered_hot_overflows: AtomicU64,
+    pub tiered_pcie_h2d_bytes: AtomicU64,
+    pub tiered_pcie_d2h_bytes: AtomicU64,
+    pub tiered_comp_encoded_groups: AtomicU64,
+    pub tiered_comp_raw_fallbacks: AtomicU64,
+    pub tiered_comp_encoded_bytes: AtomicU64,
+    pub tiered_exp4_raw_unit_bytes: AtomicU64,
+    pub tiered_prefetch_issued: AtomicU64,
+    pub tiered_prefetch_hits: AtomicU64,
+    // L3 NVMe Cold Store telemetry (S5)
+    pub nvme_bytes_used: AtomicU64,
+    pub nvme_quota_bytes: AtomicU64,
+    pub nvme_offloads_total: AtomicU64,
+    pub nvme_restores_total: AtomicU64,
+    pub nvme_offloaded_pages_total: AtomicU64,
+    pub nvme_restored_pages_total: AtomicU64,
+    pub nvme_read_bytes_total: AtomicU64,
+    pub nvme_write_bytes_total: AtomicU64,
+    pub nvme_paused_sessions_total: AtomicU64,
 }
 
 impl SchedulerMetrics {
+    pub fn update_tiered_stats(&self, s: &MagnonTieredKvStats) {
+        self.tiered_kv_arch.store(s.kv_arch as i64, Ordering::Relaxed);
+        self.tiered_evict_policy.store(s.evict_policy as i64, Ordering::Relaxed);
+        self.tiered_prefetch_enabled.store(s.prefetch_enabled as i64, Ordering::Relaxed);
+        self.tiered_gpu_hot_groups_per_layer.store(s.gpu_hot_groups_per_layer as i64, Ordering::Relaxed);
+        self.tiered_max_single_req_tokens.store(s.max_single_req_tokens, Ordering::Relaxed);
+        self.tiered_logical_tokens_cap.store(s.logical_kv_tokens_capacity, Ordering::Relaxed);
+        self.tiered_gpu_index_bytes.store(s.gpu_index_bytes, Ordering::Relaxed);
+        self.tiered_gpu_dir_bytes.store(s.gpu_dir_bytes, Ordering::Relaxed);
+        self.tiered_gpu_hot_bytes.store(s.gpu_hot_kv_bytes, Ordering::Relaxed);
+        self.tiered_host_kv_bytes.store(s.host_kv_bytes, Ordering::Relaxed);
+        self.tiered_host_pinned_bytes.store(s.host_kv_pinned_bytes, Ordering::Relaxed);
+        self.tiered_hot_hits.store(s.hot_hits, Ordering::Relaxed);
+        self.tiered_hot_misses.store(s.hot_misses, Ordering::Relaxed);
+        self.tiered_hot_evictions.store(s.hot_evictions, Ordering::Relaxed);
+        self.tiered_hot_overflows.store(s.hot_overflows, Ordering::Relaxed);
+        self.tiered_pcie_h2d_bytes.store(s.pcie_h2d_bytes, Ordering::Relaxed);
+        self.tiered_pcie_d2h_bytes.store(s.pcie_d2h_bytes, Ordering::Relaxed);
+        self.tiered_comp_encoded_groups.store(s.comp_encoded_groups, Ordering::Relaxed);
+        self.tiered_comp_raw_fallbacks.store(s.comp_raw_fallbacks, Ordering::Relaxed);
+        self.tiered_comp_encoded_bytes.store(s.comp_encoded_bytes, Ordering::Relaxed);
+        self.tiered_prefetch_issued.store(s.prefetch_issued, Ordering::Relaxed);
+        self.tiered_prefetch_hits.store(s.prefetch_hits, Ordering::Relaxed);
+    }
+
     pub fn spec_accept_length(&self) -> f64 {
         let ema = self.ema_accept_len_x1000.load(Ordering::Relaxed);
         if ema > 0 {
@@ -231,6 +295,57 @@ impl SchedulerMetrics {
         let hc_off_p = self.hicache_offloaded_pages_total.load(Ordering::Relaxed);
         let hc_res_p = self.hicache_restored_pages_total.load(Ordering::Relaxed);
 
+        let t_arch = self.tiered_kv_arch.load(Ordering::Relaxed);
+        let t_evict = self.tiered_evict_policy.load(Ordering::Relaxed);
+        let t_pref = self.tiered_prefetch_enabled.load(Ordering::Relaxed);
+        let t_hot_g = self.tiered_gpu_hot_groups_per_layer.load(Ordering::Relaxed);
+        let t_max_req = self.tiered_max_single_req_tokens.load(Ordering::Relaxed);
+        let t_log_cap = self.tiered_logical_tokens_cap.load(Ordering::Relaxed);
+        let t_gidx = self.tiered_gpu_index_bytes.load(Ordering::Relaxed);
+        let t_gdir = self.tiered_gpu_dir_bytes.load(Ordering::Relaxed);
+        let t_ghot = self.tiered_gpu_hot_bytes.load(Ordering::Relaxed);
+        let t_host = self.tiered_host_kv_bytes.load(Ordering::Relaxed);
+        let t_hpin = self.tiered_host_pinned_bytes.load(Ordering::Relaxed);
+        let t_hits = self.tiered_hot_hits.load(Ordering::Relaxed);
+        let t_miss = self.tiered_hot_misses.load(Ordering::Relaxed);
+        let t_hit_rate = if t_hits + t_miss > 0 {
+            t_hits as f64 / (t_hits + t_miss) as f64
+        } else {
+            0.0
+        };
+        let t_evic = self.tiered_hot_evictions.load(Ordering::Relaxed);
+        let t_ovf = self.tiered_hot_overflows.load(Ordering::Relaxed);
+        let t_h2d = self.tiered_pcie_h2d_bytes.load(Ordering::Relaxed);
+        let t_d2h = self.tiered_pcie_d2h_bytes.load(Ordering::Relaxed);
+        let t_cg = self.tiered_comp_encoded_groups.load(Ordering::Relaxed);
+        let t_cf = self.tiered_comp_raw_fallbacks.load(Ordering::Relaxed);
+        let t_cb = self.tiered_comp_encoded_bytes.load(Ordering::Relaxed);
+        let raw_unit_b = {
+            let v = self.tiered_exp4_raw_unit_bytes.load(Ordering::Relaxed);
+            if v > 0 { v as f64 } else { 4608.0 }
+        };
+        let t_cratio = if t_cg > 0 && t_cb > 0 {
+            (t_cg as f64 * raw_unit_b) / t_cb as f64
+        } else {
+            1.0
+        };
+        let t_piss = self.tiered_prefetch_issued.load(Ordering::Relaxed);
+        let t_phit = self.tiered_prefetch_hits.load(Ordering::Relaxed);
+        let t_phit_rate = if t_piss > 0 {
+            (t_phit as f64 / t_piss as f64).min(1.0)
+        } else {
+            0.0
+        };
+        let nv_used = self.nvme_bytes_used.load(Ordering::Relaxed);
+        let nv_quota = self.nvme_quota_bytes.load(Ordering::Relaxed);
+        let nv_off = self.nvme_offloads_total.load(Ordering::Relaxed);
+        let nv_res = self.nvme_restores_total.load(Ordering::Relaxed);
+        let nv_off_p = self.nvme_offloaded_pages_total.load(Ordering::Relaxed);
+        let nv_res_p = self.nvme_restored_pages_total.load(Ordering::Relaxed);
+        let nv_rb = self.nvme_read_bytes_total.load(Ordering::Relaxed);
+        let nv_wb = self.nvme_write_bytes_total.load(Ordering::Relaxed);
+        let nv_ps = self.nvme_paused_sessions_total.load(Ordering::Relaxed);
+
         format!(
             "# HELP sglang:spec_accept_length Mean speculative accept length\n\
              # TYPE sglang:spec_accept_length gauge\n\
@@ -270,7 +385,40 @@ impl SchedulerMetrics {
              magnon_hicache_offloads_total {hc_off}\n\
              magnon_hicache_restores_total {hc_res}\n\
              magnon_hicache_offloaded_pages_total {hc_off_p}\n\
-             magnon_hicache_restored_pages_total {hc_res_p}\n"
+             magnon_hicache_restored_pages_total {hc_res_p}\n\
+             magnon_tiered_kv_arch {t_arch}\n\
+             magnon_tiered_kv_evict_policy {t_evict}\n\
+             magnon_tiered_kv_prefetch_enabled {t_pref}\n\
+             magnon_tiered_kv_gpu_hot_groups_per_layer {t_hot_g}\n\
+             magnon_tiered_kv_max_single_req_tokens {t_max_req}\n\
+             magnon_tiered_kv_logical_tokens_capacity {t_log_cap}\n\
+             magnon_tiered_kv_gpu_index_bytes {t_gidx}\n\
+             magnon_tiered_kv_gpu_dir_bytes {t_gdir}\n\
+             magnon_tiered_kv_gpu_hot_bytes {t_ghot}\n\
+             magnon_tiered_kv_host_bytes {t_host}\n\
+             magnon_tiered_kv_host_pinned_bytes {t_hpin}\n\
+             magnon_tiered_kv_hot_hits_total {t_hits}\n\
+             magnon_tiered_kv_hot_misses_total {t_miss}\n\
+             magnon_tiered_kv_hot_hit_rate {t_hit_rate:.6}\n\
+             magnon_tiered_kv_hot_evictions_total {t_evic}\n\
+             magnon_tiered_kv_hot_overflows_total {t_ovf}\n\
+             magnon_tiered_kv_pcie_h2d_bytes_total {t_h2d}\n\
+             magnon_tiered_kv_pcie_d2h_bytes_total {t_d2h}\n\
+             magnon_tiered_kv_exp4_encoded_groups_total {t_cg}\n\
+             magnon_tiered_kv_exp4_raw_fallbacks_total {t_cf}\n\
+             magnon_tiered_kv_exp4_ratio {t_cratio:.6}\n\
+             magnon_tiered_kv_prefetch_issued_total {t_piss}\n\
+             magnon_tiered_kv_prefetch_hits_total {t_phit}\n\
+             magnon_tiered_kv_prefetch_hit_rate {t_phit_rate:.6}\n\
+             magnon_nvme_kv_bytes_used {nv_used}\n\
+             magnon_nvme_kv_quota_bytes {nv_quota}\n\
+             magnon_nvme_kv_offloads_total {nv_off}\n\
+             magnon_nvme_kv_restores_total {nv_res}\n\
+             magnon_nvme_kv_offloaded_pages_total {nv_off_p}\n\
+             magnon_nvme_kv_restored_pages_total {nv_res_p}\n\
+             magnon_nvme_kv_read_bytes_total {nv_rb}\n\
+             magnon_nvme_kv_write_bytes_total {nv_wb}\n\
+             magnon_nvme_paused_sessions_total {nv_ps}\n"
         )
     }
 }
@@ -291,6 +439,8 @@ struct RadixNode {
     page_keys: Vec<PageKey>,
     kv_pages: Vec<i32>,
     host_pages: Vec<i32>,
+    nvme_seg: Option<NvmeSegmentInfo>,
+    nvme_has_state: bool,
     mamba_slot: Option<i32>,
     host_mamba_slot: Option<i32>,
     children: FxHashMap<PageKey, usize>,
@@ -304,6 +454,11 @@ impl RadixNode {
     #[inline]
     fn is_kv_in_l1(&self) -> bool {
         !self.kv_pages.is_empty()
+    }
+
+    #[inline]
+    fn is_kv_in_nvme(&self) -> bool {
+        self.nvme_seg.is_some()
     }
 }
 
@@ -330,6 +485,8 @@ impl RadixPrefixTree {
                 page_keys: Vec::new(),
                 kv_pages: Vec::new(),
                 host_pages: Vec::new(),
+                nvme_seg: None,
+                nvme_has_state: false,
                 mamba_slot: None,
                 host_mamba_slot: None,
                 children: FxHashMap::default(),
@@ -419,7 +576,10 @@ impl RadixPrefixTree {
             }
             p_idx += common;
             cur = child_id;
-            if self.nodes[cur].mamba_slot.is_some() || self.nodes[cur].host_mamba_slot.is_some() {
+            if self.nodes[cur].mamba_slot.is_some()
+                || self.nodes[cur].host_mamba_slot.is_some()
+                || self.nodes[cur].nvme_has_state
+            {
                 best_pages_len = p_idx;
                 best_node = cur;
                 best_needs_restore = any_l2_so_far || self.nodes[cur].mamba_slot.is_none();
@@ -466,9 +626,9 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Insert a full 4-token-aligned L1 GPU prefix checkpoint `(tokens, kv_pages, mamba_slot)`.
-    /// Promotes any traversed L2 Host prefix edges into L1 using the caller's newly computed GPU pages.
-    /// Returns `(node_id, dup_private_gpu_pages, replaced_gpu_mamba, freed_l2_pages, freed_l2_mambas)`.
+    /// Insert a full aligned L1 prefix checkpoint `(tokens, kv_pages, mamba_slot)`.
+    /// Promotes any traversed L2/L3 prefix edges into L1 using the caller's newly computed pages.
+    /// Returns `(node_id, dup_private_gpu_pages, replaced_gpu_mamba, freed_l2_pages, freed_l2_mambas, freed_nvme_segs)`.
     pub fn insert_and_lock(
         &mut self,
         tokens: &[u32],
@@ -476,9 +636,12 @@ impl RadixPrefixTree {
         mamba_slot: i32,
         already_shared_pages: usize,
     ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
-        self.insert_with_rows(tokens, kv_pages, mamba_slot, already_shared_pages, 0)
+        let (nid, dup, rep, l2p, l2m, _nv) =
+            self.insert_with_rows_nvme(tokens, kv_pages, mamba_slot, already_shared_pages, 0);
+        (nid, dup, rep, l2p, l2m)
     }
 
+    #[cfg(test)]
     fn insert_with_rows(
         &mut self,
         tokens: &[u32],
@@ -487,10 +650,23 @@ impl RadixPrefixTree {
         already_shared_pages: usize,
         first_rows: u32,
     ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>) {
+        let (nid, dup, rep, l2p, l2m, _nv) =
+            self.insert_with_rows_nvme(tokens, kv_pages, mamba_slot, already_shared_pages, first_rows);
+        (nid, dup, rep, l2p, l2m)
+    }
+
+    fn insert_with_rows_nvme(
+        &mut self,
+        tokens: &[u32],
+        kv_pages: &[i32],
+        mamba_slot: i32,
+        already_shared_pages: usize,
+        first_rows: u32,
+    ) -> (usize, Vec<i32>, Option<i32>, Vec<i32>, Vec<i32>, Vec<u64>) {
         let keys = self.to_page_keys(tokens, first_rows);
         debug_assert_eq!(keys.len(), kv_pages.len());
         if keys.is_empty() {
-            return (0, Vec::new(), Some(mamba_slot), Vec::new(), Vec::new());
+            return (0, Vec::new(), Some(mamba_slot), Vec::new(), Vec::new(), Vec::new());
         }
 
         self.clock += 1;
@@ -501,6 +677,7 @@ impl RadixPrefixTree {
         let mut replaced_mamba = None;
         let mut freed_l2_pages = Vec::new();
         let mut freed_l2_mambas = Vec::new();
+        let mut freed_nvme_segs = Vec::new();
 
         while p_idx < keys.len() {
             let first_key = keys[p_idx];
@@ -512,6 +689,7 @@ impl RadixPrefixTree {
                     .take_while(|(a, b)| a == b)
                     .count();
                 let child_in_l1 = self.nodes[child_id].is_kv_in_l1();
+                let child_in_nvme = self.nodes[child_id].is_kv_in_nvme();
 
                 if child_in_l1 {
                     for k in p_idx..(p_idx + common) {
@@ -525,8 +703,12 @@ impl RadixPrefixTree {
 
                 if common == self.nodes[child_id].page_keys.len() {
                     if !child_in_l1 {
-                        // Promote traversed L2 node straight into L1 using caller's GPU pages!
+                        // Promote traversed L2 or L3 NVMe node straight into L1 using caller's pages!
                         freed_l2_pages.extend(std::mem::take(&mut self.nodes[child_id].host_pages));
+                        if let Some(seg) = self.nodes[child_id].nvme_seg.take() {
+                            freed_nvme_segs.push(seg.seg_id);
+                        }
+                        self.nodes[child_id].nvme_has_state = false;
                         self.nodes[child_id].kv_pages = kv_pages[p_idx..p_idx + common].to_vec();
                     }
                     self.nodes[child_id].last_access = now;
@@ -539,10 +721,39 @@ impl RadixPrefixTree {
                             if let Some(old_hms) = self.nodes[cur].host_mamba_slot.take() {
                                 freed_l2_mambas.push(old_hms);
                             }
+                            self.nodes[cur].nvme_has_state = false;
                             self.nodes[cur].mamba_slot = Some(mamba_slot);
                         }
                     }
                     continue;
+                }
+
+                // Partial split on an unreferenced L3 NVMe node: drop the cold NVMe subtree cleanly
+                // (invariant: nodes in NVMe always have ref_count == 0) and insert fresh L1 edge!
+                if !child_in_l1 && child_in_nvme && self.nodes[child_id].ref_count == 0 {
+                    let (p1, _m1, p2, m2, nv) = self.remove_subtree_unreferenced_nvme(child_id);
+                    debug_assert!(p1.is_empty());
+                    freed_l2_pages.extend(p2);
+                    freed_l2_mambas.extend(m2);
+                    freed_nvme_segs.extend(nv);
+                    let new_id = self.nodes.len();
+                    self.nodes.push(RadixNode {
+                        page_keys: keys[p_idx..].to_vec(),
+                        kv_pages: kv_pages[p_idx..].to_vec(),
+                        host_pages: Vec::new(),
+                        nvme_seg: None,
+                        nvme_has_state: false,
+                        mamba_slot: Some(mamba_slot),
+                        host_mamba_slot: None,
+                        children: FxHashMap::default(),
+                        parent: Some(cur),
+                        ref_count: 0,
+                        last_access: now,
+                        alive: true,
+                    });
+                    self.nodes[cur].children.insert(first_key, new_id);
+                    cur = new_id;
+                    break;
                 }
 
                 // Split existing edge at `common`:
@@ -570,6 +781,8 @@ impl RadixPrefixTree {
                     page_keys: pref_keys,
                     kv_pages: pref_gpu_pages,
                     host_pages: Vec::new(),
+                    nvme_seg: None,
+                    nvme_has_state: false,
                     mamba_slot: None,
                     host_mamba_slot: None,
                     children: pref_children,
@@ -592,6 +805,8 @@ impl RadixPrefixTree {
                     page_keys: keys[p_idx..].to_vec(),
                     kv_pages: kv_pages[p_idx..].to_vec(),
                     host_pages: Vec::new(),
+                    nvme_seg: None,
+                    nvme_has_state: false,
                     mamba_slot: Some(mamba_slot),
                     host_mamba_slot: None,
                     children: FxHashMap::default(),
@@ -607,7 +822,7 @@ impl RadixPrefixTree {
         }
 
         self.inc_ref(cur);
-        (cur, dup_private_pages, replaced_mamba, freed_l2_pages, freed_l2_mambas)
+        (cur, dup_private_pages, replaced_mamba, freed_l2_pages, freed_l2_mambas, freed_nvme_segs)
     }
 
     /// Find oldest unreferenced L1-leaf (in L1, zero L1 children -> safe to offload L1->L2!).
@@ -690,7 +905,28 @@ impl RadixPrefixTree {
         best_leaf.or(best_any)
     }
 
-    fn remove_leaf_all(&mut self, id: usize) -> Option<(Vec<i32>, Option<i32>, Vec<i32>, Option<i32>)> {
+    /// Find oldest unreferenced true tree-leaf stored in L3 NVMe (`children.is_empty()`).
+    fn find_nvme_leaf_evict_lru(&self) -> Option<usize> {
+        let mut best_id = None;
+        let mut best_ts = u64::MAX;
+        for (id, n) in self.nodes.iter().enumerate().skip(1) {
+            if n.alive
+                && n.ref_count == 0
+                && n.children.is_empty()
+                && n.nvme_seg.is_some()
+                && n.last_access < best_ts
+            {
+                best_ts = n.last_access;
+                best_id = Some(id);
+            }
+        }
+        best_id
+    }
+
+    fn remove_leaf_all_nvme(
+        &mut self,
+        id: usize,
+    ) -> Option<(Vec<i32>, Option<i32>, Vec<i32>, Option<i32>, Option<u64>)> {
         if id == 0
             || !self.nodes[id].alive
             || !self.nodes[id].children.is_empty()
@@ -707,18 +943,29 @@ impl RadixPrefixTree {
         let l1_ms = self.nodes[id].mamba_slot.take();
         let l2_pages = std::mem::take(&mut self.nodes[id].host_pages);
         let l2_ms = self.nodes[id].host_mamba_slot.take();
+        let nv_seg = self.nodes[id].nvme_seg.take().map(|s| s.seg_id);
+        self.nodes[id].nvme_has_state = false;
         self.nodes[id].page_keys.clear();
-        Some((l1_pages, l1_ms, l2_pages, l2_ms))
+        Some((l1_pages, l1_ms, l2_pages, l2_ms, nv_seg))
+    }
+
+    fn remove_leaf_all(&mut self, id: usize) -> Option<(Vec<i32>, Option<i32>, Vec<i32>, Option<i32>)> {
+        let (p1, m1, p2, m2, _nv) = self.remove_leaf_all_nvme(id)?;
+        Some((p1, m1, p2, m2))
     }
 
     /// Permanently drop an unreferenced node AND all descendants beneath it (all descendants must have ref_count==0).
-    fn remove_subtree_unreferenced(&mut self, root_id: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    fn remove_subtree_unreferenced_nvme(
+        &mut self,
+        root_id: usize,
+    ) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>) {
         let mut l1_p = Vec::new();
         let mut l1_m = Vec::new();
         let mut l2_p = Vec::new();
         let mut l2_m = Vec::new();
+        let mut nv_s = Vec::new();
         if root_id == 0 || !self.nodes[root_id].alive || self.nodes[root_id].ref_count > 0 {
-            return (l1_p, l1_m, l2_p, l2_m);
+            return (l1_p, l1_m, l2_p, l2_m, nv_s);
         }
         // Post-order DFS so leaves are removed before parents
         let mut stack = vec![(root_id, false)];
@@ -732,7 +979,7 @@ impl RadixPrefixTree {
                 for k in kids {
                     stack.push((k, false));
                 }
-            } else if let Some((p1, m1, p2, m2)) = self.remove_leaf_all(nid) {
+            } else if let Some((p1, m1, p2, m2, nv)) = self.remove_leaf_all_nvme(nid) {
                 l1_p.extend(p1);
                 if let Some(m) = m1 {
                     l1_m.push(m);
@@ -741,17 +988,21 @@ impl RadixPrefixTree {
                 if let Some(m) = m2 {
                     l2_m.push(m);
                 }
+                if let Some(sid) = nv {
+                    nv_s.push(sid);
+                }
             }
         }
-        (l1_p, l1_m, l2_p, l2_m)
+        (l1_p, l1_m, l2_p, l2_m, nv_s)
     }
 
-    /// Flush all unreferenced nodes across BOTH L1 & L2 tiers.
-    pub fn flush_unreferenced(&mut self) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    /// Flush all unreferenced nodes across ALL tiers (L1, L2, L3 NVMe).
+    pub fn flush_unreferenced_nvme(&mut self) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>) {
         let mut l1_p = Vec::new();
         let mut l1_m = Vec::new();
         let mut l2_p = Vec::new();
         let mut l2_m = Vec::new();
+        let mut nv_s = Vec::new();
         loop {
             let mut leaf_id = None;
             for (id, n) in self.nodes.iter().enumerate().skip(1) {
@@ -761,7 +1012,7 @@ impl RadixPrefixTree {
                 }
             }
             let Some(id) = leaf_id else { break };
-            if let Some((p1, m1, p2, m2)) = self.remove_leaf_all(id) {
+            if let Some((p1, m1, p2, m2, nv)) = self.remove_leaf_all_nvme(id) {
                 l1_p.extend(p1);
                 if let Some(m) = m1 {
                     l1_m.push(m);
@@ -769,6 +1020,9 @@ impl RadixPrefixTree {
                 l2_p.extend(p2);
                 if let Some(m) = m2 {
                     l2_m.push(m);
+                }
+                if let Some(sid) = nv {
+                    nv_s.push(sid);
                 }
             }
         }
@@ -782,7 +1036,12 @@ impl RadixPrefixTree {
                 }
             }
         }
-        (l1_p, l1_m, l2_p, l2_m)
+        (l1_p, l1_m, l2_p, l2_m, nv_s)
+    }
+
+    pub fn flush_unreferenced(&mut self) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+        let (p1, m1, p2, m2, _nv) = self.flush_unreferenced_nvme();
+        (p1, m1, p2, m2)
     }
 }
 
@@ -815,10 +1074,35 @@ struct ActiveRequest {
     radix_ckpt_saved: bool,
 }
 
+/// Optional L3 NVMe cold KV cache configuration (`S5`).
+#[derive(Debug, Clone)]
+pub struct NvmeSchedulerConfig {
+    pub dir: PathBuf,
+    pub quota_bytes: u64,
+    pub model_fingerprint: u64,
+}
+
+/// A decoding request temporarily preempted to L3 NVMe when active sessions exceed Host L2 RAM.
+struct PausedSession {
+    req: GenerationRequest,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    radix_node: usize,
+    shared_page_count: usize,
+    first_rows: u32,
+    cached_prefix_len: usize,
+    prefill_pos: usize,
+    seq_len: usize,
+    last_token_id: i32,
+    completion_tokens: usize,
+    radix_ckpt_saved: bool,
+    seg_info: NvmeSegmentInfo,
+}
+
 /// Cloneable async handle to submit generation requests to the dedicated GPU engine thread.
 #[derive(Clone)]
 pub struct SchedulerHandle {
     cmd_tx: mpsc::UnboundedSender<SchedulerCmd>,
+    join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     pub metrics: Arc<SchedulerMetrics>,
     pub max_kv_tokens: i64,
     pub max_running_requests: usize,
@@ -832,7 +1116,15 @@ impl SchedulerHandle {
         !self.cmd_tx.is_closed()
     }
 
-    pub fn spawn(mut engine: EngineHandle, cfg: MagnonEngineConfig) -> Result<Self> {
+    pub fn spawn(engine: EngineHandle, cfg: MagnonEngineConfig) -> Result<Self> {
+        Self::spawn_with_nvme(engine, cfg, None)
+    }
+
+    pub fn spawn_with_nvme(
+        mut engine: EngineHandle,
+        cfg: MagnonEngineConfig,
+        nvme_cfg: Option<NvmeSchedulerConfig>,
+    ) -> Result<Self> {
         let stats = engine.get_stats()?;
         let spec = engine
             .get_model_spec()
@@ -855,16 +1147,48 @@ impl SchedulerHandle {
         };
         let chunk_size = (cfg.chunked_prefill_size.max(512) as usize).min(8192);
 
-        let (l2_kv_pages, l2_mamba_slots) = if cfg.host_hicache_bytes >= 128 * 1024 * 1024 {
-            match engine.hicache_init(cfg.host_hicache_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("L2 Host HiCache init failed ({e}), running L1-only");
-                    (0, 0)
+        // Do not double-allocate legacy L2 HiCache when Tiered Sparse KV already owns Host L2!
+        let (l2_kv_pages, l2_mamba_slots) =
+            if cfg.kv_arch == 0 && cfg.host_hicache_bytes >= 128 * 1024 * 1024 {
+                match engine.hicache_init(cfg.host_hicache_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("L2 Host HiCache init failed ({e}), running L1-only");
+                        (0, 0)
+                    }
                 }
+            } else {
+                (0, 0)
+            };
+
+        let (nvme_store, nvme_bpp, nvme_state_b) = if let Some(nc) = nvme_cfg {
+            if nc.quota_bytes >= 64 * 1024 * 1024 {
+                match engine.kv_page_export_bytes() {
+                    Ok((bpp, sb)) if bpp > 0 && sb > 0 => match NvmeKvStore::new(NvmeCacheConfig {
+                        dir: nc.dir,
+                        quota_bytes: nc.quota_bytes,
+                        model_fingerprint: nc.model_fingerprint,
+                    }) {
+                        Ok(st) => (Some(st), bpp, sb as usize),
+                        Err(e) => {
+                            warn!("L3 NVMe KV store init failed ({e}), continuing without L3 NVMe");
+                            (None, 0, 0)
+                        }
+                    },
+                    Ok(_) => {
+                        warn!("Engine does not report KV page export size; L3 NVMe disabled");
+                        (None, 0, 0)
+                    }
+                    Err(e) => {
+                        warn!("L3 NVMe KV export unsupported by current model ({e}); disabled");
+                        (None, 0, 0)
+                    }
+                }
+            } else {
+                (None, 0, 0)
             }
         } else {
-            (0, 0)
+            (None, 0, 0)
         };
 
         let metrics = Arc::new(SchedulerMetrics::default());
@@ -873,6 +1197,15 @@ impl SchedulerHandle {
         metrics.total_kv_pages.store(max_kv_pages as i64, Ordering::Relaxed);
         metrics.l2_kv_pages_total.store(l2_kv_pages as i64, Ordering::Relaxed);
         metrics.l2_mamba_slots_total.store(l2_mamba_slots as i64, Ordering::Relaxed);
+        if let Some(ref ns) = nvme_store {
+            metrics.nvme_quota_bytes.store(ns.quota_bytes(), Ordering::Relaxed);
+        }
+        metrics
+            .tiered_exp4_raw_unit_bytes
+            .store(if page_size == 4 { 4096 } else { 4608 }, Ordering::Relaxed);
+        if let Ok(ts) = engine.get_tiered_kv_stats() {
+            metrics.update_tiered_stats(&ts);
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let m_clone = Arc::clone(&metrics);
@@ -905,7 +1238,11 @@ impl SchedulerHandle {
             Hy4Prefill::Ragged
         };
 
-        std::thread::Builder::new()
+        let nvme_quota_gib = nvme_store
+            .as_ref()
+            .map_or(0.0, |s| s.quota_bytes() as f64 / (1024.0 * 1024.0 * 1024.0));
+        let is_tiered = cfg.kv_arch != 0;
+        let join_handle = std::thread::Builder::new()
             .name("magnon-gpu-scheduler".to_owned())
             .spawn(move || {
                 run_scheduler_loop(
@@ -918,14 +1255,18 @@ impl SchedulerHandle {
                     max_kv_pages,
                     l2_kv_pages,
                     l2_mamba_slots,
+                    nvme_store,
+                    nvme_bpp,
+                    nvme_state_b,
                     chunk_size,
                     hy4_prefill,
                     prefix,
+                    is_tiered,
                 );
             })?;
 
         info!(
-            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, chunk={chunk_size}, hy4_group_wait={collect_hy4}, hy4_prefill={hy4_prefill:?}, prefix={prefix:?}",
+            "Magnon Scheduler started: max_running={max_running}, max_mamba={max_mamba}, page_size={page_size}, max_spec={}, L1_L2_kv={max_kv_pages} pages ({} tokens), L2_hicache={l2_kv_pages} pages ({} tokens) + {l2_mamba_slots} mamba slots, L3_nvme={nvme_quota_gib:.1}GiB, chunk={chunk_size}, hy4_group_wait={collect_hy4}, hy4_prefill={hy4_prefill:?}, prefix={prefix:?}",
             spec.max_spec_tokens,
             max_kv_pages * page_size,
             l2_kv_pages * page_size,
@@ -933,6 +1274,7 @@ impl SchedulerHandle {
 
         Ok(Self {
             cmd_tx,
+            join_handle: Arc::new(std::sync::Mutex::new(Some(join_handle))),
             metrics,
             max_kv_tokens,
             max_running_requests: max_running,
@@ -956,6 +1298,15 @@ impl SchedulerHandle {
             .map_err(|_| anyhow::anyhow!("scheduler thread terminated"))?;
         Ok(rx.await.unwrap_or(0))
     }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(SchedulerCmd::Shutdown);
+        if let Ok(mut guard) = self.join_handle.lock() {
+            if let Some(jh) = guard.take() {
+                let _ = jh.join();
+            }
+        }
+    }
 }
 
 struct PoolAllocator {
@@ -968,16 +1319,24 @@ struct PoolAllocator {
     free_l2_mamba: Vec<i32>,
     total_l2_pages: usize,
     total_l2_mamba: usize,
+    // L3 NVMe Cold Store (S5, None when disabled)
+    nvme_store: Option<NvmeKvStore>,
+    nvme_bytes_per_page: u64,
+    nvme_state_bytes: usize,
     radix: RadixPrefixTree,
 }
 
 impl PoolAllocator {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_running: usize,
         max_mamba: usize,
         max_kv_pages: usize,
         l2_kv_pages: usize,
         l2_mamba_slots: usize,
+        nvme_store: Option<NvmeKvStore>,
+        nvme_bytes_per_page: u64,
+        nvme_state_bytes: usize,
         page_size: usize,
     ) -> Self {
         Self {
@@ -989,7 +1348,31 @@ impl PoolAllocator {
             free_l2_mamba: (0..l2_mamba_slots as i32).rev().collect(),
             total_l2_pages: l2_kv_pages,
             total_l2_mamba: l2_mamba_slots,
+            nvme_store,
+            nvme_bytes_per_page,
+            nvme_state_bytes,
             radix: RadixPrefixTree::with_page_size(page_size),
+        }
+    }
+
+    /// Return logical pages to the free pool AND invalidate their GPU hot directory mappings
+    /// so reused logical page IDs never read stale GPU hot-pool entries!
+    #[inline]
+    fn free_logical_pages(&mut self, pages: &[i32], engine: &mut EngineHandle) {
+        if pages.is_empty() {
+            return;
+        }
+        let _ = engine.invalidate_kv_pages(pages);
+        self.free_pages.extend_from_slice(pages);
+    }
+
+    #[inline]
+    fn delete_nvme_segs(&mut self, segs: &[u64], metrics: &SchedulerMetrics) {
+        if let Some(ref mut ns) = self.nvme_store {
+            for &sid in segs {
+                ns.delete_segment(sid);
+            }
+            self.sync_nvme_metrics(metrics);
         }
     }
 
@@ -999,6 +1382,123 @@ impl PoolAllocator {
         let used_m = self.total_l2_mamba.saturating_sub(self.free_l2_mamba.len());
         metrics.l2_kv_pages_used.store(used_p as i64, Ordering::Relaxed);
         metrics.l2_mamba_slots_used.store(used_m as i64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sync_nvme_metrics(&self, metrics: &SchedulerMetrics) {
+        if let Some(ref ns) = self.nvme_store {
+            metrics.nvme_bytes_used.store(ns.bytes_used(), Ordering::Relaxed);
+            metrics.nvme_offloads_total.store(ns.offloads_total.load(Ordering::Relaxed), Ordering::Relaxed);
+            metrics.nvme_restores_total.store(ns.restores_total.load(Ordering::Relaxed), Ordering::Relaxed);
+            metrics.nvme_write_bytes_total.store(ns.write_bytes_total.load(Ordering::Relaxed), Ordering::Relaxed);
+            metrics.nvme_read_bytes_total.store(ns.read_bytes_total.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    fn ensure_nvme_space(&mut self, need_disk_bytes: u64, metrics: &SchedulerMetrics) -> bool {
+        let Some(quota) = self.nvme_store.as_ref().map(|s| s.quota_bytes()) else {
+            return false;
+        };
+        if need_disk_bytes > quota {
+            return false;
+        }
+        while !self.nvme_store.as_ref().is_some_and(|s| s.can_fit(need_disk_bytes)) {
+            let Some(lid) = self.radix.find_nvme_leaf_evict_lru() else {
+                return false;
+            };
+            let Some((p1, m1, p2, m2, nv)) = self.radix.remove_leaf_all_nvme(lid) else {
+                return false;
+            };
+            self.free_pages.extend(p1);
+            if let Some(m) = m1 {
+                self.free_mamba_slots.push(m);
+            }
+            self.free_l2_pages.extend(p2);
+            if let Some(m) = m2 {
+                self.free_l2_mamba.push(m);
+            }
+            if let Some(sid) = nv {
+                if let Some(ref mut ns) = self.nvme_store {
+                    ns.delete_segment(sid);
+                }
+            }
+        }
+        self.sync_nvme_metrics(metrics);
+        true
+    }
+
+    /// Offload an unreferenced L1-leaf Radix node (its pages + optional state slot) to L3 NVMe.
+    fn try_offload_node_to_nvme(
+        &mut self,
+        vid: usize,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) -> bool {
+        if self.nvme_store.is_none() || self.nvme_bytes_per_page == 0 {
+            return false;
+        }
+        let n_pages = self.radix.nodes[vid].kv_pages.len();
+        if n_pages == 0 {
+            return false;
+        }
+        let gpu_ms = self.radix.nodes[vid].mamba_slot;
+        let st_bytes = if gpu_ms.is_some() { self.nvme_state_bytes } else { 0 };
+        let disk_b = NvmeKvStore::segment_disk_bytes(n_pages, self.nvme_bytes_per_page, st_bytes);
+        if !self.ensure_nvme_space(disk_b, metrics) {
+            return false;
+        }
+        let Ok(mut buf) = AlignedBuf::alloc(disk_b as usize) else {
+            return false;
+        };
+        let pages_len = n_pages * (self.nvme_bytes_per_page as usize);
+        let kv_slice = &self.radix.nodes[vid].kv_pages;
+        if let Err(e) = engine.export_pages_to_host(
+            kv_slice,
+            &mut buf.as_mut_slice()[NVME_HEADER_BYTES..NVME_HEADER_BYTES + pages_len],
+        ) {
+            warn!("L3 NVMe export_pages_to_host failed: {e}");
+            return false;
+        }
+        let mut written_state = 0usize;
+        if let Some(gms) = gpu_ms {
+            match engine.export_state_to_host(
+                gms,
+                &mut buf.as_mut_slice()
+                    [NVME_HEADER_BYTES + pages_len..NVME_HEADER_BYTES + pages_len + st_bytes],
+            ) {
+                Ok(w) => written_state = w,
+                Err(e) => {
+                    warn!("L3 NVMe export_state_to_host failed: {e}");
+                    return false;
+                }
+            }
+        }
+        let seg_res = self.nvme_store.as_mut().unwrap().write_aligned_segment(
+            &mut buf,
+            n_pages,
+            self.nvme_bytes_per_page,
+            written_state,
+        );
+        match seg_res {
+            Ok(seg_info) => {
+                let freed_gpu = std::mem::take(&mut self.radix.nodes[vid].kv_pages);
+                self.radix.nodes[vid].nvme_seg = Some(seg_info);
+                self.radix.nodes[vid].nvme_has_state = written_state > 0;
+                if let Some(gms) = self.radix.nodes[vid].mamba_slot.take() {
+                    self.free_mamba_slots.push(gms);
+                }
+                self.free_logical_pages(&freed_gpu, engine);
+                metrics
+                    .nvme_offloaded_pages_total
+                    .fetch_add(n_pages as u64, Ordering::Relaxed);
+                self.sync_nvme_metrics(metrics);
+                true
+            }
+            Err(e) => {
+                warn!("L3 NVMe write_aligned_segment failed: {e}");
+                false
+            }
+        }
     }
 
     // A checkpoint owns complete pages and a copy of the state at precisely
@@ -1020,7 +1520,7 @@ impl PoolAllocator {
         }
         let pages = end / self.radix.page_size;
         let keys = ar.req.radix_keys.as_deref().unwrap_or(&ar.req.prompt_tokens);
-        let (node, dup, unused, l2_pages, l2_states) = self.radix.insert_with_rows(
+        let (node, dup, unused, l2_pages, l2_states, nvme_segs) = self.radix.insert_with_rows_nvme(
             &keys[..end],
             &ar.kv_pages[..pages],
             slot,
@@ -1033,11 +1533,12 @@ impl PoolAllocator {
         if !dup.is_empty() {
             let (canonical, _) = self.radix.collect_l1_prefix(node);
             ar.kv_pages[..pages].copy_from_slice(&canonical);
-            self.free_pages.extend(dup);
+            self.free_logical_pages(&dup, engine);
         }
         self.free_mamba_slots.extend(unused);
         self.free_l2_pages.extend(l2_pages);
         self.free_l2_mamba.extend(l2_states);
+        self.delete_nvme_segs(&nvme_segs, metrics);
         self.sync_l2_metrics(metrics);
         ar.radix_node = node;
         ar.shared_page_count = pages;
@@ -1129,7 +1630,7 @@ impl PoolAllocator {
                     if pages_ok {
                         let freed_gpu = std::mem::take(&mut self.radix.nodes[vid].kv_pages);
                         self.radix.nodes[vid].host_pages = l2_pages;
-                        self.free_pages.extend(freed_gpu);
+                        self.free_logical_pages(&freed_gpu, engine);
                         if let Some(gms) = self.radix.nodes[vid].mamba_slot.take() {
                             self.free_mamba_slots.push(gms);
                             if mamba_ok {
@@ -1156,12 +1657,16 @@ impl PoolAllocator {
                     }
                 }
             }
+            if !offloaded && self.nvme_store.is_some() && n_pages >= 16 {
+                offloaded = self.try_offload_node_to_nvme(vid, engine, metrics);
+            }
             if !offloaded {
-                let (p1, m1, p2, m2) = self.radix.remove_subtree_unreferenced(vid);
-                self.free_pages.extend(p1);
+                let (p1, m1, p2, m2, nv) = self.radix.remove_subtree_unreferenced_nvme(vid);
+                self.free_logical_pages(&p1, engine);
                 self.free_mamba_slots.extend(m1);
                 self.free_l2_pages.extend(p2);
                 self.free_l2_mamba.extend(m2);
+                self.delete_nvme_segs(&nv, metrics);
                 self.sync_l2_metrics(metrics);
             }
         }
@@ -1200,12 +1705,22 @@ impl PoolAllocator {
                 }
             }
         }
+        if self.nvme_store.is_some()
+            && !self.radix.has_l1_child(vid)
+            && self.radix.nodes[vid].is_kv_in_l1()
+            && self.try_offload_node_to_nvme(vid, engine, metrics)
+        {
+            return self.free_mamba_slots.pop();
+        }
         if self.radix.nodes[vid].children.is_empty() {
-            let (p1, m1, p2, m2) = self.radix.remove_leaf_all(vid)?;
-            self.free_pages.extend(p1);
+            let (p1, m1, p2, m2, nv) = self.radix.remove_leaf_all_nvme(vid)?;
+            self.free_logical_pages(&p1, engine);
             self.free_l2_pages.extend(p2);
             if let Some(lm) = m2 {
                 self.free_l2_mamba.push(lm);
+            }
+            if let Some(sid) = nv {
+                self.delete_nvme_segs(&[sid], metrics);
             }
             self.sync_l2_metrics(metrics);
             return m1;
@@ -1213,7 +1728,7 @@ impl PoolAllocator {
         self.radix.nodes[vid].mamba_slot.take()
     }
 
-    /// Promote any L2 Host nodes along `root..node_id` (KV pages + checkpoint Mamba slot) back into L1 GPU!
+    /// Promote any L2 Host HiCache OR L3 NVMe nodes along `root..node_id` back into L1/L2!
     /// Precondition: `node_id` already has `ref_count >= 1` so its ancestor chain is pinned during evictions.
     fn restore_prefix_to_l1(
         &mut self,
@@ -1223,26 +1738,32 @@ impl PoolAllocator {
     ) -> bool {
         let path = self.radix.path_to_node(node_id);
         let mut l2_nodes: Vec<(usize, usize)> = Vec::new();
+        let mut nvme_nodes: Vec<(usize, NvmeSegmentInfo)> = Vec::new();
         let mut need_gpu_pages = 0usize;
         for &nid in &path {
             if !self.radix.nodes[nid].is_kv_in_l1() {
-                let np = self.radix.nodes[nid].host_pages.len();
-                if np == 0 {
+                if !self.radix.nodes[nid].host_pages.is_empty() {
+                    let np = self.radix.nodes[nid].host_pages.len();
+                    l2_nodes.push((nid, np));
+                    need_gpu_pages += np;
+                } else if let Some(seg) = self.radix.nodes[nid].nvme_seg {
+                    nvme_nodes.push((nid, seg));
+                    need_gpu_pages += seg.num_pages;
+                } else {
                     return false;
                 }
-                l2_nodes.push((nid, np));
-                need_gpu_pages += np;
             }
         }
         let need_mamba = self.radix.nodes[node_id].mamba_slot.is_none();
         let host_ms = if need_mamba {
-            let Some(hms) = self.radix.nodes[node_id].host_mamba_slot else {
-                return false;
-            };
-            Some(hms)
+            self.radix.nodes[node_id].host_mamba_slot
         } else {
             None
         };
+        let nvme_ms = need_mamba && host_ms.is_none() && self.radix.nodes[node_id].nvme_has_state;
+        if need_mamba && host_ms.is_none() && !nvme_ms {
+            return false;
+        }
 
         let new_gpu_pages = if need_gpu_pages > 0 {
             let Some(p) = self.alloc_pages(need_gpu_pages, engine, metrics) else {
@@ -1257,7 +1778,7 @@ impl PoolAllocator {
             match self.alloc_mamba_slot(engine, metrics) {
                 Some(ms) => Some(ms),
                 None => {
-                    self.free_pages.extend(new_gpu_pages);
+                    self.free_logical_pages(&new_gpu_pages, engine);
                     return false;
                 }
             }
@@ -1265,59 +1786,139 @@ impl PoolAllocator {
             None
         };
 
-        if need_gpu_pages > 0 {
-            let mut l2_ids = Vec::with_capacity(need_gpu_pages);
+        let mut cursor = 0usize;
+        if !l2_nodes.is_empty() {
+            let l2_total: usize = l2_nodes.iter().map(|&(_, np)| np).sum();
+            let mut l2_ids = Vec::with_capacity(l2_total);
             for &(nid, _) in &l2_nodes {
                 l2_ids.extend_from_slice(&self.radix.nodes[nid].host_pages);
             }
-            if let Err(e) = engine.hicache_load_pages(&l2_ids, &new_gpu_pages) {
+            if let Err(e) = engine.hicache_load_pages(&l2_ids, &new_gpu_pages[..l2_total]) {
                 error!("HiCache L2->L1 page restore failed: {e}");
-                self.free_pages.extend(new_gpu_pages);
+                self.free_logical_pages(&new_gpu_pages, engine);
                 if let Some(ms) = new_gpu_ms {
                     self.free_mamba_slots.push(ms);
                 }
                 return false;
             }
+            cursor += l2_total;
         }
         if let (Some(hms), Some(gms)) = (host_ms, new_gpu_ms) {
             if let Err(e) = engine.hicache_load_mamba(hms, gms) {
                 error!("HiCache L2->L1 mamba restore failed: {e}");
-                self.free_pages.extend(new_gpu_pages);
+                self.free_logical_pages(&new_gpu_pages, engine);
                 self.free_mamba_slots.push(gms);
                 return false;
             }
         }
 
-        // Commit promoted L1 pages & mamba slot atomically and recycle L2 slots
-        let mut cursor = 0usize;
+        let mut nvme_restored_pages = 0usize;
+        let mut nvme_read_segs: Vec<u64> = Vec::new();
+        for &(nid, seg) in &nvme_nodes {
+            let Some(ref ns) = self.nvme_store else {
+                self.free_logical_pages(&new_gpu_pages, engine);
+                if let Some(ms) = new_gpu_ms {
+                    self.free_mamba_slots.push(ms);
+                }
+                return false;
+            };
+            let (rbuf, rinfo) = match ns.read_segment(seg.seg_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("L3 NVMe read_segment({}) failed: {e}", seg.seg_id);
+                    self.free_logical_pages(&new_gpu_pages, engine);
+                    if let Some(ms) = new_gpu_ms {
+                        self.free_mamba_slots.push(ms);
+                    }
+                    return false;
+                }
+            };
+            let pages_len = rinfo.num_pages * (rinfo.bytes_per_page as usize);
+            let target_pages = &new_gpu_pages[cursor..cursor + rinfo.num_pages];
+            if let Err(e) = engine.import_pages_from_host(
+                target_pages,
+                &rbuf.as_slice()[NVME_HEADER_BYTES..NVME_HEADER_BYTES + pages_len],
+            ) {
+                error!("L3 NVMe import_pages_from_host failed: {e}");
+                self.free_logical_pages(&new_gpu_pages, engine);
+                if let Some(ms) = new_gpu_ms {
+                    self.free_mamba_slots.push(ms);
+                }
+                return false;
+            }
+            if nid == node_id && nvme_ms {
+                let gms = new_gpu_ms.unwrap();
+                if rinfo.state_bytes == 0
+                    || engine
+                        .import_state_from_host(
+                            gms,
+                            &rbuf.as_slice()[NVME_HEADER_BYTES + pages_len
+                                ..NVME_HEADER_BYTES + pages_len + rinfo.state_bytes],
+                        )
+                        .is_err()
+                {
+                    error!("L3 NVMe import_state_from_host failed for seg {}", seg.seg_id);
+                    self.free_logical_pages(&new_gpu_pages, engine);
+                    self.free_mamba_slots.push(gms);
+                    return false;
+                }
+            }
+            cursor += rinfo.num_pages;
+            nvme_restored_pages += rinfo.num_pages;
+            nvme_read_segs.push(seg.seg_id);
+        }
+
+        // Commit promoted pages & state atomically and recycle L2 / L3 slots
+        let mut c2 = 0usize;
         for (nid, np) in l2_nodes {
             let old_l2 = std::mem::take(&mut self.radix.nodes[nid].host_pages);
             self.free_l2_pages.extend(old_l2);
-            self.radix.nodes[nid].kv_pages = new_gpu_pages[cursor..cursor + np].to_vec();
-            cursor += np;
+            self.radix.nodes[nid].kv_pages = new_gpu_pages[c2..c2 + np].to_vec();
+            c2 += np;
+        }
+        for (nid, seg) in nvme_nodes {
+            self.radix.nodes[nid].nvme_seg = None;
+            self.radix.nodes[nid].nvme_has_state = false;
+            self.radix.nodes[nid].kv_pages = new_gpu_pages[c2..c2 + seg.num_pages].to_vec();
+            c2 += seg.num_pages;
         }
         if let Some(gms) = new_gpu_ms {
             if let Some(old_hms) = self.radix.nodes[node_id].host_mamba_slot.take() {
                 self.free_l2_mamba.push(old_hms);
             }
+            self.radix.nodes[node_id].nvme_has_state = false;
             self.radix.nodes[node_id].mamba_slot = Some(gms);
         }
 
-        metrics.hicache_restores_total.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .hicache_restored_pages_total
-            .fetch_add(need_gpu_pages as u64, Ordering::Relaxed);
-        self.sync_l2_metrics(metrics);
+        if !nvme_read_segs.is_empty() {
+            self.delete_nvme_segs(&nvme_read_segs, metrics);
+            metrics
+                .nvme_restored_pages_total
+                .fetch_add(nvme_restored_pages as u64, Ordering::Relaxed);
+        }
+        let l2_restored = need_gpu_pages.saturating_sub(nvme_restored_pages);
+        if l2_restored > 0 || host_ms.is_some() {
+            metrics.hicache_restores_total.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .hicache_restored_pages_total
+                .fetch_add(l2_restored as u64, Ordering::Relaxed);
+            self.sync_l2_metrics(metrics);
+        }
         true
     }
 
-    fn flush_all_unreferenced(&mut self, metrics: &SchedulerMetrics) -> usize {
-        let (p1, m1, p2, m2) = self.radix.flush_unreferenced();
-        let freed = p1.len() + p2.len();
-        self.free_pages.extend(p1);
+    fn flush_all_unreferenced(
+        &mut self,
+        engine: &mut EngineHandle,
+        metrics: &SchedulerMetrics,
+    ) -> usize {
+        let (p1, m1, p2, m2, nv) = self.radix.flush_unreferenced_nvme();
+        let freed = p1.len() + p2.len() + nv.len();
+        self.free_logical_pages(&p1, engine);
         self.free_mamba_slots.extend(m1);
         self.free_l2_pages.extend(p2);
         self.free_l2_mamba.extend(m2);
+        self.delete_nvme_segs(&nv, metrics);
         metrics
             .used_kv_pages
             .store(self.used_pages() as i64, Ordering::Relaxed);
@@ -1378,6 +1979,7 @@ fn finish_request(
     ar: ActiveRequest,
     reason: FinishReason,
     pools: &mut PoolAllocator,
+    engine: &mut EngineHandle,
     metrics: &SchedulerMetrics,
 ) {
     let _ = ar.tx.send(StreamEvent::Done {
@@ -1386,11 +1988,9 @@ fn finish_request(
         cached_tokens: ar.cached_prefix_len,
         completion_tokens: ar.completion_tokens,
     });
-    // Free private pages ONLY (shared pages belong to Radix tree)
+    // Free private pages ONLY (shared pages belong to Radix tree) and invalidate GPU hot dir!
     if ar.kv_pages.len() > ar.shared_page_count {
-        pools
-            .free_pages
-            .extend_from_slice(&ar.kv_pages[ar.shared_page_count..]);
+        pools.free_logical_pages(&ar.kv_pages[ar.shared_page_count..], engine);
     }
     if ar.radix_node != 0 {
         pools.radix.dec_ref(ar.radix_node);
@@ -1400,6 +2000,215 @@ fn finish_request(
     metrics
         .used_kv_pages
         .store(pools.used_pages() as i64, Ordering::Relaxed);
+}
+
+/// Offload one running decoding request's private KV pages + state to L3 NVMe so active peers can continue.
+fn pause_victim_to_nvme(
+    running: &mut Vec<ActiveRequest>,
+    paused: &mut VecDeque<PausedSession>,
+    pools: &mut PoolAllocator,
+    engine: &mut EngineHandle,
+    metrics: &SchedulerMetrics,
+) -> bool {
+    if pools.nvme_store.is_none() || running.len() < 2 {
+        return false;
+    }
+    // Prefer the most recently added decoding request with private pages to offload
+    let Some(vidx) = running
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, r)| r.phase == ReqPhase::Decode && r.kv_pages.len() > r.shared_page_count)
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let priv_pages = &running[vidx].kv_pages[running[vidx].shared_page_count..];
+    let n_pages = priv_pages.len();
+    let st_b = pools.nvme_state_bytes;
+    let disk_b = NvmeKvStore::segment_disk_bytes(n_pages, pools.nvme_bytes_per_page, st_b);
+    if !pools.ensure_nvme_space(disk_b, metrics) {
+        return false;
+    }
+    let Ok(mut buf) = AlignedBuf::alloc(disk_b as usize) else {
+        return false;
+    };
+    let pages_len = n_pages * (pools.nvme_bytes_per_page as usize);
+    if engine
+        .export_pages_to_host(
+            priv_pages,
+            &mut buf.as_mut_slice()[NVME_HEADER_BYTES..NVME_HEADER_BYTES + pages_len],
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(written_st) = engine.export_state_to_host(
+        running[vidx].mamba_slot,
+        &mut buf.as_mut_slice()
+            [NVME_HEADER_BYTES + pages_len..NVME_HEADER_BYTES + pages_len + st_b],
+    ) else {
+        return false;
+    };
+    let Ok(seg_info) = pools.nvme_store.as_mut().unwrap().write_aligned_segment(
+        &mut buf,
+        n_pages,
+        pools.nvme_bytes_per_page,
+        written_st,
+    ) else {
+        return false;
+    };
+
+    let ar = running.remove(vidx);
+    let priv_owned = ar.kv_pages[ar.shared_page_count..].to_vec();
+    pools.free_logical_pages(&priv_owned, engine);
+    pools.free_req_slots.push(ar.req_slot);
+    pools.free_mamba_slots.push(ar.mamba_slot);
+    metrics
+        .nvme_offloaded_pages_total
+        .fetch_add(n_pages as u64, Ordering::Relaxed);
+    metrics
+        .nvme_paused_sessions_total
+        .fetch_add(1, Ordering::Relaxed);
+    pools.sync_nvme_metrics(metrics);
+    info!(
+        "Paused decoding req {} (seq_len={}, {} private pages) to L3 NVMe seg {}",
+        ar.req.req_id, ar.seq_len, n_pages, seg_info.seg_id
+    );
+    paused.push_back(PausedSession {
+        req: ar.req,
+        tx: ar.tx,
+        radix_node: ar.radix_node,
+        shared_page_count: ar.shared_page_count,
+        first_rows: ar.first_rows,
+        cached_prefix_len: ar.cached_prefix_len,
+        prefill_pos: ar.prefill_pos,
+        seq_len: ar.seq_len,
+        last_token_id: ar.last_token_id,
+        completion_tokens: ar.completion_tokens,
+        radix_ckpt_saved: ar.radix_ckpt_saved,
+        seg_info,
+    });
+    true
+}
+
+fn try_resume_paused_session(
+    paused: &mut VecDeque<PausedSession>,
+    running: &mut Vec<ActiveRequest>,
+    pools: &mut PoolAllocator,
+    engine: &mut EngineHandle,
+    metrics: &SchedulerMetrics,
+    max_running: usize,
+) {
+    while running.len() < max_running {
+        let Some(ps) = paused.pop_front() else {
+            break;
+        };
+        if ps.tx.is_closed() {
+            pools.delete_nvme_segs(&[ps.seg_info.seg_id], metrics);
+            if ps.radix_node != 0 {
+                pools.radix.dec_ref(ps.radix_node);
+            }
+            continue;
+        }
+        let Some(req_slot) = pools.free_req_slots.pop() else {
+            paused.push_front(ps);
+            break;
+        };
+        let Some(mamba_slot) = pools.alloc_mamba_slot(engine, metrics) else {
+            pools.free_req_slots.push(req_slot);
+            paused.push_front(ps);
+            break;
+        };
+        let need_pages = ps.seg_info.num_pages;
+        let Some(priv_pages) = pools.alloc_pages(need_pages, engine, metrics) else {
+            pools.free_req_slots.push(req_slot);
+            pools.free_mamba_slots.push(mamba_slot);
+            paused.push_front(ps);
+            break;
+        };
+        let read_res = pools
+            .nvme_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing nvme store"))
+            .and_then(|ns| ns.read_segment(ps.seg_info.seg_id));
+        let (rbuf, rinfo) = match read_res {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Failed to resume paused req {} from NVMe: {e}", ps.req.req_id);
+                let _ = ps.tx.send(StreamEvent::Error(format!("NVMe resume failed: {e}")));
+                pools.free_logical_pages(&priv_pages, engine);
+                pools.free_req_slots.push(req_slot);
+                pools.free_mamba_slots.push(mamba_slot);
+                pools.delete_nvme_segs(&[ps.seg_info.seg_id], metrics);
+                if ps.radix_node != 0 {
+                    pools.radix.dec_ref(ps.radix_node);
+                }
+                continue;
+            }
+        };
+        let pages_len = rinfo.num_pages * (rinfo.bytes_per_page as usize);
+        let imp_ok = engine
+            .import_pages_from_host(
+                &priv_pages,
+                &rbuf.as_slice()[NVME_HEADER_BYTES..NVME_HEADER_BYTES + pages_len],
+            )
+            .and_then(|_| {
+                engine.import_state_from_host(
+                    mamba_slot,
+                    &rbuf.as_slice()[NVME_HEADER_BYTES + pages_len
+                        ..NVME_HEADER_BYTES + pages_len + rinfo.state_bytes],
+                )
+            });
+        pools.delete_nvme_segs(&[ps.seg_info.seg_id], metrics);
+        if let Err(e) = imp_ok {
+            error!("Failed to import resumed req {} state/pages: {e}", ps.req.req_id);
+            let _ = ps.tx.send(StreamEvent::Error(format!("NVMe import failed: {e}")));
+            pools.free_logical_pages(&priv_pages, engine);
+            pools.free_req_slots.push(req_slot);
+            pools.free_mamba_slots.push(mamba_slot);
+            if ps.radix_node != 0 {
+                pools.radix.dec_ref(ps.radix_node);
+            }
+            continue;
+        }
+        let mut kv_pages = if ps.radix_node != 0 {
+            pools.radix.collect_l1_prefix(ps.radix_node).0
+        } else {
+            Vec::new()
+        };
+        kv_pages.extend(priv_pages);
+        metrics
+            .nvme_restored_pages_total
+            .fetch_add(rinfo.num_pages as u64, Ordering::Relaxed);
+        pools.sync_nvme_metrics(metrics);
+        let prompt_i32: Vec<i32> = ps.req.prompt_tokens.iter().map(|&t| t as i32).collect();
+        info!(
+            "Resumed decoding req {} (seq_len={}, {} private pages) from L3 NVMe seg {}",
+            ps.req.req_id, ps.seq_len, rinfo.num_pages, ps.seg_info.seg_id
+        );
+        running.push(ActiveRequest {
+            req: ps.req,
+            tx: ps.tx,
+            req_slot,
+            mamba_slot,
+            kv_pages,
+            shared_page_count: ps.shared_page_count,
+            radix_node: ps.radix_node,
+            first_rows: ps.first_rows,
+            cached_prefix_len: ps.cached_prefix_len,
+            prefill_pos: ps.prefill_pos,
+            seq_len: ps.seq_len,
+            last_token_id: ps.last_token_id,
+            completion_tokens: ps.completion_tokens,
+            phase: ReqPhase::Decode,
+            prompt_i32,
+            vision_embeds_bf16: None,
+            num_vision_tokens: 0,
+            vis_consumed: 0,
+            radix_ckpt_saved: ps.radix_ckpt_saved,
+        });
+    }
 }
 
 fn plain_text(req: &GenerationRequest) -> bool {
@@ -1545,13 +2354,27 @@ fn run_scheduler_loop(
     max_kv_pages: usize,
     l2_kv_pages: usize,
     l2_mamba_slots: usize,
+    nvme_store: Option<NvmeKvStore>,
+    nvme_bpp: u64,
+    nvme_state_b: usize,
     chunk_size: usize,
     hy4_prefill: Hy4Prefill,
     prefix: PrefixCheckpoints,
+    is_tiered: bool,
 ) {
     let page_size = spec.kv_page_size;
     let max_spec = spec.max_spec_tokens;
-    let mut pools = PoolAllocator::new(max_running, max_mamba, max_kv_pages, l2_kv_pages, l2_mamba_slots, page_size);
+    let mut pools = PoolAllocator::new(
+        max_running,
+        max_mamba,
+        max_kv_pages,
+        l2_kv_pages,
+        l2_mamba_slots,
+        nvme_store,
+        nvme_bpp,
+        nvme_state_b,
+        page_size,
+    );
     // Hard per-request context cap matching GPU page table capacity (<= 1,048,576 tokens)
     let max_model_len: usize = (max_kv_pages * page_size).min(MAX_MODEL_LEN);
     // In-scheduler ViT embedding LRU cache: image_hash -> (last_use_tick, num_merged_tokens, embeds_bf16)
@@ -1560,6 +2383,7 @@ fn run_scheduler_loop(
     const MAX_VIT_CACHE_ENTRIES: usize = 32;
     let mut waiting: VecDeque<(GenerationRequest, mpsc::UnboundedSender<StreamEvent>)> =
         VecDeque::new();
+    let mut paused: VecDeque<PausedSession> = VecDeque::new();
     let mut running: Vec<ActiveRequest> = Vec::new();
     let mut ema_al: f64 = 0.0;
     let mut win_steps: u64 = 0;
@@ -1570,7 +2394,7 @@ fn run_scheduler_loop(
 
     loop {
         // 1. If completely idle, block on channel recv (0% CPU/GPU usage!)
-        if running.is_empty() && waiting.is_empty() {
+        if running.is_empty() && waiting.is_empty() && paused.is_empty() {
             metrics.running_reqs.store(0, Ordering::Relaxed);
             metrics.waiting_reqs.store(0, Ordering::Relaxed);
             match cmd_rx.blocking_recv() {
@@ -1601,9 +2425,10 @@ fn run_scheduler_loop(
                                         got_any = true;
                                     }
                                     SchedulerCmd::FlushCache { reply } => {
-                                        let freed = pools.flush_all_unreferenced(&metrics);
+                                        let freed = pools.flush_all_unreferenced(engine, &metrics);
                                         let _ = reply.send(freed);
                                     }
+                                    SchedulerCmd::Shutdown => return,
                                 }
                             }
                             if got_any {
@@ -1615,26 +2440,34 @@ fn run_scheduler_loop(
                     }
                 }
                 Some(SchedulerCmd::FlushCache { reply }) => {
-                    let freed = pools.flush_all_unreferenced(&metrics);
+                    let freed = pools.flush_all_unreferenced(engine, &metrics);
                     let _ = reply.send(freed);
                 }
-                None => break,
+                Some(SchedulerCmd::Shutdown) | None => break,
             }
         }
 
         // 2. Non-blocking drain of all arrived commands
+        let mut shutdown_req = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 SchedulerCmd::Submit { req, tx } => waiting.push_back((req, tx)),
                 SchedulerCmd::FlushCache { reply } => {
-                    let freed = pools.flush_all_unreferenced(&metrics);
+                    let freed = pools.flush_all_unreferenced(engine, &metrics);
                     let _ = reply.send(freed);
                 }
+                SchedulerCmd::Shutdown => shutdown_req = true,
             }
         }
+        if shutdown_req {
+            break;
+        }
 
-        // Drop disconnected waiting requests early
+        // Drop disconnected waiting requests early and resume any paused NVMe sessions if capacity opened up
         waiting.retain(|(_, tx)| !tx.is_closed());
+        if !paused.is_empty() {
+            try_resume_paused_session(&mut paused, &mut running, &mut pools, engine, &metrics, max_running);
+        }
 
         // 3. Admit waiting requests into running slots
         // Smart admission: if a cold-prefix request is already prefilling, wait until it checkpoints
@@ -1756,7 +2589,7 @@ fn run_scheduler_loop(
                 error!("State init failed for req {}: {e}", req.req_id);
                 let _ = tx.send(StreamEvent::Error(format!("GPU state init failed: {e}")));
                 if kv_pages.len() > shared_cnt {
-                    pools.free_pages.extend_from_slice(&kv_pages[shared_cnt..]);
+                    pools.free_logical_pages(&kv_pages[shared_cnt..], engine);
                 }
                 if radix_node != 0 {
                     pools.radix.dec_ref(radix_node);
@@ -1828,7 +2661,7 @@ fn run_scheduler_loop(
                 }
                 if !ok {
                     if kv_pages.len() > shared_cnt {
-                        pools.free_pages.extend_from_slice(&kv_pages[shared_cnt..]);
+                        pools.free_logical_pages(&kv_pages[shared_cnt..], engine);
                     }
                     if radix_node != 0 {
                         pools.radix.dec_ref(radix_node);
@@ -2103,7 +2936,12 @@ fn run_scheduler_loop(
                 done_list.sort_unstable_by_key(|(idx, _)| *idx);
                 for &(idx, fr) in done_list.iter().rev() {
                     let ar = running.remove(idx);
-                    finish_request(ar, fr, &mut pools, &metrics);
+                    finish_request(ar, fr, &mut pools, engine, &metrics);
+                }
+                if is_tiered {
+                    if let Ok(ts) = engine.get_tiered_kv_stats() {
+                        metrics.update_tiered_stats(&ts);
+                    }
                 }
                 continue;
             }
@@ -2230,47 +3068,64 @@ fn run_scheduler_loop(
             }
             if let Some(fr) = finished_reason {
                 let ar = running.remove(pf_idx);
-                finish_request(ar, fr, &mut pools, &metrics);
+                finish_request(ar, fr, &mut pools, engine, &metrics);
+            }
+            if is_tiered {
+                if let Ok(ts) = engine.get_tiered_kv_stats() {
+                    metrics.update_tiered_stats(&ts);
+                }
             }
             continue;
         }
 
         // 5. Batched Decode/Verify Step for ALL Decoding Requests (B = 1..32)!
-        // First ensure each decoding request has enough KV pages for `seq_len + 8`!
+        // First ensure each decoding request has enough KV pages for `seq_len + max_spec`!
+        // If L1+L2 is full under high concurrency and L3 NVMe is enabled, preempt a peer to NVMe cleanly!
         let mut aborted_indices = Vec::new();
-        for (idx, ar) in running.iter_mut().enumerate() {
-            if ar.tx.is_closed() {
+        let mut idx = 0usize;
+        while idx < running.len() {
+            if running[idx].tx.is_closed() {
                 aborted_indices.push((idx, FinishReason::Aborted));
+                idx += 1;
                 continue;
             }
-            if ar.seq_len + max_spec > max_model_len {
+            if running[idx].seq_len + max_spec > max_model_len {
                 warn!(
                     "Request {} reached max_model_len ({}), finishing cleanly",
-                    ar.req.req_id, max_model_len
+                    running[idx].req.req_id, max_model_len
                 );
                 aborted_indices.push((idx, FinishReason::Length));
+                idx += 1;
                 continue;
             }
-            let need_pages = (ar.seq_len + max_spec + page_size - 1) / page_size;
-            if ar.kv_pages.len() < need_pages {
+            let need_pages = (running[idx].seq_len + max_spec + page_size - 1) / page_size;
+            if running[idx].kv_pages.len() < need_pages {
                 let max_req_pages = max_model_len / page_size;
-                let extra = (need_pages - ar.kv_pages.len() + 4)
-                    .min(max_req_pages.saturating_sub(ar.kv_pages.len()));
+                let extra = (need_pages - running[idx].kv_pages.len() + 4)
+                    .min(max_req_pages.saturating_sub(running[idx].kv_pages.len()));
                 if extra > 0 {
-                    if let Some(more) = pools.alloc_pages(extra, engine, &metrics) {
-                        ar.kv_pages.extend(more);
+                    let mut got = pools.alloc_pages(extra, engine, &metrics);
+                    if got.is_none() && pause_victim_to_nvme(&mut running, &mut paused, &mut pools, engine, &metrics) {
+                        // Restart scan since `running` shrank
+                        aborted_indices.clear();
+                        idx = 0;
+                        continue;
+                    }
+                    if let Some(more) = got.take() {
+                        running[idx].kv_pages.extend(more);
                     } else {
-                        warn!("KV cache full, finishing request {} early", ar.req.req_id);
+                        warn!("KV cache full, finishing request {} early", running[idx].req.req_id);
                         aborted_indices.push((idx, FinishReason::Length));
                     }
                 } else {
                     aborted_indices.push((idx, FinishReason::Length));
                 }
             }
+            idx += 1;
         }
         for &(idx, fr) in aborted_indices.iter().rev() {
             let ar = running.remove(idx);
-            finish_request(ar, fr, &mut pools, &metrics);
+            finish_request(ar, fr, &mut pools, engine, &metrics);
         }
         if running.is_empty() {
             continue;
@@ -2399,14 +3254,19 @@ fn run_scheduler_loop(
 
                 for &(idx, fr) in done_list.iter().rev() {
                     let ar = running.remove(idx);
-                    finish_request(ar, fr, &mut pools, &metrics);
+                    finish_request(ar, fr, &mut pools, engine, &metrics);
+                }
+                if is_tiered && ((win_steps & 3) == 0 || !done_list.is_empty()) {
+                    if let Ok(ts) = engine.get_tiered_kv_stats() {
+                        metrics.update_tiered_stats(&ts);
+                    }
                 }
             }
             Err(e) => {
                 error!("Batched decode_step failed: {e}");
                 for ar in running.drain(..) {
                     let _ = ar.tx.send(StreamEvent::Error(format!("Decode failed: {e}")));
-                    finish_request(ar, FinishReason::Aborted, &mut pools, &metrics);
+                    finish_request(ar, FinishReason::Aborted, &mut pools, engine, &metrics);
                 }
             }
         }

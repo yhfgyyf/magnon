@@ -255,7 +255,10 @@ MAGNON_HY4_PREFILL_GROUP=16 ./target/release/magnon serve \
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE 监听地址与端口 |
 | `--max-running-requests <N>` | `32` | 最大并发请求数。上方 Muse 示例使用 `64`。 |
 | `--kv-dtype <MODE>` | `auto` | Hy4 默认 `bf16`，Muse 默认 `nvfp4_swa_fp8`，Qwen4 默认 `fp4` |
-| `--hicache-host-gb <GiB>` | `-1`（自动） | L2 内存前缀缓存上限（`-1` 自动最高 16 GiB，`0` 关闭） |
+| `--kv-arch <MODE>` | `auto` | 分层稀疏 KV 架构：`auto`、`full_gpu`、`uva_raw`、`dma_raw`、`uva_comp`、`dma_comp`（`auto` 下 Hy4 默认 `uva_comp` 解锁 1M 无损上下文，Qwen4/Muse 默认 `full_gpu`） |
+| `--kv-evict <POLICY>` | `lru` | 分层 KV 的 GPU 热池淘汰策略：`lru`、`freq_decay`、`fair_quota` |
+| `--kv-nvme-dir <PATH>` / `--kv-nvme-gb <GiB>` | 关闭 / `64` | 可选 L3 NVMe 冷 KV 缓存目录与配额（建议配合高速 NVMe SSD 使用） |
+| `--hicache-host-gb <GiB>` | `-1`（自动） | `full_gpu` 模式下 L2 内存前缀缓存上限（`-1` 自动最高 16 GiB，`0` 关闭） |
 | `--no-dflash2` | `false` | 关闭投机解码 |
 | `--no-suffix` | `false` | 关闭后缀匹配 |
 | `--no-vision` | `false` | 关闭视觉编码器（纯文本模式） |

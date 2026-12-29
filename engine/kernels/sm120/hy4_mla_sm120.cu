@@ -680,6 +680,7 @@ __global__ void __launch_bounds__(128) hy4_indexpool_query_k(
 }
 
 // Fast-path expansion when num_groups <= 512 (seq_len <= 2048): ALL causal tokens are selected!
+template <bool LOGICAL_POS>
 __global__ void __launch_bounds__(256) hy4_indexpool_fill_all_causal_k(
     const int32_t* __restrict__ positions,  // [R]
     const int32_t* __restrict__ req_slots,  // [R]
@@ -694,12 +695,18 @@ __global__ void __launch_bounds__(256) hy4_indexpool_fill_all_causal_k(
     const int len = (pos >= 0) ? min(pos + 1, 2048) : 0;
     if (tid == 0) out_lens[r] = len;
     const int rs = req_slots[r];
-    const int32_t* pt = (rs >= 0) ? (page_table + static_cast<int64_t>(rs) * max_pages_per_req) : nullptr;
+    const int32_t* pt = (!LOGICAL_POS && rs >= 0) ? (page_table + static_cast<int64_t>(rs) * max_pages_per_req) : nullptr;
     int32_t* dst = out_slots + static_cast<int64_t>(r) * 2048;
     for (int i = tid; i < 2048; i += 256) {
-        if (i < len && pt) {
-            int p = pt[i >> 4];
-            dst[i] = (p << 4) + (i & 15);
+        if (i < len) {
+            if constexpr (LOGICAL_POS) {
+                dst[i] = i;
+            } else if (pt) {
+                int p = pt[i >> 4];
+                dst[i] = (p << 4) + (i & 15);
+            } else {
+                dst[i] = -1;
+            }
         } else {
             dst[i] = -1;
         }
@@ -862,6 +869,7 @@ __device__ __forceinline__ void warp_agg_hist_add(uint32_t* s_hist, uint32_t bin
 // The atomic emitter can change both the order of the 511 selected groups
 // and the subset chosen at a tie. Resolve the cutoff exactly, then enumerate
 // greater keys and equal keys in logical position order, independent of pages.
+template <bool LOGICAL_POS>
 __device__ __forceinline__ void emit_ordered_groups(
     const uint16_t* row, int upper, const int32_t* pt, int32_t* dst,
     uint32_t bin, uint32_t need, uint32_t* hist
@@ -903,13 +911,13 @@ __device__ __forceinline__ void emit_ordered_groups(
         }
         __syncthreads();
         if (g < upper && slot < 511) {
-            const int t = (pt[g >> 2] << 4) + ((g & 3) << 2);
+            const int t = LOGICAL_POS ? (g << 2) : ((pt[g >> 2] << 4) + ((g & 3) << 2));
             reinterpret_cast<int4*>(dst)[slot] = make_int4(t, t + 1, t + 2, t + 3);
         }
     }
 }
 
-template <bool ORDERED>
+template <bool ORDERED, bool LOGICAL_POS>
 __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
     const uint16_t* __restrict__ scores,     // [R, max_groups] sortable uint16
     const int32_t*  __restrict__ positions,  // [R]
@@ -934,8 +942,12 @@ __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
         if (tid == 0) out_lens[r] = tot;
         for (int i = tid; i < 2048; i += 256) {
             if (i < tot) {
-                int p = pt[i >> 4];
-                dst[i] = (p << 4) + (i & 15);
+                if constexpr (LOGICAL_POS) {
+                    dst[i] = i;
+                } else {
+                    int p = pt[i >> 4];
+                    dst[i] = (p << 4) + (i & 15);
+                }
             } else {
                 dst[i] = -1;
             }
@@ -1039,15 +1051,19 @@ __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
         if (tid == 0) out_lens[r] = tot;
         if (tid < tail_n) {
             int tok = (upper << 2) + tid;
-            int p = __ldg(pt + (tok >> 4));
-            dst[n_hist * 4 + tid] = (p << 4) + (tok & 15);
+            if constexpr (LOGICAL_POS) {
+                dst[n_hist * 4 + tid] = tok;
+            } else {
+                int p = __ldg(pt + (tok >> 4));
+                dst[n_hist * 4 + tid] = (p << 4) + (tok & 15);
+            }
         }
         for (int i = tot + tid; i < 2048; i += 256) {
             dst[i] = -1;
         }
     };
     if constexpr (ORDERED) {
-        emit_ordered_groups(row, upper, pt, dst, chosen_bin, need_tie, s_sub_hist);
+        emit_ordered_groups<LOGICAL_POS>(row, upper, pt, dst, chosen_bin, need_tie, s_sub_hist);
         finish(511);
         return;
     }
@@ -1057,8 +1073,7 @@ __global__ void __launch_bounds__(256, 3) hy4_indexpool_topk512_expand_k(
     auto emit_group = [&](int g) {
         uint32_t slot_g = atomicAdd(&s_emit_cnt, 1u);
         if (slot_g < 511u) {
-            int p = __ldg(pt + (g >> 2));
-            int base_tok = (p << 4) + ((g & 3) << 2);
+            int base_tok = LOGICAL_POS ? (g << 2) : ((__ldg(pt + (g >> 2)) << 4) + ((g & 3) << 2));
             *reinterpret_cast<int4*>(dst + slot_g * 4) = make_int4(base_tok, base_tok + 1, base_tok + 2, base_tok + 3);
         }
     };
@@ -2354,6 +2369,44 @@ __global__ void __launch_bounds__(256) hy4_build_kv_slots_decode_k(
     }
 }
 
+__global__ void __launch_bounds__(256) hy4_build_tiered_write_slots_k(
+    const int32_t* __restrict__ d_req_slots,
+    const int32_t* __restrict__ d_state_slots,
+    const int32_t* __restrict__ d_past_lens,
+    int tail_tok_base, int verify_tok_base,
+    int32_t* __restrict__ out_slots,
+    int32_t* __restrict__ out_pos,
+    int32_t* __restrict__ out_row_rs,
+    int B, int W
+) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= B * W) return;
+    int b = idx / W;
+    int w = idx - b * W;
+    int rs = d_req_slots[b];
+    int ss = d_state_slots[b];
+    int pos = d_past_lens[b] + w;
+    out_pos[idx] = pos;
+    out_row_rs[idx] = rs;
+    if (rs >= 0 && ss >= 0 && pos >= 0) {
+        out_slots[idx] = (W == 1)
+            ? (tail_tok_base + ss * 4 + (pos & 3))
+            : (verify_tok_base + b * W + w);
+    } else {
+        out_slots[idx] = -1;
+    }
+}
+
+__global__ void __launch_bounds__(256) hy4_expand_committed_lens_k(
+    const int32_t* __restrict__ d_past_lens, int32_t* __restrict__ out_row_comm,
+    int B, int W, int add_const
+) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= B * W) return;
+    int b = idx / W;
+    out_row_comm[idx] = d_past_lens[b] + add_const;
+}
+
 __global__ void __launch_bounds__(256) hy4_swa_ring_unpack_k(
     const __nv_bfloat16* __restrict__ ring, // [max_reqs, 512, 576]
     __nv_bfloat16*       __restrict__ lin,  // [prev_n, 576]
@@ -3382,15 +3435,21 @@ void hy4_indexpool_select_sm120(
     bool same_req_slot,
     const int32_t* pos_3d, int pos3d_stride,
     const int32_t* state_mrope_deltas, const int32_t* row_state_slots,
-    bool ordered
+    bool ordered, bool output_logical_pos
 ) {
     if (R <= 0) return;
     int max_groups = max_seq_len / 4;
     if (max_groups <= 511) {
         // Fast exact bypass: every causal token fits within topk=2048!
-        hy4_indexpool_fill_all_causal_k<<<R, 256, 0, stream>>>(
-            positions, req_slots, page_table, max_pages_per_req, out_topk_slots, out_topk_lens
-        );
+        if (output_logical_pos) {
+            hy4_indexpool_fill_all_causal_k<true><<<R, 256, 0, stream>>>(
+                positions, req_slots, page_table, max_pages_per_req, out_topk_slots, out_topk_lens
+            );
+        } else {
+            hy4_indexpool_fill_all_causal_k<false><<<R, 256, 0, stream>>>(
+                positions, req_slots, page_table, max_pages_per_req, out_topk_slots, out_topk_lens
+            );
+        }
         return;
     }
     int q_blocks = (R * 16 + 3) / 4;
@@ -3420,12 +3479,20 @@ void hy4_indexpool_select_sm120(
             idx_k_pool, idx_s_pool, scores_u16, R, score_stride, g_per_cta
         );
     }
-    if (ordered) {
-        hy4_indexpool_topk512_expand_k<true><<<R, 256, 0, stream>>>(
+    if (ordered && output_logical_pos) {
+        hy4_indexpool_topk512_expand_k<true, true><<<R, 256, 0, stream>>>(
+            scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
+            out_topk_slots, out_topk_lens);
+    } else if (ordered && !output_logical_pos) {
+        hy4_indexpool_topk512_expand_k<true, false><<<R, 256, 0, stream>>>(
+            scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
+            out_topk_slots, out_topk_lens);
+    } else if (!ordered && output_logical_pos) {
+        hy4_indexpool_topk512_expand_k<false, true><<<R, 256, 0, stream>>>(
             scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
             out_topk_slots, out_topk_lens);
     } else {
-        hy4_indexpool_topk512_expand_k<false><<<R, 256, 0, stream>>>(
+        hy4_indexpool_topk512_expand_k<false, false><<<R, 256, 0, stream>>>(
             scores_u16, positions, req_slots, page_table, max_pages_per_req, score_stride,
             out_topk_slots, out_topk_lens);
     }
@@ -3832,6 +3899,28 @@ void hy4_build_kv_slots_decode_sm120(
     if (B <= 0 || W <= 0) return;
     hy4_build_kv_slots_decode_k<<<(B * W + 255) / 256, 256, 0, stream>>>(
         page_table, max_pages_per_req, d_req_slots, d_past_lens, out_slots, out_pos, out_row_rs, B, W
+    );
+}
+
+void hy4_build_tiered_write_slots_sm120(
+    const int32_t* d_req_slots, const int32_t* d_state_slots, const int32_t* d_past_lens,
+    int tail_tok_base, int verify_tok_base,
+    int32_t* out_slots, int32_t* out_pos, int32_t* out_row_rs,
+    int B, int W, cudaStream_t stream
+) {
+    if (B <= 0 || W <= 0) return;
+    hy4_build_tiered_write_slots_k<<<(B * W + 255) / 256, 256, 0, stream>>>(
+        d_req_slots, d_state_slots, d_past_lens, tail_tok_base, verify_tok_base,
+        out_slots, out_pos, out_row_rs, B, W
+    );
+}
+
+void hy4_expand_committed_lens_sm120(
+    const int32_t* d_past_lens, int32_t* out_row_comm, int B, int W, int add_const, cudaStream_t stream
+) {
+    if (B <= 0 || W <= 0) return;
+    hy4_expand_committed_lens_k<<<(B * W + 255) / 256, 256, 0, stream>>>(
+        d_past_lens, out_row_comm, B, W, add_const
     );
 }
 

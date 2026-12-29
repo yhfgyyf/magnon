@@ -97,6 +97,8 @@ public:
     std::vector<float> host_logits_buf;
     PinnedDecodeStaging* h_stage = nullptr;
     HiCacheHostPool hicache{};
+    uint8_t* nvme_pinned_bounce = nullptr;
+    static constexpr size_t NVME_BOUNCE_BYTES = 16ULL * 1024 * 1024;
     std::unordered_map<uint64_t, DecodeGraphEntry> decode_graphs;
     float    ema_accept_len   = 4.0f;
     uint64_t bypass_probe_ctr = 0;
@@ -120,6 +122,10 @@ public:
         if (h_stage) {
             cudaFreeHost(h_stage);
             h_stage = nullptr;
+        }
+        if (nvme_pinned_bounce) {
+            cudaFreeHost(nvme_pinned_bounce);
+            nvme_pinned_bounce = nullptr;
         }
         hicache.release();
         vision_rt.reset();
@@ -181,6 +187,22 @@ public:
     ) override;
     MagnonStatus hicache_load_mamba(
         EngineContext& ctx, int32_t l2_mamba_slot, int32_t gpu_mamba_slot
+    ) override;
+
+    MagnonStatus get_tiered_kv_stats(EngineContext& ctx, MagnonTieredKvStats* out) override;
+    MagnonStatus invalidate_kv_pages(EngineContext& ctx, const int32_t* page_ids, int32_t num_pages) override;
+    MagnonStatus kv_page_export_bytes(EngineContext& ctx, uint64_t* out_page_b, uint64_t* out_state_b) override;
+    MagnonStatus export_pages_to_host(
+        EngineContext& ctx, const int32_t* page_ids, int32_t num_pages, void* host_dst, uint64_t dst_bytes
+    ) override;
+    MagnonStatus import_pages_from_host(
+        EngineContext& ctx, const int32_t* page_ids, int32_t num_pages, const void* host_src, uint64_t src_bytes
+    ) override;
+    MagnonStatus export_state_to_host(
+        EngineContext& ctx, int32_t mamba_slot, void* host_dst, uint64_t dst_bytes, uint64_t* out_written
+    ) override;
+    MagnonStatus import_state_from_host(
+        EngineContext& ctx, int32_t mamba_slot, const void* host_src, uint64_t src_bytes
     ) override;
 };
 
@@ -269,7 +291,7 @@ MagnonStatus Qwen4RuntimeAdapter::finalize_load(EngineContext& ctx) {
         }
 
         MAGNON_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        this->qwen4_rt->allocate_pools(ctx.cfg, free_b, resolved_mamba);
+        this->qwen4_rt->allocate_pools(ctx.cfg, free_b, resolved_mamba, ctx.host_ple_arena.capacity());
         this->host_logits_buf.resize(qwen4::Qwen4Config::VOCAB_SIZE);
 
         MAGNON_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -294,10 +316,11 @@ MagnonStatus Qwen4RuntimeAdapter::warmup_graphs(EngineContext& ctx) {
     if (std::getenv("MAGNON_NO_WARMUP_GRAPHS") != nullptr && std::atoi(std::getenv("MAGNON_NO_WARMUP_GRAPHS")) != 0) {
         return MAGNON_OK;
     }
-    if (!ctx.caps.supports_conditional_graph || std::getenv("MAGNON_NO_CUDA_GRAPH") != nullptr) {
+    auto& rt = *this->qwen4_rt;
+    if (!ctx.caps.supports_conditional_graph || std::getenv("MAGNON_NO_CUDA_GRAPH") != nullptr ||
+        (rt.is_tiered_ && !kv::is_uva_arch(rt.kv_arch_))) {
         return MAGNON_OK;
     }
-    auto& rt = *this->qwen4_rt;
     if (rt.dummy_req_slot < 0 || rt.dummy_mamba_slot < 0 || rt.max_kv_pages < 4) {
         return MAGNON_OK;
     }
@@ -359,6 +382,7 @@ MagnonStatus Qwen4RuntimeAdapter::warmup_graphs(EngineContext& ctx) {
         // Cleanly reset dedicated dummy slot & restore its reserved 2-page table!
         rt.reset_slot(rt.dummy_mamba_slot, s);
         rt.sync_page_table_for_req(rt.dummy_req_slot, dummy_pages, 4, /*force_full=*/true, s);
+        rt.reset_tiered_stats(s);
         MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
 
         ctx.cfg.enable_auto_bypass = saved_bypass;
@@ -1260,7 +1284,9 @@ MagnonStatus Qwen4RuntimeAdapter::decode_step(
             }
         };
 
-        const bool enable_graph = ctx.caps.supports_conditional_graph && (std::getenv("MAGNON_NO_CUDA_GRAPH") == nullptr);
+        const bool enable_graph = ctx.caps.supports_conditional_graph &&
+                                  (std::getenv("MAGNON_NO_CUDA_GRAPH") == nullptr) &&
+                                  (!rt.is_tiered_ || kv::is_uva_arch(rt.kv_arch_));
         const uint64_t gkey =
             (static_cast<uint64_t>(B_pad) << 0) |
             (static_cast<uint64_t>(W) << 8) |
@@ -1904,6 +1930,479 @@ MagnonStatus Qwen4RuntimeAdapter::hicache_load_mamba(
         return MAGNON_OK;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[magnon] hicache_load_mamba error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus Qwen4RuntimeAdapter::get_tiered_kv_stats(EngineContext& ctx, MagnonTieredKvStats* out) {
+    if (!out) return MAGNON_ERR_INVALID_ARG;
+    *out = MagnonTieredKvStats{};
+    if (!this->qwen4_rt) return MAGNON_OK;
+    auto& rt = *this->qwen4_rt;
+    out->kv_arch                  = static_cast<int32_t>(rt.kv_arch_);
+    out->evict_policy             = static_cast<int32_t>(rt.evict_policy_);
+    out->prefetch_enabled         = rt.kv_prefetch_ ? 1 : 0;
+    out->gpu_hot_groups_per_layer = rt.is_tiered_ ? rt.tiered_layers_[0].hot_cap : rt.max_kv_pages;
+    out->max_single_req_tokens    = static_cast<int64_t>(rt.max_pages_per_req) * 4LL;
+    out->logical_kv_tokens_capacity = static_cast<int64_t>(std::max(0, rt.max_kv_pages - 2)) * 4LL;
+    out->host_kv_tokens_capacity  = rt.is_tiered_ ? (static_cast<int64_t>(rt.max_kv_pages) * 4LL)
+                                                  : (static_cast<int64_t>(this->hicache.l2_kv_pages) * 4LL);
+    out->gpu_index_bytes          = rt.is_tiered_ ? rt.tiered_gpu_index_bytes_
+                                                  : (static_cast<uint64_t>(qwen4::Qwen4Config::NUM_QSA_LAYERS) * rt.max_kv_pages * 132ULL);
+    out->gpu_dir_bytes            = rt.is_tiered_ ? rt.tiered_meta_arena.capacity() : 0ULL;
+    out->gpu_hot_kv_bytes         = rt.kv_arena.capacity();
+    out->host_kv_bytes            = rt.is_tiered_ ? rt.tiered_host_kv_bytes_ : static_cast<uint64_t>(this->hicache.l2_kv_mmap_bytes);
+    out->host_kv_pinned_bytes     = (rt.is_tiered_ && rt.tiered_host_uva_reg_) ? rt.tiered_host_kv_bytes_ : 0ULL;
+    if (rt.is_tiered_ && rt.tiered_sc_.cum_stats) {
+        uint64_t h_st[12] = {};
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        MAGNON_CUDA_CHECK(cudaMemcpy(h_st, rt.tiered_sc_.cum_stats, sizeof(h_st), cudaMemcpyDeviceToHost));
+        out->hot_hits            = h_st[0];
+        out->hot_misses          = h_st[1];
+        out->hot_evictions       = h_st[2];
+        out->hot_overflows       = h_st[3];
+        out->pcie_h2d_bytes      = h_st[4];
+        out->pcie_d2h_bytes      = h_st[5];
+        out->comp_encoded_groups = h_st[6];
+        out->comp_raw_fallbacks  = h_st[7];
+        out->comp_encoded_bytes  = h_st[8];
+        out->prefetch_issued     = h_st[9];
+        out->prefetch_hits       = h_st[10];
+    }
+    return MAGNON_OK;
+}
+
+MagnonStatus Qwen4RuntimeAdapter::invalidate_kv_pages(
+    EngineContext& ctx, const int32_t* page_ids, int32_t num_pages
+) {
+    if (!this->qwen4_rt || !this->qwen4_rt->is_tiered_ || !page_ids || num_pages <= 0) {
+        return MAGNON_OK;
+    }
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        this->qwen4_rt->invalidate_tiered_pages(page_ids, num_pages, ctx.streams.compute_main);
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] Qwen4 invalidate_kv_pages error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus Qwen4RuntimeAdapter::kv_page_export_bytes(
+    EngineContext& ctx, uint64_t* out_page_b, uint64_t* out_state_b
+) {
+    if (!this->qwen4_rt || !out_page_b || !out_state_b) return MAGNON_ERR_INVALID_ARG;
+    auto& rt = *this->qwen4_rt;
+    const bool is_bf16  = (ctx.cfg.kv_dtype == MAGNON_KV_BF16);
+    const bool ssm_fp32 = (ctx.cfg.ssm_dtype == MAGNON_SSM_FP32);
+    const bool has_suf  = (rt.suffix_ws.hist_buf != nullptr);
+    const bool has_df2  = (this->dflash2_rt && this->dflash2_rt->enabled);
+    *out_page_b = is_bf16 ? sm89::HICACHE_BF16_PAGE_BYTES : sm89::HICACHE_FP4_PAGE_BYTES;
+    size_t st_b = 16ULL; // [0..3]=mrope_delta, [4..15]=reserved
+    for_each_mamba_slice(rt, this->dflash2_rt.get(), 0, ssm_fp32, has_suf, has_df2,
+                         [&](void*, size_t n) { st_b += n; });
+    if (rt.is_tiered_) {
+        const size_t tail_blk_b = is_bf16 ? kv::Q4_BF16_BLK_BYTES : kv::Q4_FP4_BLK_BYTES;
+        st_b += static_cast<size_t>(qwen4::Qwen4Config::NUM_QSA_LAYERS) * tail_blk_b;
+    }
+    *out_state_b = hal::align_up(st_b, 4096);
+    return MAGNON_OK;
+}
+
+MagnonStatus Qwen4RuntimeAdapter::export_pages_to_host(
+    EngineContext& ctx, const int32_t* page_ids, int32_t num_pages, void* host_dst, uint64_t dst_bytes
+) {
+    if (!this->qwen4_rt || !page_ids || num_pages < 0 || (!host_dst && num_pages > 0)) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    if (num_pages == 0) return MAGNON_OK;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        auto& rt = *this->qwen4_rt;
+        cudaStream_t s = ctx.streams.compute_main;
+        const bool is_bf16 = (ctx.cfg.kv_dtype == MAGNON_KV_BF16);
+        const size_t page_b = is_bf16 ? sm89::HICACHE_BF16_PAGE_BYTES : sm89::HICACHE_FP4_PAGE_BYTES;
+        if (dst_bytes < static_cast<uint64_t>(num_pages) * page_b) return MAGNON_ERR_INVALID_ARG;
+
+        if (!nvme_pinned_bounce) {
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&nvme_pinned_bounce, NVME_BOUNCE_BYTES, cudaHostAllocDefault));
+        }
+        uint8_t* dst_base   = reinterpret_cast<uint8_t*>(host_dst);
+        uint8_t* gpu_bounce = rt.qsa_pf_ws.k_s8; // idle between forwards (0 extra VRAM!)
+        int32_t* d_pids     = reinterpret_cast<int32_t*>(gpu_bounce + NVME_BOUNCE_BYTES);
+
+        if (!rt.is_tiered_) {
+            const int max_chunk = static_cast<int>(NVME_BOUNCE_BYTES / page_b);
+            for (int off = 0; off < num_pages; off += max_chunk) {
+                int cnt = std::min(max_chunk, num_pages - off);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                sm89::hicache_gather_pages_sm89(
+                    is_bf16, rt.max_kv_pages,
+                    rt.kv_k_bf16, rt.kv_v_bf16,
+                    rt.kv_k_fp4, rt.kv_k_sf, rt.kv_v_fp4, rt.kv_v_sf,
+                    rt.idx_comp_k_fp8, rt.idx_comp_k_s,
+                    d_pids, cnt, gpu_bounce, s
+                );
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(nvme_pinned_bounce, gpu_bounce, static_cast<size_t>(cnt) * page_b, cudaMemcpyDeviceToHost, s));
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                std::memcpy(dst_base + static_cast<size_t>(off) * page_b, nvme_pinned_bounce, static_cast<size_t>(cnt) * page_b);
+            }
+            return MAGNON_OK;
+        }
+
+        // Tiered mode: pack 10L IndexPool on GPU + export 10L Host L2 KV blocks (decoding EXP4-EX if compressed!)
+        const bool is_comp    = is_bf16 && kv::is_comp_arch(rt.kv_arch_);
+        const size_t kv_blk_b = is_bf16 ? kv::Q4_BF16_BLK_BYTES : kv::Q4_FP4_BLK_BYTES;
+        const size_t lay_b    = is_bf16 ? sm89::HICACHE_BF16_LAYER_BYTES : sm89::HICACHE_FP4_LAYER_BYTES;
+        const size_t idx_p_b  = static_cast<size_t>(qwen4::Qwen4Config::NUM_QSA_LAYERS) * 144ULL;
+
+        // 1. Gather 10L GPU IndexPool into dst_base layer trailers
+        const int idx_chunk = static_cast<int>(NVME_BOUNCE_BYTES / idx_p_b);
+        for (int off = 0; off < num_pages; off += idx_chunk) {
+            int cnt = std::min(idx_chunk, num_pages - off);
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            kv::qwen4_tiered_pack_idx_pages_sm89(
+                rt.idx_comp_k_fp8, rt.idx_comp_k_s, rt.max_kv_pages, d_pids, cnt, gpu_bounce, s
+            );
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(nvme_pinned_bounce, gpu_bounce, static_cast<size_t>(cnt) * idx_p_b, cudaMemcpyDeviceToHost, s));
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            for (int i = 0; i < cnt; ++i) {
+                uint8_t* p_dst = dst_base + static_cast<size_t>(off + i) * page_b;
+                const uint8_t* p_idx = nvme_pinned_bounce + static_cast<size_t>(i) * idx_p_b;
+                for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                    std::memcpy(p_dst + static_cast<size_t>(qi) * lay_b + kv_blk_b, p_idx + static_cast<size_t>(qi) * 144ULL, 144ULL);
+                }
+            }
+        }
+
+        // 2. Export 10L Host L2 KV payloads
+        if (!is_comp) {
+            for (int i = 0; i < num_pages; ++i) {
+                int32_t gid = page_ids[i];
+                if (gid < 0 || gid >= rt.max_kv_pages) continue;
+                uint8_t* p_dst = dst_base + static_cast<size_t>(i) * page_b;
+                for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                    const uint8_t* src = rt.tiered_layers_[qi].h_host_kv + static_cast<size_t>(gid) * kv_blk_b;
+                    std::memcpy(p_dst + static_cast<size_t>(qi) * lay_b, src, kv_blk_b);
+                }
+            }
+        } else {
+            // Decode EXP4-EX blocks to canonical BF16 [8,192 B] via GPU batch decoder (bit-exact!)
+            // Layout in idle gpu_bounce: [0..8MB) compressed slots, [8MB..16MB) decoded raw BF16, [16MB..24MB) raw ov
+            uint8_t* d_comp_in = gpu_bounce;
+            __nv_bfloat16* d_raw_out = reinterpret_cast<__nv_bfloat16*>(gpu_bounce + 8ULL * 1024 * 1024);
+            uint8_t* d_ov_tmp  = gpu_bounce + 16ULL * 1024 * 1024;
+            const int batch_blks = std::min(512, static_cast<int>((8ULL * 1024 * 1024) / kv::Q4_BF16_BLK_BYTES));
+
+            for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                const auto& ld = rt.tiered_layers_[qi];
+                for (int off = 0; off < num_pages; off += batch_blks) {
+                    int cnt = std::min(batch_blks, num_pages - off);
+                    // Copy compressed slots into pinned bounce[0..8MB) and any rare raw ov halves into [8MB..16MB)
+                    uint8_t* h_comp = nvme_pinned_bounce;
+                    uint8_t* h_ov   = nvme_pinned_bounce + 8ULL * 1024 * 1024;
+                    uint32_t ov_cnt = 0;
+                    for (int i = 0; i < cnt; ++i) {
+                        int32_t gid = page_ids[off + i];
+                        const uint8_t* src = ld.h_host_kv + static_cast<size_t>(gid) * kv::Q4_EXP4_BLK_STRIDE;
+                        uint8_t* dst = h_comp + static_cast<size_t>(i) * kv::Q4_EXP4_BLK_STRIDE;
+                        std::memcpy(dst, src, kv::Q4_EXP4_BLK_STRIDE);
+                        for (int h = 0; h < 2; ++h) {
+                            auto* hdr = reinterpret_cast<kv::Exp4GroupHeader*>(dst + static_cast<size_t>(h) * kv::Q4_EXP4_HALF_STRIDE);
+                            if (hdr->flag != kv::EXP4_FLAG_COMP && ld.h_host_raw_ov) {
+                                uint32_t orig_ov = static_cast<uint32_t>(hdr->tok_esc_off[0]) | (static_cast<uint32_t>(hdr->tok_esc_off[1]) << 16);
+                                uint32_t loc_ov = ov_cnt++;
+                                std::memcpy(h_ov + static_cast<size_t>(loc_ov) * kv::Q4_BF16_HALF_BYTES,
+                                            ld.h_host_raw_ov + static_cast<size_t>(orig_ov) * kv::Q4_BF16_HALF_BYTES,
+                                            kv::Q4_BF16_HALF_BYTES);
+                                hdr->tok_esc_off[0] = static_cast<uint16_t>(loc_ov & 0xFFFFu);
+                                hdr->tok_esc_off[1] = static_cast<uint16_t>((loc_ov >> 16) & 0xFFFFu);
+                            }
+                        }
+                    }
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_comp_in, h_comp, static_cast<size_t>(cnt) * kv::Q4_EXP4_BLK_STRIDE, cudaMemcpyHostToDevice, s));
+                    if (ov_cnt > 0) {
+                        MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_ov_tmp, h_ov, static_cast<size_t>(ov_cnt) * kv::Q4_BF16_HALF_BYTES, cudaMemcpyHostToDevice, s));
+                    }
+                    kv::qwen4_exp4_decode_batch_sm89(d_comp_in, (ov_cnt > 0) ? d_ov_tmp : nullptr, d_raw_out, cnt, s);
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(nvme_pinned_bounce, d_raw_out, static_cast<size_t>(cnt) * kv::Q4_BF16_BLK_BYTES, cudaMemcpyDeviceToHost, s));
+                    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                    for (int i = 0; i < cnt; ++i) {
+                        uint8_t* p_dst = dst_base + static_cast<size_t>(off + i) * page_b + static_cast<size_t>(qi) * lay_b;
+                        std::memcpy(p_dst, nvme_pinned_bounce + static_cast<size_t>(i) * kv::Q4_BF16_BLK_BYTES, kv::Q4_BF16_BLK_BYTES);
+                    }
+                }
+            }
+        }
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] Qwen4 export_pages_to_host error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus Qwen4RuntimeAdapter::import_pages_from_host(
+    EngineContext& ctx, const int32_t* page_ids, int32_t num_pages, const void* host_src, uint64_t src_bytes
+) {
+    if (!this->qwen4_rt || !page_ids || num_pages < 0 || (!host_src && num_pages > 0)) {
+        return MAGNON_ERR_INVALID_ARG;
+    }
+    if (num_pages == 0) return MAGNON_OK;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        auto& rt = *this->qwen4_rt;
+        cudaStream_t s = ctx.streams.compute_main;
+        const bool is_bf16 = (ctx.cfg.kv_dtype == MAGNON_KV_BF16);
+        const size_t page_b = is_bf16 ? sm89::HICACHE_BF16_PAGE_BYTES : sm89::HICACHE_FP4_PAGE_BYTES;
+        if (src_bytes < static_cast<uint64_t>(num_pages) * page_b) return MAGNON_ERR_INVALID_ARG;
+
+        if (!nvme_pinned_bounce) {
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&nvme_pinned_bounce, NVME_BOUNCE_BYTES, cudaHostAllocDefault));
+        }
+        const uint8_t* src_base = reinterpret_cast<const uint8_t*>(host_src);
+        uint8_t* gpu_bounce = rt.qsa_pf_ws.k_s8;
+        int32_t* d_pids     = reinterpret_cast<int32_t*>(gpu_bounce + NVME_BOUNCE_BYTES);
+
+        if (!rt.is_tiered_) {
+            const int max_chunk = static_cast<int>(NVME_BOUNCE_BYTES / page_b);
+            for (int off = 0; off < num_pages; off += max_chunk) {
+                int cnt = std::min(max_chunk, num_pages - off);
+                std::memcpy(nvme_pinned_bounce, src_base + static_cast<size_t>(off) * page_b, static_cast<size_t>(cnt) * page_b);
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+                MAGNON_CUDA_CHECK(cudaMemcpyAsync(gpu_bounce, nvme_pinned_bounce, static_cast<size_t>(cnt) * page_b, cudaMemcpyHostToDevice, s));
+                sm89::hicache_scatter_pages_sm89(
+                    is_bf16, rt.max_kv_pages,
+                    rt.kv_k_bf16, rt.kv_v_bf16,
+                    rt.kv_k_fp4, rt.kv_k_sf, rt.kv_v_fp4, rt.kv_v_sf,
+                    rt.idx_comp_k_fp8, rt.idx_comp_k_s,
+                    d_pids, cnt, gpu_bounce, s
+                );
+                MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            }
+            return MAGNON_OK;
+        }
+
+        // Tiered mode: invalidate target pages first, unpack 10L IndexPool to GPU, import 10L KV into Host L2!
+        rt.invalidate_tiered_pages(page_ids, num_pages, s);
+        const bool is_comp    = is_bf16 && kv::is_comp_arch(rt.kv_arch_);
+        const size_t kv_blk_b = is_bf16 ? kv::Q4_BF16_BLK_BYTES : kv::Q4_FP4_BLK_BYTES;
+        const size_t lay_b    = is_bf16 ? sm89::HICACHE_BF16_LAYER_BYTES : sm89::HICACHE_FP4_LAYER_BYTES;
+        const size_t idx_p_b  = static_cast<size_t>(qwen4::Qwen4Config::NUM_QSA_LAYERS) * 144ULL;
+
+        // 1. Restore 10L GPU IndexPool
+        const int idx_chunk = static_cast<int>(NVME_BOUNCE_BYTES / idx_p_b);
+        for (int off = 0; off < num_pages; off += idx_chunk) {
+            int cnt = std::min(idx_chunk, num_pages - off);
+            for (int i = 0; i < cnt; ++i) {
+                const uint8_t* p_src = src_base + static_cast<size_t>(off + i) * page_b;
+                uint8_t* p_idx = nvme_pinned_bounce + static_cast<size_t>(i) * idx_p_b;
+                for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                    std::memcpy(p_idx + static_cast<size_t>(qi) * 144ULL, p_src + static_cast<size_t>(qi) * lay_b + kv_blk_b, 144ULL);
+                }
+            }
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_pids, page_ids + off, static_cast<size_t>(cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(gpu_bounce, nvme_pinned_bounce, static_cast<size_t>(cnt) * idx_p_b, cudaMemcpyHostToDevice, s));
+            kv::qwen4_tiered_unpack_idx_pages_sm89(
+                rt.idx_comp_k_fp8, rt.idx_comp_k_s, rt.max_kv_pages, d_pids, cnt, gpu_bounce, s
+            );
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+
+        // 2. Restore 10L Host L2 KV payloads
+        if (!is_comp) {
+            for (int i = 0; i < num_pages; ++i) {
+                int32_t gid = page_ids[i];
+                if (gid < 0 || gid >= rt.max_kv_pages) continue;
+                const uint8_t* p_src = src_base + static_cast<size_t>(i) * page_b;
+                for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                    uint8_t* dst = rt.tiered_layers_[qi].h_host_kv + static_cast<size_t>(gid) * kv_blk_b;
+                    std::memcpy(dst, p_src + static_cast<size_t>(qi) * lay_b, kv_blk_b);
+                }
+            }
+        } else {
+            __nv_bfloat16* d_raw_in  = reinterpret_cast<__nv_bfloat16*>(gpu_bounce);
+            uint8_t*       d_comp_out = gpu_bounce + 8ULL * 1024 * 1024;
+            const int batch_blks = std::min(512, static_cast<int>((8ULL * 1024 * 1024) / kv::Q4_BF16_BLK_BYTES));
+            const bool is_uva = kv::is_uva_arch(rt.kv_arch_);
+
+            for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                auto& ld = rt.tiered_layers_[qi];
+                for (int off = 0; off < num_pages; off += batch_blks) {
+                    int cnt = std::min(batch_blks, num_pages - off);
+                    for (int i = 0; i < cnt; ++i) {
+                        const uint8_t* p_src = src_base + static_cast<size_t>(off + i) * page_b + static_cast<size_t>(qi) * lay_b;
+                        std::memcpy(nvme_pinned_bounce + static_cast<size_t>(i) * kv::Q4_BF16_BLK_BYTES, p_src, kv::Q4_BF16_BLK_BYTES);
+                    }
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(d_raw_in, nvme_pinned_bounce, static_cast<size_t>(cnt) * kv::Q4_BF16_BLK_BYTES, cudaMemcpyHostToDevice, s));
+                    kv::qwen4_exp4_encode_batch_sm89(
+                        d_raw_in, d_comp_out,
+                        is_uva ? ld.d_host_raw_ov_uva : nullptr,
+                        is_uva ? ld.d_raw_ov_alloc_ctr : nullptr,
+                        is_uva ? ld.raw_ov_cap : 0,
+                        nullptr, cnt, s
+                    );
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(nvme_pinned_bounce, d_comp_out, static_cast<size_t>(cnt) * kv::Q4_EXP4_BLK_STRIDE, cudaMemcpyDeviceToHost, s));
+                    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                    for (int i = 0; i < cnt; ++i) {
+                        int32_t gid = page_ids[off + i];
+                        if (gid < 0 || gid >= rt.max_kv_pages) continue;
+                        uint8_t* dst = ld.h_host_kv + static_cast<size_t>(gid) * kv::Q4_EXP4_BLK_STRIDE;
+                        const uint8_t* rec = nvme_pinned_bounce + static_cast<size_t>(i) * kv::Q4_EXP4_BLK_STRIDE;
+                        std::memcpy(dst, rec, kv::Q4_EXP4_BLK_STRIDE);
+                        if (!is_uva && ld.h_host_raw_ov) {
+                            const uint8_t* raw_src = src_base + static_cast<size_t>(off + i) * page_b + static_cast<size_t>(qi) * lay_b;
+                            for (int h = 0; h < 2; ++h) {
+                                auto* hdr = reinterpret_cast<kv::Exp4GroupHeader*>(dst + static_cast<size_t>(h) * kv::Q4_EXP4_HALF_STRIDE);
+                                if (hdr->flag != kv::EXP4_FLAG_COMP) {
+                                    uint32_t ov = ld.h_raw_ov_alloc_ctr++;
+                                    if (ld.raw_ov_cap > 0) ov %= static_cast<uint32_t>(ld.raw_ov_cap);
+                                    hdr->tok_esc_off[0] = static_cast<uint16_t>(ov & 0xFFFFu);
+                                    hdr->tok_esc_off[1] = static_cast<uint16_t>((ov >> 16) & 0xFFFFu);
+                                    std::memcpy(ld.h_host_raw_ov + static_cast<size_t>(ov) * kv::Q4_BF16_HALF_BYTES,
+                                                raw_src + static_cast<size_t>(h) * kv::Q4_BF16_HALF_BYTES,
+                                                kv::Q4_BF16_HALF_BYTES);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] Qwen4 import_pages_from_host error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus Qwen4RuntimeAdapter::export_state_to_host(
+    EngineContext& ctx, int32_t mamba_slot, void* host_dst, uint64_t dst_bytes, uint64_t* out_written
+) {
+    if (!this->qwen4_rt || !host_dst || !out_written) return MAGNON_ERR_INVALID_ARG;
+    auto& rt = *this->qwen4_rt;
+    if (mamba_slot < 0 || mamba_slot >= rt.max_mamba_slots) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        uint64_t pb = 0, sb = 0;
+        kv_page_export_bytes(ctx, &pb, &sb);
+        if (dst_bytes < sb) return MAGNON_ERR_INVALID_ARG;
+        if (!nvme_pinned_bounce) {
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&nvme_pinned_bounce, NVME_BOUNCE_BYTES, cudaHostAllocDefault));
+        }
+
+        cudaStream_t s = ctx.streams.compute_main;
+        const bool is_bf16  = (ctx.cfg.kv_dtype == MAGNON_KV_BF16);
+        const bool ssm_fp32 = (ctx.cfg.ssm_dtype == MAGNON_SSM_FP32);
+        const bool has_suf  = (rt.suffix_ws.hist_buf != nullptr);
+        const bool has_df2  = (this->dflash2_rt && this->dflash2_rt->enabled);
+
+        if (!rt.gdn_ws.ssm_fp32 && rt.mamba_active_req_slot[mamba_slot] >= 0) {
+            sm89::gdn_replayssm_force_flush_slot_bf16_sm89(
+                reinterpret_cast<__nv_bfloat16*>(rt.gdn_ssm_state),
+                rt.mamba_active_req_slot[mamba_slot], mamba_slot, rt.gdn_ws, s
+            );
+        }
+
+        uint8_t* dst = reinterpret_cast<uint8_t*>(host_dst);
+        std::memset(dst, 0, 16);
+        *reinterpret_cast<int32_t*>(dst) = rt.slot_mrope_delta[mamba_slot];
+        size_t h_off = 16;
+        size_t p_off = 0;
+        auto flush_d2h = [&]() {
+            if (p_off == 0) return;
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            std::memcpy(dst + h_off, nvme_pinned_bounce, p_off);
+            h_off += p_off;
+            p_off = 0;
+        };
+        auto copy_dev = [&](const void* dev_ptr, size_t nbytes) {
+            if (p_off + nbytes > NVME_BOUNCE_BYTES) flush_d2h();
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(nvme_pinned_bounce + p_off, dev_ptr, nbytes, cudaMemcpyDeviceToHost, s));
+            p_off += nbytes;
+        };
+        for_each_mamba_slice(rt, this->dflash2_rt.get(), mamba_slot, ssm_fp32, has_suf, has_df2,
+                             [&](void* dp, size_t nb) { copy_dev(dp, nb); });
+        if (rt.is_tiered_) {
+            for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                const auto& ld = rt.tiered_layers_[qi];
+                const int64_t t_blk = static_cast<int64_t>(ld.tail_blk_base + mamba_slot);
+                if (is_bf16) {
+                    copy_dev(ld.kv_k_bf16 + t_blk * 4 * 512, kv::Q4_BF16_HALF_BYTES);
+                    copy_dev(ld.kv_v_bf16 + t_blk * 4 * 512, kv::Q4_BF16_HALF_BYTES);
+                } else {
+                    copy_dev(ld.kv_k_fp4 + t_blk * 1024, 1024);
+                    copy_dev(ld.kv_k_sf  + t_blk * 128,  128);
+                    copy_dev(ld.kv_v_fp4 + t_blk * 1024, 1024);
+                    copy_dev(ld.kv_v_sf  + t_blk * 128,  128);
+                }
+            }
+        }
+        flush_d2h();
+        *out_written = h_off;
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] Qwen4 export_state_to_host error: %s\n", e.what());
+        return MAGNON_ERR_CUDA;
+    }
+}
+
+MagnonStatus Qwen4RuntimeAdapter::import_state_from_host(
+    EngineContext& ctx, int32_t mamba_slot, const void* host_src, uint64_t src_bytes
+) {
+    if (!this->qwen4_rt || !host_src || src_bytes < 16) return MAGNON_ERR_INVALID_ARG;
+    auto& rt = *this->qwen4_rt;
+    if (mamba_slot < 0 || mamba_slot >= rt.max_mamba_slots) return MAGNON_ERR_INVALID_ARG;
+    try {
+        MAGNON_CUDA_CHECK(cudaSetDevice(ctx.cfg.device_id));
+        if (!nvme_pinned_bounce) {
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&nvme_pinned_bounce, NVME_BOUNCE_BYTES, cudaHostAllocDefault));
+        }
+
+        cudaStream_t s = ctx.streams.compute_main;
+        const bool is_bf16  = (ctx.cfg.kv_dtype == MAGNON_KV_BF16);
+        const bool ssm_fp32 = (ctx.cfg.ssm_dtype == MAGNON_SSM_FP32);
+        const bool has_suf  = (rt.suffix_ws.hist_buf != nullptr);
+        const bool has_df2  = (this->dflash2_rt && this->dflash2_rt->enabled);
+
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(host_src);
+        rt.slot_mrope_delta[mamba_slot] = *reinterpret_cast<const int32_t*>(src);
+        rt.mamba_active_req_slot[mamba_slot] = -1;
+
+        size_t h_off = 16;
+        size_t p_off = 0;
+        auto flush_h2d = [&]() {
+            if (p_off == 0) return;
+            MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            p_off = 0;
+        };
+        auto copy_to_dev = [&](void* dev_ptr, size_t nbytes) {
+            if (p_off + nbytes > NVME_BOUNCE_BYTES) flush_h2d();
+            std::memcpy(nvme_pinned_bounce + p_off, src + h_off, nbytes);
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(dev_ptr, nvme_pinned_bounce + p_off, nbytes, cudaMemcpyHostToDevice, s));
+            h_off += nbytes;
+            p_off += nbytes;
+        };
+        for_each_mamba_slice(rt, this->dflash2_rt.get(), mamba_slot, ssm_fp32, has_suf, has_df2,
+                             [&](void* dp, size_t nb) { copy_to_dev(dp, nb); });
+        if (rt.is_tiered_) {
+            for (int qi = 0; qi < qwen4::Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                const auto& ld = rt.tiered_layers_[qi];
+                const int64_t t_blk = static_cast<int64_t>(ld.tail_blk_base + mamba_slot);
+                if (is_bf16) {
+                    copy_to_dev(ld.kv_k_bf16 + t_blk * 4 * 512, kv::Q4_BF16_HALF_BYTES);
+                    copy_to_dev(ld.kv_v_bf16 + t_blk * 4 * 512, kv::Q4_BF16_HALF_BYTES);
+                } else {
+                    copy_to_dev(ld.kv_k_fp4 + t_blk * 1024, 1024);
+                    copy_to_dev(ld.kv_k_sf  + t_blk * 128,  128);
+                    copy_to_dev(ld.kv_v_fp4 + t_blk * 1024, 1024);
+                    copy_to_dev(ld.kv_v_sf  + t_blk * 128,  128);
+                }
+            }
+        }
+        flush_h2d();
+        return MAGNON_OK;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[magnon] Qwen4 import_state_from_host error: %s\n", e.what());
         return MAGNON_ERR_CUDA;
     }
 }

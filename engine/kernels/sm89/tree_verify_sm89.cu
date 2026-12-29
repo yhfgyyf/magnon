@@ -353,7 +353,10 @@ __global__ void tree_compact_qsa_kv_and_compress_k(
         : nullptr;
 
     // Step 1: Compact QSA KV cache along win_path[1..L-1] (hazard-free since win_path[k] >= k!)
-    if (L > 1) {
+    // Skipped in tiered KV mode (kv_k_bf16 / kv_k_fp4 == nullptr) where qwen4_tiered_commit_verify handles KV!
+    const bool has_kv_ptrs = IS_BF16_KV ? (kv_k_bf16 != nullptr && kv_v_bf16 != nullptr)
+                                        : (kv_k_fp4 != nullptr && kv_v_fp4 != nullptr);
+    if (L > 1 && has_kv_ptrs) {
         for (int k = 1; k < L; ++k) {
             int src_s = st->win_path[k];
             if (src_s == k) continue;

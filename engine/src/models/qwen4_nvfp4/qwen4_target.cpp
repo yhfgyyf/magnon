@@ -7,16 +7,171 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
+#include <thread>
 #include <vector>
 
 namespace magnon::qwen4 {
 
+struct Qwen4Runtime::DmaPoolImpl {
+    ~DmaPoolImpl() { stop(); }
+
+    void start(int n_threads) {
+        stop();
+        if (n_threads <= 1) return;
+        uint64_t start_gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_      = false;
+            n_workers_ = n_threads;
+            start_gen  = gen_;
+        }
+        workers_.reserve(n_threads);
+        for (int t = 0; t < n_threads; ++t) {
+            workers_.emplace_back([this, t, n_threads, start_gen]() {
+                worker_loop(t, n_threads, start_gen);
+            });
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            gen_ += 1;
+        }
+        cv_start_.notify_all();
+        for (auto& th : workers_) {
+            if (th.joinable()) th.join();
+        }
+        workers_.clear();
+        n_workers_ = 0;
+    }
+
+    void parallel_for(int n_items, const std::function<void(int, int)>& fn) {
+        if (n_workers_ <= 1 || n_items < 48) {
+            fn(0, n_items);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_    = &fn;
+            cur_items_ = n_items;
+            pending_   = n_workers_;
+            gen_      += 1;
+        }
+        cv_start_.notify_all();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return pending_ == 0; });
+        cur_fn_ = nullptr;
+    }
+
+private:
+    void worker_loop(int tid, int n_th, uint64_t my_gen) {
+        while (true) {
+            const std::function<void(int, int)>* fn = nullptr;
+            int n_items = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return gen_ != my_gen; });
+                my_gen = gen_;
+                if (stop_) return;
+                fn      = cur_fn_;
+                n_items = cur_items_;
+            }
+            int lo = (n_items * tid) / n_th;
+            int hi = (n_items * (tid + 1)) / n_th;
+            if (fn && lo < hi) (*fn)(lo, hi);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--pending_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_, cv_done_;
+    const std::function<void(int, int)>* cur_fn_ = nullptr;
+    int cur_items_ = 0;
+    int pending_   = 0;
+    int n_workers_ = 0;
+    uint64_t gen_  = 0;
+    bool stop_     = false;
+};
+
 namespace {
+
+uint64_t q4_read_host_mem_total_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    uint64_t kb = 0;
+    while (f >> k >> kb) {
+        if (k == "MemTotal:") return kb * 1024ULL;
+        std::string rest;
+        std::getline(f, rest);
+    }
+    return 0;
+}
+
+kv::TieredKvArch q4_parse_kv_arch(int32_t cfg_val) {
+    if (const char* e = std::getenv("MAGNON_QWEN4_KV_ARCH"); e && *e) {
+        if (std::strcmp(e, "full_gpu") == 0 || std::strcmp(e, "0") == 0) return kv::TieredKvArch::FullGpu;
+        if (std::strcmp(e, "uva_raw")  == 0 || std::strcmp(e, "1") == 0) return kv::TieredKvArch::TieredUvaRaw;
+        if (std::strcmp(e, "dma_raw")  == 0 || std::strcmp(e, "2") == 0) return kv::TieredKvArch::TieredDmaRaw;
+        if (std::strcmp(e, "uva_comp") == 0 || std::strcmp(e, "3") == 0) return kv::TieredKvArch::TieredUvaComp;
+        if (std::strcmp(e, "dma_comp") == 0 || std::strcmp(e, "4") == 0) return kv::TieredKvArch::TieredDmaComp;
+    }
+    switch (cfg_val) {
+        case MAGNON_KV_ARCH_TIERED_UVA_RAW:  return kv::TieredKvArch::TieredUvaRaw;
+        case MAGNON_KV_ARCH_TIERED_DMA_RAW:  return kv::TieredKvArch::TieredDmaRaw;
+        case MAGNON_KV_ARCH_TIERED_UVA_COMP: return kv::TieredKvArch::TieredUvaComp;
+        case MAGNON_KV_ARCH_TIERED_DMA_COMP: return kv::TieredKvArch::TieredDmaComp;
+        default:                             return kv::TieredKvArch::FullGpu;
+    }
+}
+
+kv::EvictPolicy q4_parse_evict_policy(int32_t cfg_val) {
+    if (const char* e = std::getenv("MAGNON_KV_EVICT"); e && *e) {
+        if (std::strcmp(e, "lru")        == 0 || std::strcmp(e, "0") == 0) return kv::EvictPolicy::GlobalLru;
+        if (std::strcmp(e, "freq_decay") == 0 || std::strcmp(e, "1") == 0) return kv::EvictPolicy::FreqDecayBypass;
+        if (std::strcmp(e, "fair_quota") == 0 || std::strcmp(e, "2") == 0) return kv::EvictPolicy::FairQuotaQos;
+    }
+    switch (cfg_val) {
+        case MAGNON_KV_EVICT_FREQ_DECAY_BYPASS: return kv::EvictPolicy::FreqDecayBypass;
+        case MAGNON_KV_EVICT_FAIR_QUOTA_QOS:    return kv::EvictPolicy::FairQuotaQos;
+        default:                         return kv::EvictPolicy::GlobalLru;
+    }
+}
+
+const char* q4_kv_arch_name(kv::TieredKvArch a) {
+    switch (a) {
+        case kv::TieredKvArch::FullGpu:       return "full_gpu(S0)";
+        case kv::TieredKvArch::TieredUvaRaw:  return "tiered_uva_raw(S1)";
+        case kv::TieredKvArch::TieredDmaRaw:  return "tiered_dma_raw(S2)";
+        case kv::TieredKvArch::TieredUvaComp: return "tiered_uva_comp(S3a)";
+        case kv::TieredKvArch::TieredDmaComp: return "tiered_dma_comp(S3b)";
+    }
+    return "unknown";
+}
+
+const char* q4_evict_name(kv::EvictPolicy p) {
+    switch (p) {
+        case kv::EvictPolicy::GlobalLru:       return "E1_lru";
+        case kv::EvictPolicy::FreqDecayBypass: return "E2_freq_decay";
+        case kv::EvictPolicy::FairQuotaQos:    return "E3_fair_quota";
+    }
+    return "unknown";
+}
 
 const ir::TensorView& require_tensor(
     const std::unordered_map<std::string, ir::TensorView>& map,
@@ -61,7 +216,10 @@ void bind_hc(
 
 } // namespace
 
+Qwen4Runtime::Qwen4Runtime() = default;
+
 Qwen4Runtime::~Qwen4Runtime() {
+    release_tiered_kv();
     for (void* p : df11_aux_allocs) {
         if (p) cudaFree(p);
     }
@@ -536,8 +694,30 @@ struct PhaseAlloc {
 };
 } // namespace
 
-void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots) {
+void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t free_vram_bytes, int resolved_mamba_slots, uint64_t host_ple_bytes) {
     cfg = config;
+    kv_arch_      = q4_parse_kv_arch(config.kv_arch);
+    evict_policy_ = q4_parse_evict_policy(config.kv_evict_policy);
+    is_tiered_    = kv::is_tiered_arch(kv_arch_);
+    kv_prefetch_  = (config.kv_enable_prefetch != 0);
+    if (const char* e = std::getenv("MAGNON_KV_PREFETCH"); e && *e) {
+        kv_prefetch_ = (std::atoi(e) != 0);
+    }
+    if (!is_tiered_ || !kv::is_uva_arch(kv_arch_)) {
+        kv_prefetch_ = false;
+    }
+    if (const char* e = std::getenv("MAGNON_QWEN4_PREFILL_CHUNK_UNION"); e && e[0] == '1') {
+        prefill_chunk_union_ = true;
+    }
+    kv_hot_groups_cap_ = config.kv_hot_groups_per_layer;
+    if (const char* e = std::getenv("MAGNON_KV_HOT_GROUPS"); e && std::atoi(e) > 0) {
+        kv_hot_groups_cap_ = std::atoi(e);
+    }
+    kv_host_budget_bytes_ = config.kv_host_budget_bytes;
+    if (const char* e = std::getenv("MAGNON_KV_HOST_GB"); e && std::atof(e) > 0.0) {
+        kv_host_budget_bytes_ = static_cast<uint64_t>(std::atof(e) * 1024.0 * 1024.0 * 1024.0);
+    }
+
     max_chunk_tokens     = std::max(512, std::min(config.chunked_prefill_size > 0 ? config.chunked_prefill_size : 8192, 8192));
     user_max_slots       = std::max(1, std::min(config.max_running_requests > 0 ? config.max_running_requests : 32, 32));
     user_max_mamba_slots = std::max(user_max_slots, std::min(resolved_mamba_slots, 127));
@@ -867,19 +1047,88 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
                              : (256ULL * 1024 * 1024);
 
     const bool is_bf16_kv = (config.kv_dtype == MAGNON_KV_BF16);
+    const bool is_uva     = is_tiered_ && kv::is_uva_arch(kv_arch_);
+    const bool is_comp    = is_tiered_ && is_bf16_kv && kv::is_comp_arch(kv_arch_);
     const uint64_t bytes_per_tok_kv  = is_bf16_kv ? (10ULL * 2 * 512 * sizeof(__nv_bfloat16)) : (10ULL * 2 * (256 + 32));
     // FP8-only indexer compressed K (no redundant BF16 idx_comp_k copy: saves 640 B/tok = ~1.6 GB at 2.5M tokens!)
     const uint64_t bytes_per_tok_idx = 10ULL * ((128ULL + sizeof(float)) / 4ULL);
-    int64_t max_toks = static_cast<int64_t>(kv_budget / (bytes_per_tok_kv + bytes_per_tok_idx));
-    max_toks = (max_toks / 64) * 64;
-    // Allow global KV pool to exceed single-request max_context_len (1M) so concurrent requests & Radix cache
-    // can fill all available VRAM! Individual requests remain capped at max_pages_per_req <= 262144 (1M tokens).
-    if (const char* cap_env = std::getenv("MAGNON_MAX_KV_TOKENS"); cap_env && std::atoll(cap_env) >= 4096) {
-        max_toks = std::min<int64_t>(max_toks, (std::atoll(cap_env) / 64) * 64);
+
+    int hot_cap = 0;
+    int overflow_cap = 2048;
+    int slab_blks = 0;
+    int raw_ov_cap = 0;
+    size_t host_blk_stride = 0;
+
+    if (!is_tiered_) {
+        int64_t max_toks = static_cast<int64_t>(kv_budget / (bytes_per_tok_kv + bytes_per_tok_idx));
+        max_toks = (max_toks / 64) * 64;
+        // Allow global KV pool to exceed single-request max_context_len (1M) so concurrent requests & Radix cache
+        // can fill all available VRAM! Individual requests remain capped at max_pages_per_req <= 262144 (1M tokens).
+        if (const char* cap_env = std::getenv("MAGNON_MAX_KV_TOKENS"); cap_env && std::atoll(cap_env) >= 4096) {
+            max_toks = std::min<int64_t>(max_toks, (std::atoll(cap_env) / 64) * 64);
+        }
+        max_kv_tokens     = static_cast<int>(std::max<int64_t>(max_toks, 4096));
+        max_kv_pages      = max_kv_tokens / 4;
+        kv_slab_tokens    = max_kv_tokens;
+        max_pages_per_req = std::min(max_kv_pages, 262144);
+    } else {
+        // Tiered Sparse KV Cache (S1 / S2 / S3a / S3b / S4):
+        //   Host L2 holds 100% committed history (up to 4M logical tokens);
+        //   GPU holds Full-History IndexPool + Virtualized PT + Directory + Hot Block Pool + Overflow/Tail/Verify!
+        host_blk_stride = !is_bf16_kv ? kv::Q4_FP4_BLK_BYTES
+                                      : (is_comp ? kv::Q4_EXP4_BLK_STRIDE : kv::Q4_BF16_BLK_BYTES);
+        uint64_t host_budget = kv_host_budget_bytes_;
+        if (host_budget == 0) {
+            uint64_t total_ram = q4_read_host_mem_total_bytes();
+            uint64_t ple_b = (host_ple_bytes > 0) ? host_ple_bytes : (21ULL * 1024 * 1024 * 1024);
+            uint64_t os_res = is_uva
+                ? ((total_ram <= 96ULL * 1024 * 1024 * 1024) ? (14ULL * 1024 * 1024 * 1024) : (32ULL * 1024 * 1024 * 1024))
+                : ((total_ram <= 96ULL * 1024 * 1024 * 1024) ? (8ULL  * 1024 * 1024 * 1024) : (24ULL * 1024 * 1024 * 1024));
+            uint64_t max_cap = is_uva
+                ? ((total_ram <= 96ULL * 1024 * 1024 * 1024) ? (24ULL * 1024 * 1024 * 1024) : (32ULL * 1024 * 1024 * 1024))
+                : ((total_ram <= 96ULL * 1024 * 1024 * 1024) ? (32ULL * 1024 * 1024 * 1024) : (44ULL * 1024 * 1024 * 1024));
+            uint64_t avail = (total_ram > ple_b + os_res) ? (total_ram - ple_b - os_res) : (4ULL * 1024 * 1024 * 1024);
+            host_budget = std::min(avail, max_cap);
+        }
+        // Account for 2% raw overflow halves in EXP4-EX BF16 mode
+        double eff_bytes_per_blk_all = static_cast<double>(Qwen4Config::NUM_QSA_LAYERS) *
+            (static_cast<double>(host_blk_stride) + (is_comp ? (0.04 * kv::Q4_BF16_HALF_BYTES) : 0.0));
+        int64_t max_blks_host = static_cast<int64_t>(static_cast<double>(host_budget) / eff_bytes_per_blk_all);
+        max_blks_host = std::min<int64_t>(max_blks_host, 1048576LL); // cap at 4,194,304 logical tokens
+        max_blks_host = (max_blks_host / 16) * 16;
+        if (const char* cap_env = std::getenv("MAGNON_MAX_KV_TOKENS"); cap_env && std::atoll(cap_env) >= 4096) {
+            max_blks_host = std::min<int64_t>(max_blks_host, (std::atoll(cap_env) / 64) * 16);
+        }
+        max_kv_pages      = static_cast<int>(std::max<int64_t>(max_blks_host, 1024));
+        max_kv_tokens     = max_kv_pages * 4;
+        max_pages_per_req = std::min(max_kv_pages, 262144);
+        raw_ov_cap        = is_comp ? std::max(256, (max_kv_pages / 25)) : 0; // 2% of 2*max_kv_pages halves
+
+        // Compute GPU VRAM left for Hot Block Pool after IndexPool + virtualized PT + Dir + fixed slab + scratch!
+        const uint64_t idx_fp8_b   = hal::align_up(static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * 128, 256);
+        const uint64_t idx_s_b     = hal::align_up(static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * sizeof(float), 256);
+        const uint64_t virt_pt_b   = hal::align_up(static_cast<uint64_t>(S) * max_pages_per_req * sizeof(int32_t), 256);
+        const uint64_t dir_all_b   = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * hal::align_up(static_cast<uint64_t>(max_kv_pages) * sizeof(uint32_t), 256);
+        const uint64_t blk_gpu_b_all = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * (is_bf16_kv ? kv::Q4_BF16_BLK_BYTES : kv::Q4_FP4_BLK_BYTES);
+        const int fixed_blks       = overflow_cap + static_cast<int>(MS) + static_cast<int>(S) * 3;
+        const uint64_t fixed_slab_b = static_cast<uint64_t>(fixed_blks) * blk_gpu_b_all;
+        const uint64_t dma_vram_b   = is_uva ? (16ULL * 1024 * 1024) : (80ULL * 1024 * 1024); // 64 MiB d_dma_bounce + scratch
+        const uint64_t fixed_tiered_gpu = idx_fp8_b + idx_s_b + virt_pt_b + dir_all_b + fixed_slab_b + dma_vram_b;
+        if (kv_budget <= fixed_tiered_gpu + 64ULL * 1024 * 1024) {
+            throw std::runtime_error("Insufficient GPU VRAM for Qwen4 Tiered Sparse KV Hot Pool");
+        }
+        const uint64_t rem_hot = kv_budget - fixed_tiered_gpu;
+        const uint64_t per_hot_blk_all = blk_gpu_b_all + static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * 16ULL;
+        hot_cap = static_cast<int>(rem_hot / per_hot_blk_all);
+        if (kv_hot_groups_cap_ > 0) {
+            hot_cap = std::min(hot_cap, std::max(kv_hot_groups_cap_, 512));
+        }
+        hot_cap = std::max(hot_cap, 512);
+        hot_cap = std::min(hot_cap, max_kv_pages);
+        slab_blks = hot_cap + fixed_blks;
+        kv_slab_tokens = slab_blks * 4;
+        tiered_gpu_index_bytes_ = idx_fp8_b + idx_s_b;
     }
-    max_kv_tokens     = static_cast<int>(std::max<int64_t>(max_toks, 4096));
-    max_kv_pages      = max_kv_tokens / 4;
-    max_pages_per_req = std::min(max_kv_pages, 262144);
 
     const uint64_t idx_comp_fp8_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * 128 * sizeof(uint8_t);
     const uint64_t idx_comp_s_bytes   = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_pages * sizeof(float);
@@ -930,18 +1179,176 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
     talloc(w4_lm_idx.w_scales, w4_s_bytes);
 
     if (is_bf16_kv) {
-        uint64_t half_kv = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_tokens * 512 * sizeof(__nv_bfloat16);
+        uint64_t half_kv = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * kv_slab_tokens * 512 * sizeof(__nv_bfloat16);
         kv_arena.reserve(hal::align_up(half_kv, 256) * 2 + 4096);
         kv_k_bf16 = reinterpret_cast<__nv_bfloat16*>(kv_arena.alloc(half_kv, 256));
         kv_v_bf16 = reinterpret_cast<__nv_bfloat16*>(kv_arena.alloc(half_kv, 256));
     } else {
-        uint64_t q_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_tokens * 256;
-        uint64_t s_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * max_kv_tokens * 32;
+        uint64_t q_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * kv_slab_tokens * 256;
+        uint64_t s_bytes = static_cast<uint64_t>(Qwen4Config::NUM_QSA_LAYERS) * kv_slab_tokens * 32;
         kv_arena.reserve((hal::align_up(q_bytes, 256) + hal::align_up(s_bytes, 256)) * 2 + 4096);
         kv_k_fp4 = reinterpret_cast<uint8_t*>(kv_arena.alloc(q_bytes, 256));
         kv_k_sf  = reinterpret_cast<uint8_t*>(kv_arena.alloc(s_bytes, 256));
         kv_v_fp4 = reinterpret_cast<uint8_t*>(kv_arena.alloc(q_bytes, 256));
         kv_v_sf  = reinterpret_cast<uint8_t*>(kv_arena.alloc(s_bytes, 256));
+    }
+    tiered_gpu_hot_bytes_ = kv_arena.capacity();
+
+    if (is_tiered_) {
+        // Allocate Host L2 mmap (pinned UVA for S1/S3a; lazy THP for S2/S3b)
+        const size_t kv_1l_b = hal::align_up(static_cast<size_t>(max_kv_pages) * host_blk_stride, 4096);
+        const size_t ov_1l_b = is_comp ? hal::align_up(static_cast<size_t>(raw_ov_cap) * kv::Q4_BF16_HALF_BYTES, 4096) : 0;
+        tiered_host_kv_bytes_ = static_cast<size_t>(Qwen4Config::NUM_QSA_LAYERS) * (kv_1l_b + ov_1l_b);
+        tiered_host_mmap_len_ = hal::align_up(tiered_host_kv_bytes_, 2ULL * 1024 * 1024);
+
+        void* hptr = mmap(nullptr, tiered_host_mmap_len_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (hptr == MAP_FAILED) {
+            throw std::runtime_error("mmap failed for Qwen4 Tiered KV Host L2");
+        }
+        tiered_host_mmap_ = reinterpret_cast<uint8_t*>(hptr);
+        uint8_t* d_host_base_uva = nullptr;
+        if (is_uva) {
+            // Avoid synchronous Linux THP compaction stall: NOHUGEPAGE + 16-thread pre-touch before cudaHostRegisterMapped!
+            madvise(tiered_host_mmap_, tiered_host_mmap_len_, MADV_NOHUGEPAGE);
+            const int n_th = 16;
+            std::vector<std::thread> ths;
+            ths.reserve(n_th);
+            for (int t = 0; t < n_th; ++t) {
+                ths.emplace_back([&, t]() {
+                    size_t lo = (tiered_host_mmap_len_ * static_cast<size_t>(t)) / n_th;
+                    size_t hi = (tiered_host_mmap_len_ * static_cast<size_t>(t + 1)) / n_th;
+                    lo = (lo + 4095ULL) & ~4095ULL;
+                    for (size_t off = lo; off < hi; off += 4096ULL) {
+                        tiered_host_mmap_[off] = 0;
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            MAGNON_CUDA_CHECK(cudaHostRegister(tiered_host_mmap_, tiered_host_mmap_len_, cudaHostRegisterMapped));
+            tiered_host_uva_reg_ = true;
+            void* d_uva = nullptr;
+            MAGNON_CUDA_CHECK(cudaHostGetDevicePointer(&d_uva, tiered_host_mmap_, 0));
+            d_host_base_uva = reinterpret_cast<uint8_t*>(d_uva);
+        } else {
+            madvise(tiered_host_mmap_, tiered_host_mmap_len_, MADV_HUGEPAGE);
+        }
+
+        // Allocate Tiered GPU Metadata, Virtualized Page Table & Scratch
+        const int max_misses = 16384;
+        const size_t dma_bounce_b = is_uva ? 0ULL : (64ULL * 1024 * 1024);
+        const size_t dir_1l_b  = hal::align_up(static_cast<size_t>(max_kv_pages) * sizeof(uint32_t), 256);
+        const size_t og_1l_b   = hal::align_up(static_cast<size_t>(hot_cap) * sizeof(int32_t), 256);
+        const size_t pn_1l_b   = hal::align_up(static_cast<size_t>(hot_cap) * sizeof(uint32_t), 256);
+        const size_t fr_1l_b   = hal::align_up(static_cast<size_t>(hot_cap) * sizeof(uint8_t), 256);
+        const size_t rq_1l_b   = hal::align_up(static_cast<size_t>(hot_cap) * sizeof(int32_t), 256);
+        const size_t rc_1l_b   = hal::align_up(static_cast<size_t>(S) * sizeof(int32_t), 256);
+        const size_t per_l_meta = dir_1l_b + og_1l_b + pn_1l_b + fr_1l_b + rq_1l_b + rc_1l_b + 512ULL;
+
+        const size_t virt_pt_b = hal::align_up(static_cast<size_t>(S) * max_pages_per_req * sizeof(int32_t), 256);
+        const size_t miss_b    = hal::align_up(static_cast<size_t>(max_misses) * sizeof(int32_t), 256);
+        const size_t off_b     = hal::align_up(static_cast<size_t>(max_misses) * 2 * sizeof(uint32_t), 256);
+        const size_t pref_g_b  = hal::align_up(static_cast<size_t>(Qwen4Config::NUM_QSA_LAYERS) * S * 512 * sizeof(int32_t), 256);
+        const size_t pref_c_b  = hal::align_up(static_cast<size_t>(Qwen4Config::NUM_QSA_LAYERS) * S * sizeof(int32_t), 256);
+        const int dma_gid_cap  = std::max(Qwen4Config::NUM_QSA_LAYERS * static_cast<int>(S) * 2, static_cast<int>(S) * 130);
+        const size_t dgid_b    = hal::align_up(static_cast<size_t>(dma_gid_cap) * sizeof(int32_t), 256);
+        const size_t layers_b  = hal::align_up(sizeof(kv::Q4TieredLayerDev) * Qwen4Config::NUM_QSA_LAYERS, 256);
+        const size_t total_meta = static_cast<size_t>(Qwen4Config::NUM_QSA_LAYERS) * per_l_meta +
+                                  virt_pt_b + miss_b * 3 + off_b + pref_g_b + pref_c_b + dgid_b + layers_b +
+                                  hal::align_up(dma_bounce_b, 256) + 16384ULL;
+        tiered_meta_arena.reserve(total_meta);
+        MAGNON_CUDA_CHECK(cudaMemset(tiered_meta_arena.base(), 0, tiered_meta_arena.capacity()));
+
+        d_tiered_pt_all_ = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(virt_pt_b, 256));
+
+        const int decode_hot_cap = std::max(512, (hot_cap * 7) / 8);
+        uint8_t* h_cur = tiered_host_mmap_;
+        uint8_t* d_cur = d_host_base_uva;
+        for (int qi = 0; qi < Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+            auto& ld = tiered_layers_[qi];
+            ld = kv::Q4TieredLayerDev{};
+            ld.is_bf16_kv = is_bf16_kv;
+            if (is_bf16_kv) {
+                ld.kv_k_bf16 = kv_k_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512;
+                ld.kv_v_bf16 = kv_v_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512;
+            } else {
+                ld.kv_k_fp4 = kv_k_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256;
+                ld.kv_k_sf  = kv_k_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32;
+                ld.kv_v_fp4 = kv_v_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256;
+                ld.kv_v_sf  = kv_v_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32;
+            }
+            ld.hot_cap           = hot_cap;
+            ld.decode_hot_cap    = decode_hot_cap;
+            ld.overflow_blk_base = hot_cap;
+            ld.overflow_cap      = overflow_cap;
+            ld.tail_blk_base     = hot_cap + overflow_cap;
+            ld.verify_blk_base   = ld.tail_blk_base + static_cast<int32_t>(MS);
+            ld.slab_blks         = slab_blks;
+            ld.dummy_req_slot    = dummy_req_slot;
+            ld.dir               = reinterpret_cast<uint32_t*>(tiered_meta_arena.alloc(dir_1l_b, 256));
+            ld.max_host_blocks   = max_kv_pages;
+            ld.slot_owner_gid    = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(og_1l_b, 256));
+            ld.slot_pin_step     = reinterpret_cast<uint32_t*>(tiered_meta_arena.alloc(pn_1l_b, 256));
+            ld.slot_freq         = reinterpret_cast<uint8_t*>(tiered_meta_arena.alloc(fr_1l_b, 256));
+            ld.slot_owner_req    = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(rq_1l_b, 256));
+            ld.req_hot_counts    = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(rc_1l_b, 256));
+            uint8_t* ctrs        = reinterpret_cast<uint8_t*>(tiered_meta_arena.alloc(512, 256));
+            ld.clock_hand        = reinterpret_cast<uint32_t*>(ctrs);
+            ld.d_raw_ov_alloc_ctr = reinterpret_cast<uint32_t*>(ctrs + 64);
+
+            ld.h_host_kv         = h_cur;
+            ld.d_host_kv_uva     = is_uva ? d_cur : nullptr;
+            h_cur += kv_1l_b;
+            if (is_uva) d_cur += kv_1l_b;
+            if (is_comp) {
+                ld.h_host_raw_ov     = h_cur;
+                ld.d_host_raw_ov_uva = is_uva ? d_cur : nullptr;
+                ld.raw_ov_cap        = raw_ov_cap;
+                h_cur += ov_1l_b;
+                if (is_uva) d_cur += ov_1l_b;
+            }
+            kv::qwen4_tiered_reset_layer_sm89(ld, 0);
+        }
+
+        tiered_sc_ = kv::Q4TieredScratchDev{};
+        uint8_t* sc_ctrs          = reinterpret_cast<uint8_t*>(tiered_meta_arena.alloc(512, 256));
+        tiered_sc_.step_counter   = reinterpret_cast<uint32_t*>(sc_ctrs + 0);
+        tiered_sc_.num_misses     = reinterpret_cast<uint32_t*>(sc_ctrs + 16);
+        tiered_sc_.num_hits       = reinterpret_cast<uint32_t*>(sc_ctrs + 32);
+        tiered_sc_.num_evicts     = reinterpret_cast<uint32_t*>(sc_ctrs + 48);
+        tiered_sc_.num_overflows  = reinterpret_cast<uint32_t*>(sc_ctrs + 64);
+        tiered_sc_.ov_cursor      = reinterpret_cast<uint32_t*>(sc_ctrs + 80);
+        tiered_sc_.pref_cnt       = reinterpret_cast<uint32_t*>(sc_ctrs + 96);
+        tiered_sc_.cum_stats      = reinterpret_cast<uint64_t*>(sc_ctrs + 128);
+        tiered_sc_.miss_gids      = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(miss_b, 256));
+        tiered_sc_.miss_req_slots = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(miss_b, 256));
+        tiered_sc_.miss_dst_slots = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(miss_b, 256));
+        tiered_sc_.max_misses     = max_misses;
+        tiered_sc_.d_dma_offsets  = reinterpret_cast<uint32_t*>(tiered_meta_arena.alloc(off_b, 256));
+        tiered_sc_.last_topk_gids = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(pref_g_b, 256));
+        tiered_sc_.last_topk_cnt  = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(pref_c_b, 256));
+        tiered_sc_.pref_gids      = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(4096, 256));
+        tiered_sc_.pref_req_slots = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(4096, 256));
+        tiered_sc_.max_pref_reqs  = static_cast<int32_t>(S);
+        tiered_sc_.d_dma_commit_gids = reinterpret_cast<int32_t*>(tiered_meta_arena.alloc(dgid_b, 256));
+        tiered_sc_.d_layers       = reinterpret_cast<kv::Q4TieredLayerDev*>(tiered_meta_arena.alloc(layers_b, 256));
+        MAGNON_CUDA_CHECK(cudaMemcpy(tiered_sc_.d_layers, tiered_layers_, sizeof(tiered_layers_), cudaMemcpyHostToDevice));
+
+        if (!is_uva) {
+            tiered_sc_.d_dma_bounce = reinterpret_cast<uint8_t*>(tiered_meta_arena.alloc(dma_bounce_b, 256));
+            tiered_sc_.dma_bounce_bytes = dma_bounce_b;
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&tiered_sc_.h_dma_bounce, dma_bounce_b, cudaHostAllocDefault));
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&tiered_sc_.h_dma_offsets, static_cast<size_t>(max_misses) * 2 * sizeof(uint32_t), cudaHostAllocDefault));
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&tiered_sc_.h_miss_gids, static_cast<size_t>(max_misses) * sizeof(int32_t), cudaHostAllocDefault));
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&tiered_sc_.h_num_misses, sizeof(uint32_t), cudaHostAllocDefault));
+            MAGNON_CUDA_CHECK(cudaHostAlloc(&tiered_sc_.h_dma_commit_gids, static_cast<size_t>(dma_gid_cap) * sizeof(int32_t), cudaHostAllocDefault));
+            dma_pool_ = std::make_unique<DmaPoolImpl>();
+            dma_pool_->start(8);
+        }
+        for (int i = 0; i < Qwen4Config::NUM_QSA_LAYERS; ++i) {
+            MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&prefetch_start_evt_[i], cudaEventDisableTiming));
+            MAGNON_CUDA_CHECK(cudaEventCreateWithFlags(&prefetch_done_evt_[i],  cudaEventDisableTiming));
+        }
+        MAGNON_CUDA_CHECK(cudaStreamSynchronize(0));
     }
 
     MAGNON_CUDA_CHECK(cudaMemset(state_arena.base(), 0, state_arena.capacity()));
@@ -975,17 +1382,281 @@ void Qwen4Runtime::allocate_pools(const MagnonEngineConfig& config, uint64_t fre
         slot_has_page_table[dummy_req_slot] = 1;
     }
 
-    std::fprintf(stderr,
-        "[magnon] Qwen4Runtime ready: scratch=%.1fMB, state=%.1fMB (%d mamba / %d running), kv=%.2fGB (%s, max_kv_tokens=%d, pages=%d, ssm=%s, suffix=%d)\n",
-        scratch_arena.capacity() / 1e6,
-        state_arena.capacity() / 1e6,
-        max_mamba_slots, max_slots,
-        kv_arena.capacity() / 1e9,
-        is_bf16_kv ? "BF16" : "FP4_BLOCK16",
-        max_kv_tokens, max_kv_pages,
-        ssm_fp32 ? "FP32" : "BF16-ReplaySSM",
-        en_suf ? 1 : 0
+    if (is_tiered_) {
+        std::fprintf(stderr,
+            "[magnon] Qwen4Runtime ready: KV_Arch=%s Evict=%s Prefetch=%d | scratch=%.1fMB, state=%.1fMB (%d mamba / %d running), "
+            "gpu_kv=%.2fGB (%s, hot=%d blk/L = %d tok/L, logical=%d tok = %d pages, host_L2=%.2fGiB pinned=%.2fGiB), ssm=%s, suffix=%d\n",
+            q4_kv_arch_name(kv_arch_), q4_evict_name(evict_policy_), kv_prefetch_ ? 1 : 0,
+            scratch_arena.capacity() / 1e6,
+            state_arena.capacity() / 1e6,
+            max_mamba_slots, max_slots,
+            kv_arena.capacity() / 1e9,
+            is_bf16_kv ? (is_comp ? "BF16_EXP4" : "BF16_RAW") : "FP4_BLOCK16",
+            hot_cap, hot_cap * 4,
+            max_kv_tokens, max_kv_pages,
+            tiered_host_kv_bytes_ / (1024.0 * 1024.0 * 1024.0),
+            tiered_host_uva_reg_ ? (tiered_host_mmap_len_ / (1024.0 * 1024.0 * 1024.0)) : 0.0,
+            ssm_fp32 ? "FP32" : "BF16-ReplaySSM",
+            en_suf ? 1 : 0
+        );
+    } else {
+        std::fprintf(stderr,
+            "[magnon] Qwen4Runtime ready: scratch=%.1fMB, state=%.1fMB (%d mamba / %d running), kv=%.2fGB (%s, max_kv_tokens=%d, pages=%d, ssm=%s, suffix=%d)\n",
+            scratch_arena.capacity() / 1e6,
+            state_arena.capacity() / 1e6,
+            max_mamba_slots, max_slots,
+            kv_arena.capacity() / 1e9,
+            is_bf16_kv ? "BF16" : "FP4_BLOCK16",
+            max_kv_tokens, max_kv_pages,
+            ssm_fp32 ? "FP32" : "BF16-ReplaySSM",
+            en_suf ? 1 : 0
+        );
+    }
+}
+
+void Qwen4Runtime::release_tiered_kv() {
+    if (dma_pool_) {
+        dma_pool_->stop();
+        dma_pool_.reset();
+    }
+    for (int i = 0; i < Qwen4Config::NUM_QSA_LAYERS; ++i) {
+        if (prefetch_start_evt_[i]) { cudaEventDestroy(prefetch_start_evt_[i]); prefetch_start_evt_[i] = nullptr; }
+        if (prefetch_done_evt_[i])  { cudaEventDestroy(prefetch_done_evt_[i]);  prefetch_done_evt_[i]  = nullptr; }
+    }
+    if (tiered_sc_.h_dma_bounce)      { cudaFreeHost(tiered_sc_.h_dma_bounce);      tiered_sc_.h_dma_bounce      = nullptr; }
+    if (tiered_sc_.h_dma_offsets)     { cudaFreeHost(tiered_sc_.h_dma_offsets);     tiered_sc_.h_dma_offsets     = nullptr; }
+    if (tiered_sc_.h_miss_gids)       { cudaFreeHost(tiered_sc_.h_miss_gids);       tiered_sc_.h_miss_gids       = nullptr; }
+    if (tiered_sc_.h_num_misses)      { cudaFreeHost(tiered_sc_.h_num_misses);      tiered_sc_.h_num_misses      = nullptr; }
+    if (tiered_sc_.h_dma_commit_gids) { cudaFreeHost(tiered_sc_.h_dma_commit_gids); tiered_sc_.h_dma_commit_gids = nullptr; }
+    if (tiered_host_uva_reg_ && tiered_host_mmap_) {
+        cudaHostUnregister(tiered_host_mmap_);
+        tiered_host_uva_reg_ = false;
+    }
+    if (tiered_host_mmap_) {
+        munmap(tiered_host_mmap_, tiered_host_mmap_len_);
+        tiered_host_mmap_ = nullptr;
+        tiered_host_mmap_len_ = 0;
+    }
+    tiered_meta_arena.release();
+    d_tiered_pt_all_ = nullptr;
+    is_tiered_ = false;
+}
+
+void Qwen4Runtime::reset_tiered_stats(cudaStream_t stream) {
+    if (is_tiered_ && tiered_sc_.cum_stats) {
+        MAGNON_CUDA_CHECK(cudaMemsetAsync(tiered_sc_.cum_stats, 0, 12 * sizeof(uint64_t), stream));
+    }
+}
+
+void Qwen4Runtime::invalidate_tiered_pages(const int32_t* host_pages, int num_pages, cudaStream_t stream) {
+    if (!is_tiered_ || !host_pages || num_pages <= 0) return;
+    const int chunk = std::min(num_pages, tiered_sc_.max_misses);
+    for (int off = 0; off < num_pages; off += chunk) {
+        int n = std::min(chunk, num_pages - off);
+        MAGNON_CUDA_CHECK(cudaMemcpyAsync(
+            tiered_sc_.miss_gids, host_pages + off, static_cast<size_t>(n) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream
+        ));
+        kv::qwen4_tiered_invalidate_pages_sm89(tiered_sc_.d_layers, tiered_sc_.miss_gids, n, stream);
+        if (off + n < num_pages) MAGNON_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
+void Qwen4Runtime::dma_store_block_host(int qi, int32_t host_gid, const uint8_t* h_rec) {
+    auto& ld = tiered_layers_[qi];
+    if (host_gid < 0 || host_gid >= ld.max_host_blocks) return;
+    const bool is_bf16 = ld.is_bf16_kv;
+    const bool is_comp = is_bf16 && kv::is_comp_arch(kv_arch_);
+    if (!is_bf16) {
+        std::memcpy(ld.h_host_kv + static_cast<size_t>(host_gid) * kv::Q4_FP4_BLK_BYTES, h_rec, kv::Q4_FP4_BLK_BYTES);
+    } else if (!is_comp) {
+        std::memcpy(ld.h_host_kv + static_cast<size_t>(host_gid) * kv::Q4_BF16_BLK_BYTES, h_rec, kv::Q4_BF16_BLK_BYTES);
+    } else {
+        uint8_t* dst_blk = ld.h_host_kv + static_cast<size_t>(host_gid) * kv::Q4_EXP4_BLK_STRIDE;
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* src_h = h_rec + static_cast<size_t>(h) * kv::Q4_EXP4_DMA_HALF_STRIDE;
+            uint8_t*       dst_h = dst_blk + static_cast<size_t>(h) * kv::Q4_EXP4_HALF_STRIDE;
+            const auto* hdr = reinterpret_cast<const kv::Exp4GroupHeader*>(src_h);
+            if (hdr->flag == kv::EXP4_FLAG_COMP) {
+                uint32_t nb = std::min<uint32_t>(hdr->total_bytes, kv::Q4_EXP4_HALF_STRIDE);
+                std::memcpy(dst_h, src_h, nb);
+            } else {
+                uint32_t ov = ld.h_raw_ov_alloc_ctr++;
+                if (ld.raw_ov_cap > 0) ov %= static_cast<uint32_t>(ld.raw_ov_cap);
+                kv::Exp4GroupHeader out_hdr = *hdr;
+                out_hdr.flag = kv::EXP4_FLAG_RAW;
+                out_hdr.tok_esc_off[0] = static_cast<uint16_t>(ov & 0xFFFFu);
+                out_hdr.tok_esc_off[1] = static_cast<uint16_t>((ov >> 16) & 0xFFFFu);
+                std::memcpy(dst_h, &out_hdr, kv::EXP4_HDR_BYTES);
+                if (ld.h_host_raw_ov) {
+                    std::memcpy(ld.h_host_raw_ov + static_cast<size_t>(ov) * kv::Q4_BF16_HALF_BYTES,
+                                src_h + kv::EXP4_HDR_BYTES, kv::Q4_BF16_HALF_BYTES);
+                }
+            }
+        }
+    }
+}
+
+static void q4_dma_fetch_misses(
+    const kv::Q4TieredLayerDev& ld,
+    const kv::Q4TieredScratchDev& sc,
+    Qwen4Runtime::DmaPoolImpl& pool,
+    bool is_comp, int active_B, int ep, bool is_prefill,
+    cudaStream_t s
+) {
+    MAGNON_CUDA_CHECK(cudaMemcpyAsync(sc.h_num_misses, sc.num_misses, sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+    const int nm = static_cast<int>(std::min<uint32_t>(*sc.h_num_misses, static_cast<uint32_t>(sc.max_misses)));
+    if (nm <= 0) {
+        kv::qwen4_tiered_unpack_dma_sm89(ld, sc, nullptr, nullptr, 0, is_comp, 0ull, s);
+        return;
+    }
+    kv::qwen4_tiered_alloc_victims_only_sm89(ld, sc, active_B, ep, is_prefill, s);
+    MAGNON_CUDA_CHECK(cudaMemcpyAsync(sc.h_miss_gids, sc.miss_gids, static_cast<size_t>(nm) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+
+    uint64_t xfer_bytes = 0;
+    const bool is_bf16 = ld.is_bf16_kv;
+    const int32_t* gids = sc.h_miss_gids;
+    uint8_t* h_dst_base = sc.h_dma_bounce;
+    const uint8_t* h_src_base = ld.h_host_kv;
+
+    if (!is_bf16 || !is_comp) {
+        const size_t blk_b = is_bf16 ? kv::Q4_BF16_BLK_BYTES : kv::Q4_FP4_BLK_BYTES;
+        const int dma_max = static_cast<int>(sc.dma_bounce_bytes / blk_b);
+        int off = 0;
+        while (off < nm) {
+            int cnt = std::min(dma_max, nm - off);
+            pool.parallel_for(cnt, [&](int lo, int hi) {
+                for (int m = lo; m < hi; ++m) {
+                    int64_t g = gids[off + m];
+                    std::memcpy(h_dst_base + static_cast<size_t>(m) * blk_b,
+                                h_src_base + static_cast<size_t>(g) * blk_b, blk_b);
+                }
+            });
+            uint64_t chunk_b = static_cast<uint64_t>(cnt) * blk_b;
+            xfer_bytes += chunk_b;
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(sc.d_dma_bounce, h_dst_base, chunk_b, cudaMemcpyHostToDevice, s));
+            kv::Q4TieredScratchDev sc_sub = sc;
+            sc_sub.miss_dst_slots = sc.miss_dst_slots + off;
+            sc_sub.cum_stats      = (off + cnt >= nm) ? sc.cum_stats : nullptr;
+            kv::qwen4_tiered_unpack_dma_sm89(ld, sc_sub, sc.d_dma_bounce, nullptr, cnt, false, xfer_bytes, s);
+            if (off + cnt < nm) MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            off += cnt;
+        }
+    } else {
+        // Variable-length EXP4-EX BF16 gather (2 halves per block)
+        const uint8_t* h_ov_base = ld.h_host_raw_ov;
+        uint32_t* offs = sc.h_dma_offsets;
+        const int dma_max = static_cast<int>(sc.dma_bounce_bytes / kv::Q4_EXP4_DMA_BLK_STRIDE);
+        int off = 0;
+        while (off < nm) {
+            int cnt = std::min(dma_max, nm - off);
+            uint32_t cur_off = 0;
+            for (int m = 0; m < cnt; ++m) {
+                const uint8_t* blk = h_src_base + static_cast<size_t>(gids[off + m]) * kv::Q4_EXP4_BLK_STRIDE;
+                for (int h = 0; h < 2; ++h) {
+                    offs[m * 2 + h] = cur_off;
+                    const auto* hdr = reinterpret_cast<const kv::Exp4GroupHeader*>(blk + static_cast<size_t>(h) * kv::Q4_EXP4_HALF_STRIDE);
+                    uint32_t rec_b = (hdr->flag == kv::EXP4_FLAG_COMP)
+                        ? std::min<uint32_t>(hdr->total_bytes, kv::Q4_EXP4_HALF_STRIDE)
+                        : static_cast<uint32_t>(kv::Q4_EXP4_DMA_HALF_STRIDE);
+                    cur_off += (rec_b + 15u) & ~15u;
+                }
+            }
+            xfer_bytes += cur_off;
+            pool.parallel_for(cnt, [&](int lo, int hi) {
+                for (int m = lo; m < hi; ++m) {
+                    const uint8_t* blk = h_src_base + static_cast<size_t>(gids[off + m]) * kv::Q4_EXP4_BLK_STRIDE;
+                    for (int h = 0; h < 2; ++h) {
+                        const uint8_t* sh = blk + static_cast<size_t>(h) * kv::Q4_EXP4_HALF_STRIDE;
+                        const auto* hdr = reinterpret_cast<const kv::Exp4GroupHeader*>(sh);
+                        uint8_t* dst = h_dst_base + offs[m * 2 + h];
+                        if (hdr->flag == kv::EXP4_FLAG_COMP) {
+                            uint32_t nb = std::min<uint32_t>(hdr->total_bytes, kv::Q4_EXP4_HALF_STRIDE);
+                            std::memcpy(dst, sh, nb);
+                        } else {
+                            std::memcpy(dst, sh, kv::EXP4_HDR_BYTES);
+                            uint32_t ov = static_cast<uint32_t>(hdr->tok_esc_off[0]) | (static_cast<uint32_t>(hdr->tok_esc_off[1]) << 16);
+                            std::memcpy(dst + kv::EXP4_HDR_BYTES, h_ov_base + static_cast<size_t>(ov) * kv::Q4_BF16_HALF_BYTES, kv::Q4_BF16_HALF_BYTES);
+                        }
+                    }
+                }
+            });
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(sc.d_dma_offsets, offs, static_cast<size_t>(cnt) * 2 * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
+            MAGNON_CUDA_CHECK(cudaMemcpyAsync(sc.d_dma_bounce, h_dst_base, cur_off, cudaMemcpyHostToDevice, s));
+            kv::Q4TieredScratchDev sc_sub = sc;
+            sc_sub.miss_dst_slots = sc.miss_dst_slots + off;
+            sc_sub.cum_stats      = (off + cnt >= nm) ? sc.cum_stats : nullptr;
+            kv::qwen4_tiered_unpack_dma_sm89(ld, sc_sub, sc.d_dma_bounce, sc.d_dma_offsets, cnt, true, xfer_bytes, s);
+            if (off + cnt < nm) MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+            off += cnt;
+        }
+    }
+}
+
+void Qwen4Runtime::resolve_tiered_qsa_prefill(
+    int qi, const int32_t* topk_blocks, const int32_t* pt_row,
+    int req_slot, int mamba_slot, int past_len, int T, bool is_prefill_bypass, cudaStream_t s
+) {
+    const auto& ld = tiered_layers_[qi];
+    const int ep = static_cast<int>(evict_policy_);
+    const bool is_comp = ld.is_bf16_kv && kv::is_comp_arch(kv_arch_);
+
+    kv::qwen4_tiered_pin_collect_prefill_sm89(ld, tiered_sc_, topk_blocks, pt_row, req_slot, past_len, T, ep, s);
+    if (kv::is_uva_arch(kv_arch_)) {
+        kv::qwen4_tiered_alloc_fetch_uva_sm89(ld, tiered_sc_, 512, 1, ep, is_comp, is_prefill_bypass, s);
+    } else {
+        q4_dma_fetch_misses(ld, tiered_sc_, *dma_pool_, is_comp, 1, ep, is_prefill_bypass, s);
+    }
+    int32_t* d_tpt_row = d_tiered_pt_all_ + static_cast<size_t>(req_slot) * max_pages_per_req;
+    kv::qwen4_tiered_build_phys_pt_prefill_sm89(ld, topk_blocks, pt_row, d_tpt_row, mamba_slot, past_len, T, s);
+}
+
+void Qwen4Runtime::resolve_tiered_qsa_batched(
+    int qi, const int32_t* topk_blocks, const int32_t* pt_all,
+    int B, int W, int max_total_len, bool is_ragged, const int32_t* d_cu_seqlens, cudaStream_t s
+) {
+    const auto& ld = tiered_layers_[qi];
+    const int ep = static_cast<int>(evict_policy_);
+    const bool is_comp = ld.is_bf16_kv && kv::is_comp_arch(kv_arch_);
+
+    kv::qwen4_tiered_pin_collect_batched_sm89(
+        ld, tiered_sc_, topk_blocks, pt_all, max_pages_per_req,
+        d_batch_req_slots, d_batch_past_lens, B, W, max_total_len, ep, is_ragged, d_cu_seqlens, s
     );
+    if (kv::is_uva_arch(kv_arch_)) {
+        kv::qwen4_tiered_alloc_fetch_uva_sm89(ld, tiered_sc_, 256, B, ep, is_comp, /*is_prefill=*/false, s);
+    } else {
+        q4_dma_fetch_misses(ld, tiered_sc_, *dma_pool_, is_comp, B, ep, /*is_prefill=*/false, s);
+    }
+    kv::qwen4_tiered_build_phys_pt_batched_sm89(
+        ld, topk_blocks, pt_all, d_tiered_pt_all_, max_pages_per_req,
+        d_batch_req_slots, d_batch_mamba_slots, d_batch_past_lens, B, W, max_total_len, is_ragged, d_cu_seqlens, s
+    );
+}
+
+void Qwen4Runtime::drain_dma_commit_verify(int B, cudaStream_t s) {
+    if (!is_tiered_ || kv::is_uva_arch(kv_arch_) || B <= 0) return;
+    const bool is_bf16 = (cfg.kv_dtype == MAGNON_KV_BF16);
+    const bool is_comp = is_bf16 && kv::is_comp_arch(kv_arch_);
+    const size_t rec_b = !is_bf16 ? kv::Q4_FP4_BLK_BYTES
+                                  : (is_comp ? kv::Q4_EXP4_DMA_BLK_STRIDE : kv::Q4_BF16_BLK_BYTES);
+    const int total_slots = Qwen4Config::NUM_QSA_LAYERS * B * 2;
+    MAGNON_CUDA_CHECK(cudaMemcpyAsync(tiered_sc_.h_dma_commit_gids, tiered_sc_.d_dma_commit_gids,
+                                      static_cast<size_t>(total_slots) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    MAGNON_CUDA_CHECK(cudaMemcpyAsync(tiered_sc_.h_dma_bounce, tiered_sc_.d_dma_bounce,
+                                      static_cast<size_t>(total_slots) * rec_b, cudaMemcpyDeviceToHost, s));
+    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+    for (int qi = 0; qi < Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+        for (int i = 0; i < B * 2; ++i) {
+            int idx = qi * B * 2 + i;
+            int32_t gid = tiered_sc_.h_dma_commit_gids[idx];
+            if (gid >= 0) {
+                dma_store_block_host(qi, gid, tiered_sc_.h_dma_bounce + static_cast<size_t>(idx) * rec_b);
+            }
+        }
+    }
 }
 
 void Qwen4Runtime::reset_req_slot(int req_slot, cudaStream_t stream) {
@@ -1076,6 +1747,9 @@ void Qwen4Runtime::clone_mamba_state(int src_mamba_slot, int dst_mamba_slot, cud
     if (suffix_ws.hist_buf) {
         sm89::suffix_clone_slot_sm89(suffix_ws, src_mamba_slot, dst_mamba_slot, stream);
     }
+    if (is_tiered_) {
+        kv::qwen4_tiered_clone_tail_sm89(tiered_sc_.d_layers, src_mamba_slot, dst_mamba_slot, cfg.kv_dtype == MAGNON_KV_BF16, stream);
+    }
 }
 
 void Qwen4Runtime::sync_page_table_for_req(
@@ -1085,11 +1759,20 @@ void Qwen4Runtime::sync_page_table_for_req(
     if (!host_pages || num_pages <= 0) {
         slot_has_page_table[req_slot] = 0;
         slot_synced_pages[req_slot] = 0;
+        if (is_tiered_ && !kv::is_uva_arch(kv_arch_) && req_slot < 40) page_table_mirror_[req_slot].clear();
         return;
     }
     int n = std::min(num_pages, max_pages_per_req);
     int start = (force_full || !slot_has_page_table[req_slot] || n < slot_synced_pages[req_slot])
                     ? 0 : slot_synced_pages[req_slot];
+    if (is_tiered_ && !kv::is_uva_arch(kv_arch_) && req_slot < 40) {
+        if (static_cast<int>(page_table_mirror_[req_slot].size()) < n) {
+            page_table_mirror_[req_slot].resize(n);
+        }
+        if (n > start) {
+            std::memcpy(page_table_mirror_[req_slot].data() + start, host_pages + start, static_cast<size_t>(n - start) * sizeof(int32_t));
+        }
+    }
     if (n > start) {
         int32_t* dst = kv_page_table + static_cast<int64_t>(req_slot) * max_pages_per_req + start;
         MAGNON_CUDA_CHECK(cudaMemcpyAsync(
@@ -1385,24 +2068,86 @@ void Qwen4Runtime::forward_single_seq(
             );
             const int32_t* topk_ptr = (past_len + T > Qwen4Config::IDX_BUDGET) ? d_qsa_topk : nullptr;
 
-            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
-            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
+            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
+            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
 
-            sm89::qsa_kv_store_paged_single_sm89(
-                qsa_k, qsa_v, kc, vc, kq, ks, vq, vs, pt_row,
-                T, past_len, is_bf16_kv, /*fp4_fake_quant=*/true, s
-            );
-            if (!topk_ptr || !sm89::qsa_attn_prefill_v24_paged_sm89(
-                                 qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs, pt_row,
-                                 topk_ptr, qsa_o, T, past_len, is_bf16_kv, qsa_pf_ws, s)) {
-                sm89::qsa_attn_prefill_paged_sm89(
-                    qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs, pt_row,
-                    topk_ptr, qsa_o, T, past_len, is_bf16_kv, qsa_sk, s
+            if (!is_tiered_) {
+                sm89::qsa_kv_store_paged_single_sm89(
+                    qsa_k, qsa_v, kc, vc, kq, ks, vq, vs, pt_row,
+                    T, past_len, is_bf16_kv, /*fp4_fake_quant=*/true, s
                 );
+                if (!topk_ptr || !sm89::qsa_attn_prefill_v24_paged_sm89(
+                                     qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs, pt_row,
+                                     topk_ptr, qsa_o, T, past_len, is_bf16_kv, qsa_pf_ws, s)) {
+                    sm89::qsa_attn_prefill_paged_sm89(
+                        qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs, pt_row,
+                        topk_ptr, qsa_o, T, past_len, is_bf16_kv, qsa_sk, s
+                    );
+                }
+            } else {
+                const bool is_uva  = kv::is_uva_arch(kv_arch_);
+                const bool is_comp = is_bf16_kv && kv::is_comp_arch(kv_arch_);
+                const int first_blk = past_len >> 2;
+                const int end_blk   = (past_len + T) >> 2;
+                const int num_blks  = end_blk - first_blk;
+                kv::qwen4_tiered_commit_prefill_sm89(
+                    tiered_layers_[qi], tiered_sc_, qsa_k, qsa_v,
+                    T, past_len, req_slot, mamba_slot, pt_row,
+                    is_uva, is_comp, /*fp4_fake_quant=*/true,
+                    is_uva ? nullptr : tiered_sc_.d_dma_bounce,
+                    static_cast<int>(evict_policy_), s
+                );
+                if (!is_uva && num_blks > 0) {
+                    const size_t rec_b = !is_bf16_kv ? kv::Q4_FP4_BLK_BYTES
+                                                     : (is_comp ? kv::Q4_EXP4_DMA_BLK_STRIDE : kv::Q4_BF16_BLK_BYTES);
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(tiered_sc_.h_dma_bounce, tiered_sc_.d_dma_bounce,
+                                                      static_cast<size_t>(num_blks) * rec_b, cudaMemcpyDeviceToHost, s));
+                    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                    const bool has_pt = (pt_row != nullptr && req_slot < 40 && !page_table_mirror_[req_slot].empty());
+                    for (int bi = 0; bi < num_blks; ++bi) {
+                        int blk = first_blk + bi;
+                        int32_t gid = has_pt ? page_table_mirror_[req_slot][blk] : blk;
+                        dma_store_block_host(qi, gid, tiered_sc_.h_dma_bounce + static_cast<size_t>(bi) * rec_b);
+                    }
+                }
+
+                const int hc = tiered_layers_[qi].hot_cap;
+                const int ovc = tiered_layers_[qi].overflow_cap;
+                const int eff_pf_cap = (evict_policy_ == kv::EvictPolicy::FairQuotaQos)
+                    ? ((hc - tiered_layers_[qi].decode_hot_cap) + ovc)
+                    : (hc + ovc);
+                int t_tile = T;
+                if (past_len + T > 2048 && end_blk > eff_pf_cap) {
+                    if (eff_pf_cap <= 4096)       t_tile = std::min(T, 64);
+                    else if (eff_pf_cap <= 32768) t_tile = std::min(T, 256);
+                    else                          t_tile = std::min(T, 1024);
+                }
+                const bool pf_bypass = !prefill_chunk_union_;
+                int32_t* d_tpt_row = d_tiered_pt_all_ + static_cast<size_t>(req_slot) * max_pages_per_req;
+                for (int t0 = 0; t0 < T; t0 += t_tile) {
+                    int m = std::min(t_tile, T - t0);
+                    const int32_t* sub_topk = topk_ptr ? (topk_ptr + static_cast<size_t>(t0) * 512) : nullptr;
+                    resolve_tiered_qsa_prefill(qi, sub_topk, pt_row, req_slot, mamba_slot, past_len + t0, m, pf_bypass, s);
+                    if (!sub_topk || !sm89::qsa_attn_prefill_v24_paged_sm89(
+                                         qsa_q + static_cast<size_t>(t0) * 4096,
+                                         qsa_gate + static_cast<size_t>(t0) * 4096,
+                                         kc, vc, kq, ks, vq, vs, d_tpt_row,
+                                         sub_topk, qsa_o + static_cast<size_t>(t0) * 4096,
+                                         m, past_len + t0, is_bf16_kv, qsa_pf_ws, s)) {
+                        sm89::qsa_attn_prefill_paged_sm89(
+                            qsa_q + static_cast<size_t>(t0) * 4096,
+                            qsa_gate + static_cast<size_t>(t0) * 4096,
+                            kc, vc, kq, ks, vq, vs, d_tpt_row,
+                            sub_topk, qsa_o + static_cast<size_t>(t0) * 4096,
+                            m, past_len + t0, is_bf16_kv, qsa_sk, s
+                        );
+                    }
+                    kv::qwen4_tiered_clear_overflow_dir_sm89(tiered_layers_[qi], tiered_sc_, s);
+                }
             }
             if (lw.qsa.o_proj.fp8_b128 != nullptr) {
                 run_b128_or_bf16(qsa_o, lw.qsa.o_proj, block_out, T, pf_fp8_act_q, pf_fp8_act_s, s);
@@ -1687,23 +2432,61 @@ void Qwen4Runtime::forward_batched_decode_verify(
             );
             const int32_t* topk_ptr = (max_total_len > Qwen4Config::IDX_BUDGET) ? d_qsa_topk : nullptr;
 
-            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
-            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
+            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
+            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
 
-            sm89::qsa_kv_store_paged_batched_sm89(
-                qsa_k, qsa_v, kc, vc, kq, ks, vq, vs,
-                pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
-                B, W, is_bf16_kv, /*fp4_fake_quant=*/true, s
-            );
-            sm89::qsa_attn_batched_paged_sm89(
-                qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
-                pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
-                topk_ptr, qsa_o, B, W, max_total_len, is_bf16_kv, qsa_sk, s, tree_state
-            );
+            if (!is_tiered_) {
+                sm89::qsa_kv_store_paged_batched_sm89(
+                    qsa_k, qsa_v, kc, vc, kq, ks, vq, vs,
+                    pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    B, W, is_bf16_kv, /*fp4_fake_quant=*/true, s
+                );
+                sm89::qsa_attn_batched_paged_sm89(
+                    qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
+                    pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    topk_ptr, qsa_o, B, W, max_total_len, is_bf16_kv, qsa_sk, s, tree_state
+                );
+            } else {
+                if (kv_prefetch_ && qi > 0 && topk_ptr != nullptr) {
+                    MAGNON_CUDA_CHECK(cudaStreamWaitEvent(s, prefetch_done_evt_[qi], 0));
+                }
+                kv::qwen4_tiered_stage_tail_verify_sm89(
+                    tiered_layers_[qi], d_tiered_pt_all_, max_pages_per_req,
+                    d_batch_req_slots, d_batch_mamba_slots, d_batch_past_lens, B, s
+                );
+                sm89::qsa_kv_store_paged_batched_sm89(
+                    qsa_k, qsa_v, kc, vc, kq, ks, vq, vs,
+                    d_tiered_pt_all_, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    B, W, is_bf16_kv, /*fp4_fake_quant=*/true, s
+                );
+                resolve_tiered_qsa_batched(qi, topk_ptr, pt_all, B, W, max_total_len, /*is_ragged=*/false, nullptr, s);
+                if (kv_prefetch_ && topk_ptr != nullptr) {
+                    kv::qwen4_tiered_record_topk_hist_sm89(
+                        tiered_sc_, qi, topk_ptr, pt_all, max_pages_per_req,
+                        d_batch_req_slots, d_batch_past_lens, B, W, s
+                    );
+                    if (qi + 1 < Qwen4Config::NUM_QSA_LAYERS) {
+                        cudaStream_t pref_s = streams.h2d_copy[0];
+                        MAGNON_CUDA_CHECK(cudaEventRecord(prefetch_start_evt_[qi + 1], s));
+                        MAGNON_CUDA_CHECK(cudaStreamWaitEvent(pref_s, prefetch_start_evt_[qi + 1], 0));
+                        kv::qwen4_tiered_prefetch_next_uva_sm89(
+                            tiered_layers_[qi + 1], tiered_sc_, qi + 1, d_batch_req_slots,
+                            B, 128, is_bf16_kv && kv::is_comp_arch(kv_arch_), pref_s
+                        );
+                        MAGNON_CUDA_CHECK(cudaEventRecord(prefetch_done_evt_[qi + 1], pref_s));
+                    }
+                }
+                sm89::qsa_attn_batched_paged_sm89(
+                    qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
+                    d_tiered_pt_all_, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    topk_ptr, qsa_o, B, W, max_total_len, is_bf16_kv, qsa_sk, s, tree_state
+                );
+                kv::qwen4_tiered_clear_overflow_dir_sm89(tiered_layers_[qi], tiered_sc_, s);
+            }
             run_b128_or_bf16(qsa_o, lw.qsa.o_proj, block_out, M, pf_fp8_act_q, pf_fp8_act_s, s);
         }
 
@@ -1834,11 +2617,36 @@ void Qwen4Runtime::commit_batched_verify(
             sm89::tree_compact_qsa_kv_and_compress_sm89(
                 tree_state, d_batch_req_slots, d_batch_mamba_slots, d_batch_past_lens, d_batch_accept_lens,
                 use_paged_kv ? kv_page_table : nullptr, max_pages_per_req,
-                max_slots, max_mamba_slots, max_kv_tokens, max_kv_pages, is_bf16_kv,
-                kv_k_bf16, kv_v_bf16, kv_k_fp4, kv_k_sf, kv_v_fp4, kv_v_sf,
+                max_slots, max_mamba_slots, kv_slab_tokens, max_kv_pages, is_bf16_kv,
+                is_tiered_ ? nullptr : kv_k_bf16, is_tiered_ ? nullptr : kv_v_bf16,
+                is_tiered_ ? nullptr : kv_k_fp4, is_tiered_ ? nullptr : kv_k_sf,
+                is_tiered_ ? nullptr : kv_v_fp4, is_tiered_ ? nullptr : kv_v_sf,
                 idx_pending_k, spec_idx_pend_inter, idx_comp_k, idx_comp_k_fp8, idx_comp_k_s,
                 d_idx_k_norm_ptrs, rope_cos, rope_sin, Qwen4Config::RMS_NORM_EPS, s
             );
+        }
+    }
+    if (is_tiered_) {
+        const bool is_uva  = kv::is_uva_arch(kv_arch_);
+        const bool is_comp = is_bf16_kv && kv::is_comp_arch(kv_arch_);
+        kv::qwen4_tiered_commit_verify_all_layers_sm89(
+            tiered_sc_.d_layers, tiered_sc_,
+            d_batch_req_slots, d_batch_mamba_slots, d_batch_past_lens,
+            is_spec_verify ? d_batch_accept_lens : nullptr,
+            use_paged_kv ? kv_page_table : nullptr, max_pages_per_req,
+            B, W, max_slots, is_bf16_kv, is_uva, is_comp,
+            is_uva ? nullptr : tiered_sc_.d_dma_bounce,
+            is_uva ? nullptr : tiered_sc_.d_dma_commit_gids,
+            static_cast<int>(evict_policy_), tree_state, s
+        );
+        if (!is_uva) {
+            drain_dma_commit_verify(B, s);
+        }
+        decode_step_counter_ += 1;
+        if (evict_policy_ != kv::EvictPolicy::GlobalLru && (decode_step_counter_ & 63ULL) == 0ULL) {
+            for (int qi = 0; qi < Qwen4Config::NUM_QSA_LAYERS; ++qi) {
+                kv::qwen4_tiered_decay_freq_sm89(tiered_layers_[qi], s);
+            }
         }
     }
     if (!gdn_ws.ssm_fp32) {
@@ -2034,25 +2842,64 @@ void Qwen4Runtime::forward_ragged_batched_prefill(
                 &qsa_pf_ws, comp_k_fp8, comp_k_s, nullptr, d_ragged_cu_seqlens
             );
 
-            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * max_kv_tokens * 512) : nullptr;
-            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
-            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * max_kv_tokens * 256) : nullptr;
-            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * max_kv_tokens * 32)  : nullptr;
+            __nv_bfloat16* kc = is_bf16_kv ? (kv_k_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            __nv_bfloat16* vc = is_bf16_kv ? (kv_v_bf16 + static_cast<size_t>(qi) * kv_slab_tokens * 512) : nullptr;
+            uint8_t* kq = !is_bf16_kv ? (kv_k_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* ks = !is_bf16_kv ? (kv_k_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
+            uint8_t* vq = !is_bf16_kv ? (kv_v_fp4 + static_cast<size_t>(qi) * kv_slab_tokens * 256) : nullptr;
+            uint8_t* vs = !is_bf16_kv ? (kv_v_sf  + static_cast<size_t>(qi) * kv_slab_tokens * 32)  : nullptr;
 
-            sm89::qsa_kv_store_paged_batched_sm89(
-                qsa_k, qsa_v, kc, vc, kq, ks, vq, vs,
-                pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
-                B, 1, is_bf16_kv, /*fp4_fake_quant=*/true, s,
-                d_ragged_tok_req, d_ragged_tok_pos, M
-            );
-            sm89::qsa_attn_batched_paged_sm89(
-                qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
-                pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
-                /*topk_blocks=*/nullptr, qsa_o, B, 1, max_total_len, is_bf16_kv, qsa_sk, s,
-                nullptr, d_ragged_tok_req, d_ragged_tok_pos, M
-            );
+            if (!is_tiered_) {
+                sm89::qsa_kv_store_paged_batched_sm89(
+                    qsa_k, qsa_v, kc, vc, kq, ks, vq, vs,
+                    pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    B, 1, is_bf16_kv, /*fp4_fake_quant=*/true, s,
+                    d_ragged_tok_req, d_ragged_tok_pos, M
+                );
+                sm89::qsa_attn_batched_paged_sm89(
+                    qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
+                    pt_all, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    /*topk_blocks=*/nullptr, qsa_o, B, 1, max_total_len, is_bf16_kv, qsa_sk, s,
+                    nullptr, d_ragged_tok_req, d_ragged_tok_pos, M
+                );
+            } else {
+                const bool is_uva  = kv::is_uva_arch(kv_arch_);
+                const bool is_comp = is_bf16_kv && kv::is_comp_arch(kv_arch_);
+                const int max_new_blks = std::min(130, (max_total_len + 3) >> 2);
+                kv::qwen4_tiered_commit_ragged_sm89(
+                    tiered_layers_[qi], tiered_sc_, qsa_k, qsa_v,
+                    d_batch_req_slots, d_batch_mamba_slots, d_batch_past_lens, d_ragged_cu_seqlens,
+                    pt_all, max_pages_per_req, B, max_new_blks,
+                    is_uva, is_comp, /*fp4_fake_quant=*/true,
+                    is_uva ? nullptr : tiered_sc_.d_dma_bounce,
+                    is_uva ? nullptr : tiered_sc_.d_dma_commit_gids,
+                    static_cast<int>(evict_policy_), s
+                );
+                if (!is_uva && max_new_blks > 0) {
+                    const size_t rec_b = !is_bf16_kv ? kv::Q4_FP4_BLK_BYTES
+                                                     : (is_comp ? kv::Q4_EXP4_DMA_BLK_STRIDE : kv::Q4_BF16_BLK_BYTES);
+                    const int total_slots = B * max_new_blks;
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(tiered_sc_.h_dma_commit_gids, tiered_sc_.d_dma_commit_gids,
+                                                      static_cast<size_t>(total_slots) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+                    MAGNON_CUDA_CHECK(cudaMemcpyAsync(tiered_sc_.h_dma_bounce, tiered_sc_.d_dma_bounce,
+                                                      static_cast<size_t>(total_slots) * rec_b, cudaMemcpyDeviceToHost, s));
+                    MAGNON_CUDA_CHECK(cudaStreamSynchronize(s));
+                    for (int i = 0; i < total_slots; ++i) {
+                        int32_t gid = tiered_sc_.h_dma_commit_gids[i];
+                        if (gid >= 0) {
+                            dma_store_block_host(qi, gid, tiered_sc_.h_dma_bounce + static_cast<size_t>(i) * rec_b);
+                        }
+                    }
+                }
+                resolve_tiered_qsa_batched(qi, nullptr, pt_all, B, 1, max_total_len, /*is_ragged=*/true, d_ragged_cu_seqlens, s);
+                sm89::qsa_attn_batched_paged_sm89(
+                    qsa_q, qsa_gate, kc, vc, kq, ks, vq, vs,
+                    d_tiered_pt_all_, max_pages_per_req, d_batch_req_slots, d_batch_past_lens,
+                    /*topk_blocks=*/nullptr, qsa_o, B, 1, max_total_len, is_bf16_kv, qsa_sk, s,
+                    nullptr, d_ragged_tok_req, d_ragged_tok_pos, M
+                );
+                kv::qwen4_tiered_clear_overflow_dir_sm89(tiered_layers_[qi], tiered_sc_, s);
+            }
             run_b128_or_bf16(qsa_o, lw.qsa.o_proj, block_out, M, pf_fp8_act_q, pf_fp8_act_s, s);
         }
 

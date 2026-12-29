@@ -32,6 +32,24 @@ pub enum MagnonModelArch {
     Hy4Flash = 3,
 }
 
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MagnonKvArch {
+    FullGpu = 0,
+    TieredUvaRaw = 1,
+    TieredDmaRaw = 2,
+    TieredUvaComp = 3,
+    TieredDmaComp = 4,
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MagnonKvEvictPolicy {
+    GlobalLru = 0,
+    FreqDecayBypass = 1,
+    FairQuotaQos = 2,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MagnonEngineConfig {
@@ -61,6 +79,11 @@ pub struct MagnonEngineConfig {
     pub model_arch: i32,
     pub kv_page_size: i32,
     pub mlp_act_quant: i32,
+    pub kv_arch: i32,
+    pub kv_evict_policy: i32,
+    pub kv_enable_prefetch: i32,
+    pub kv_host_budget_bytes: u64,
+    pub kv_hot_groups_per_layer: i32,
 }
 
 #[repr(C)]
@@ -105,6 +128,11 @@ impl Default for MagnonEngineConfig {
             model_arch: 0,
             kv_page_size: 0,
             mlp_act_quant: 0,
+            kv_arch: 0,
+            kv_evict_policy: 0,
+            kv_enable_prefetch: 0,
+            kv_host_budget_bytes: 0,
+            kv_hot_groups_per_layer: 0,
         }
     }
 }
@@ -145,6 +173,34 @@ impl MagnonDeviceInfo {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MagnonTieredKvStats {
+    pub kv_arch: i32,
+    pub evict_policy: i32,
+    pub prefetch_enabled: i32,
+    pub gpu_hot_groups_per_layer: i32,
+    pub max_single_req_tokens: i64,
+    pub logical_kv_tokens_capacity: i64,
+    pub host_kv_tokens_capacity: i64,
+    pub gpu_index_bytes: u64,
+    pub gpu_dir_bytes: u64,
+    pub gpu_hot_kv_bytes: u64,
+    pub host_kv_bytes: u64,
+    pub host_kv_pinned_bytes: u64,
+    pub hot_hits: u64,
+    pub hot_misses: u64,
+    pub hot_evictions: u64,
+    pub hot_overflows: u64,
+    pub pcie_h2d_bytes: u64,
+    pub pcie_d2h_bytes: u64,
+    pub comp_encoded_groups: u64,
+    pub comp_raw_fallbacks: u64,
+    pub comp_encoded_bytes: u64,
+    pub prefetch_issued: u64,
+    pub prefetch_hits: u64,
 }
 
 #[repr(C)]
@@ -413,6 +469,47 @@ unsafe extern "C" {
     pub fn magnon_engine_get_model_spec(
         engine: *mut MagnonEngineOpaque,
         out_spec: *mut MagnonModelSpec,
+    ) -> i32;
+    pub fn magnon_engine_get_tiered_kv_stats(
+        engine: *mut MagnonEngineOpaque,
+        out_stats: *mut MagnonTieredKvStats,
+    ) -> i32;
+    pub fn magnon_engine_invalidate_kv_pages(
+        engine: *mut MagnonEngineOpaque,
+        page_ids: *const i32,
+        num_pages: i32,
+    ) -> i32;
+    pub fn magnon_engine_kv_page_export_bytes(
+        engine: *mut MagnonEngineOpaque,
+        out_bytes_per_page: *mut u64,
+        out_state_bytes: *mut u64,
+    ) -> i32;
+    pub fn magnon_engine_export_pages_to_host(
+        engine: *mut MagnonEngineOpaque,
+        page_ids: *const i32,
+        num_pages: i32,
+        dst_host_buf: *mut c_void,
+        dst_bytes: u64,
+    ) -> i32;
+    pub fn magnon_engine_import_pages_from_host(
+        engine: *mut MagnonEngineOpaque,
+        page_ids: *const i32,
+        num_pages: i32,
+        src_host_buf: *const c_void,
+        src_bytes: u64,
+    ) -> i32;
+    pub fn magnon_engine_export_state_to_host(
+        engine: *mut MagnonEngineOpaque,
+        mamba_slot: i32,
+        dst_host_buf: *mut c_void,
+        dst_cap: u64,
+        out_written: *mut u64,
+    ) -> i32;
+    pub fn magnon_engine_import_state_from_host(
+        engine: *mut MagnonEngineOpaque,
+        mamba_slot: i32,
+        src_host_buf: *const c_void,
+        src_bytes: u64,
     ) -> i32;
 
     pub fn magnon_engine_hicache_init(
@@ -774,6 +871,108 @@ impl EngineHandle {
             "magnon_engine_get_model_spec",
         )?;
         Ok(sp)
+    }
+
+    pub fn get_tiered_kv_stats(&self) -> Result<MagnonTieredKvStats> {
+        let mut st = MagnonTieredKvStats::default();
+        check(
+            unsafe { magnon_engine_get_tiered_kv_stats(self.ptr, &mut st) },
+            "magnon_engine_get_tiered_kv_stats",
+        )?;
+        Ok(st)
+    }
+
+    pub fn invalidate_kv_pages(&mut self, page_ids: &[i32]) -> Result<()> {
+        if page_ids.is_empty() {
+            return Ok(());
+        }
+        check(
+            unsafe {
+                magnon_engine_invalidate_kv_pages(
+                    self.ptr,
+                    page_ids.as_ptr(),
+                    page_ids.len() as i32,
+                )
+            },
+            "magnon_engine_invalidate_kv_pages",
+        )
+    }
+
+    pub fn kv_page_export_bytes(&self) -> Result<(u64, u64)> {
+        let mut pb: u64 = 0;
+        let mut sb: u64 = 0;
+        check(
+            unsafe { magnon_engine_kv_page_export_bytes(self.ptr, &mut pb, &mut sb) },
+            "magnon_engine_kv_page_export_bytes",
+        )?;
+        Ok((pb, sb))
+    }
+
+    pub fn export_pages_to_host(&mut self, page_ids: &[i32], dst: &mut [u8]) -> Result<()> {
+        if page_ids.is_empty() {
+            return Ok(());
+        }
+        check(
+            unsafe {
+                magnon_engine_export_pages_to_host(
+                    self.ptr,
+                    page_ids.as_ptr(),
+                    page_ids.len() as i32,
+                    dst.as_mut_ptr() as *mut c_void,
+                    dst.len() as u64,
+                )
+            },
+            "magnon_engine_export_pages_to_host",
+        )
+    }
+
+    pub fn import_pages_from_host(&mut self, page_ids: &[i32], src: &[u8]) -> Result<()> {
+        if page_ids.is_empty() {
+            return Ok(());
+        }
+        check(
+            unsafe {
+                magnon_engine_import_pages_from_host(
+                    self.ptr,
+                    page_ids.as_ptr(),
+                    page_ids.len() as i32,
+                    src.as_ptr() as *const c_void,
+                    src.len() as u64,
+                )
+            },
+            "magnon_engine_import_pages_from_host",
+        )
+    }
+
+    pub fn export_state_to_host(&mut self, mamba_slot: i32, dst: &mut [u8]) -> Result<usize> {
+        let mut written: u64 = 0;
+        check(
+            unsafe {
+                magnon_engine_export_state_to_host(
+                    self.ptr,
+                    mamba_slot,
+                    dst.as_mut_ptr() as *mut c_void,
+                    dst.len() as u64,
+                    &mut written,
+                )
+            },
+            "magnon_engine_export_state_to_host",
+        )?;
+        Ok(written as usize)
+    }
+
+    pub fn import_state_from_host(&mut self, mamba_slot: i32, src: &[u8]) -> Result<()> {
+        check(
+            unsafe {
+                magnon_engine_import_state_from_host(
+                    self.ptr,
+                    mamba_slot,
+                    src.as_ptr() as *const c_void,
+                    src.len() as u64,
+                )
+            },
+            "magnon_engine_import_state_from_host",
+        )
     }
 
     pub fn eval_last_logits(&mut self, token_ids: &[i32], vocab_size: usize) -> Result<Vec<f32>> {

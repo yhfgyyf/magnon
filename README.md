@@ -255,7 +255,10 @@ These switches are off by default and can be combined with each other and with s
 | `--host <ADDR>` / `--port <PORT>` | `0.0.0.0` / `30099` | HTTP/SSE bind address and port |
 | `--max-running-requests <N>` | `32` | Max concurrent active sequences. The Muse example uses `64`. |
 | `--kv-dtype <MODE>` | `auto` | Auto selects `bf16` for Hy4, `nvfp4_swa_fp8` for Muse and `fp4` for Qwen4 |
-| `--hicache-host-gb <GiB>` | `-1` (auto) | Host RAM L2 prefix cache budget in GiB (`-1` = auto up to 16 GiB, `0` = disable) |
+| `--kv-arch <MODE>` | `auto` | Tiered sparse KV mode: `auto`, `full_gpu`, `uva_raw`, `dma_raw`, `uva_comp`, `dma_comp` (auto uses `uva_comp` for Hy4 1M lossless KV and `full_gpu` for Qwen4/Muse) |
+| `--kv-evict <POLICY>` | `lru` | GPU hot-pool eviction policy for tiered KV: `lru`, `freq_decay`, `fair_quota` |
+| `--kv-nvme-dir <PATH>` / `--kv-nvme-gb <GiB>` | off / `64` | Optional L3 NVMe cold KV cache directory and quota (recommended for fast NVMe SSDs) |
+| `--hicache-host-gb <GiB>` | `-1` (auto) | Host RAM L2 prefix cache budget in GiB when `full_gpu` is used (`-1` = auto up to 16 GiB, `0` = disable) |
 | `--no-dflash2` | `false` | Disable speculative decoding |
 | `--no-suffix` | `false` | Disable suffix matching |
 | `--no-vision` | `false` | Disable vision encoder (text-only mode) |

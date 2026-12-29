@@ -548,6 +548,52 @@ MagnonStatus magnon_engine_get_model_spec(MagnonEngine* engine, MagnonModelSpec*
     return MAGNON_OK;
 }
 
+MagnonStatus magnon_engine_get_tiered_kv_stats(MagnonEngine* engine, MagnonTieredKvStats* out_stats) {
+    if (!engine || !engine->runtime || !out_stats) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->get_tiered_kv_stats(engine->ctx, out_stats);
+}
+
+MagnonStatus magnon_engine_invalidate_kv_pages(MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    if (num_pages <= 0 || !page_ids) return MAGNON_OK;
+    return engine->runtime->invalidate_kv_pages(engine->ctx, page_ids, num_pages);
+}
+
+MagnonStatus magnon_engine_kv_page_export_bytes(
+    MagnonEngine* engine, uint64_t* out_bytes_per_page, uint64_t* out_state_bytes
+) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->kv_page_export_bytes(engine->ctx, out_bytes_per_page, out_state_bytes);
+}
+
+MagnonStatus magnon_engine_export_pages_to_host(
+    MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages, void* dst_host_buf, uint64_t dst_bytes
+) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->export_pages_to_host(engine->ctx, page_ids, num_pages, dst_host_buf, dst_bytes);
+}
+
+MagnonStatus magnon_engine_import_pages_from_host(
+    MagnonEngine* engine, const int32_t* page_ids, int32_t num_pages, const void* src_host_buf, uint64_t src_bytes
+) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->import_pages_from_host(engine->ctx, page_ids, num_pages, src_host_buf, src_bytes);
+}
+
+MagnonStatus magnon_engine_export_state_to_host(
+    MagnonEngine* engine, int32_t mamba_slot, void* dst_host_buf, uint64_t dst_cap, uint64_t* out_written
+) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->export_state_to_host(engine->ctx, mamba_slot, dst_host_buf, dst_cap, out_written);
+}
+
+MagnonStatus magnon_engine_import_state_from_host(
+    MagnonEngine* engine, int32_t mamba_slot, const void* src_host_buf, uint64_t src_bytes
+) {
+    if (!engine || !engine->runtime) return MAGNON_ERR_INVALID_ARG;
+    return engine->runtime->import_state_from_host(engine->ctx, mamba_slot, src_host_buf, src_bytes);
+}
+
 MagnonStatus magnon_engine_encode_vision(
     MagnonEngine* engine,
     const uint16_t* host_patches_bf16,

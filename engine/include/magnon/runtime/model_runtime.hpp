@@ -112,6 +112,32 @@ public:
         int32_t gpu_mamba_slot
     ) = 0;
 
+    // Optional Tiered Sparse KV Cache & L3 NVMe Persistence Hooks (default unsupported/no-op for legacy models)
+    virtual MagnonStatus get_tiered_kv_stats(EngineContext&, MagnonTieredKvStats* out) {
+        if (out) *out = MagnonTieredKvStats{};
+        return MAGNON_OK;
+    }
+    virtual MagnonStatus invalidate_kv_pages(EngineContext&, const int32_t*, int32_t) {
+        return MAGNON_OK;
+    }
+    virtual MagnonStatus kv_page_export_bytes(EngineContext&, uint64_t* out_page_b, uint64_t* out_state_b) {
+        if (out_page_b) *out_page_b = 0;
+        if (out_state_b) *out_state_b = 0;
+        return MAGNON_ERR_UNSUPPORTED;
+    }
+    virtual MagnonStatus export_pages_to_host(EngineContext&, const int32_t*, int32_t, void*, uint64_t) {
+        return MAGNON_ERR_UNSUPPORTED;
+    }
+    virtual MagnonStatus import_pages_from_host(EngineContext&, const int32_t*, int32_t, const void*, uint64_t) {
+        return MAGNON_ERR_UNSUPPORTED;
+    }
+    virtual MagnonStatus export_state_to_host(EngineContext&, int32_t, void*, uint64_t, uint64_t*) {
+        return MAGNON_ERR_UNSUPPORTED;
+    }
+    virtual MagnonStatus import_state_from_host(EngineContext&, int32_t, const void*, uint64_t) {
+        return MAGNON_ERR_UNSUPPORTED;
+    }
+
     virtual void shutdown(EngineContext& ctx) = 0;
 };
 
